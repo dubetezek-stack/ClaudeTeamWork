@@ -5,8 +5,14 @@
  */
 import { classifyMemberStatus } from "./graph";
 import { createFileLinkButton, renderMarkdown, type MarkdownRenderCallbacks } from "./markdown";
-import { shortModelName } from "./model-name";
-import type { TeamBoardPost, TeamMember, TeamRunSummary } from "./types";
+import { agentModelName, effortName } from "./model-name";
+import type {
+  ChatItemAttachment,
+  ClaudeModelInfo,
+  TeamBoardPost,
+  TeamMember,
+  TeamRunSummary,
+} from "./types";
 import { describeUsage, sumUsage, usageTooltip } from "./usage-view";
 
 export interface TeamConversationOptions {
@@ -14,6 +20,7 @@ export interface TeamConversationOptions {
   onOpenAgent: (name: string) => void;
   onCopy: (text: string) => void;
   buildErrorCard: (text: string) => HTMLElement;
+  buildAttachments: (attachments: ChatItemAttachment[]) => HTMLElement;
 }
 
 /** The graph shows everyone; a large team would push the conversation away. */
@@ -131,8 +138,10 @@ export class TeamConversation {
     if (to !== "team" && post.seq > 1) {
       bubble.appendChild(make("div", "cc-msg-user-meta", to === "all" ? "To all workers" : `To @${to}`));
     }
-    const text = post.seq === 1 ? post.text.replace(/^@lead Goal: /, "") : withoutHandle(post.text);
-    bubble.appendChild(document.createTextNode(text));
+    const text = post.seq === 1 ? post.text.replace(/^@lead Goal:\s*/, "") : withoutHandle(post.text);
+    if (post.attachments) bubble.appendChild(this.options.buildAttachments(post.attachments));
+    // Files may be sent without any text
+    if (text) bubble.appendChild(make("div", "cc-msg-user-text", text));
     this.add(bubble);
   }
 
@@ -234,6 +243,7 @@ export interface AgentPanelOptions {
   onStop: (name: string) => void;
   onOpenFile: (path: string) => void;
   onClose: () => void;
+  getModels: () => ClaudeModelInfo[];
 }
 
 export class AgentPanel {
@@ -276,7 +286,8 @@ export class AgentPanel {
     this.current = member?.name ?? null;
     if (!member) return;
 
-    const signature = JSON.stringify(member);
+    const model = agentModelName(member, this.options.getModels());
+    const signature = JSON.stringify([member, model]);
     if (!changed && signature === this.signature) return;
     this.signature = signature;
 
@@ -289,8 +300,9 @@ export class AgentPanel {
 
     this.infoEl.textContent = "";
     if (member.taskTitle) this.infoEl.appendChild(make("div", "cc-member-task", member.taskTitle));
-    const effort = member.effort && member.effort !== "default" ? ` · ${member.effort} effort` : "";
-    this.addInfo("Model", make("span", "", `${shortModelName(member.activeModel ?? member.model) || "Default"}${effort}`));
+    const effort = effortName(member.effort);
+    const effortText = effort === "Default effort" ? effort : `${effort} effort`;
+    this.addInfo("Model", make("span", "", `${model || "Default"} · ${effortText}`));
     if (member.ownedFiles.length > 0) {
       const files = make("div", "cc-owned-files");
       files.append(...member.ownedFiles.map((f) => createFileLinkButton(f, this.options.onOpenFile)));
@@ -350,7 +362,7 @@ function bare(name: string): string {
 
 /** Board texts start with the handle of whom they are for. */
 function withoutHandle(text: string): string {
-  return text.replace(/^@[\w-]+\s+/, "");
+  return text.replace(/^@[\w-]+(?:\s+|$)/, "");
 }
 
 function withoutTag(text: string): string {

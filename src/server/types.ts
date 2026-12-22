@@ -181,6 +181,7 @@ export interface TeamBoardPost {
   to: string;
   kind: TeamBoardKind;
   text: string;
+  attachments?: ChatAttachment[];
 }
 
 export interface TeamRunSummary {
@@ -211,6 +212,8 @@ export interface TeamRunRecord {
   run: TeamRunSummary;
   members: TeamMember[];
   board: TeamBoardPost[];
+  /** Copies of the files the user attached, for the agents to read. */
+  files?: Array<{ name: string; path: string }>;
 }
 
 export interface AppStatePayload {

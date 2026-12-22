@@ -24,16 +24,30 @@ Click the version pill at the top to open the setup window, then start the updat
 
 ## Input box
 
-In the **Code** tab you can paste, drop, or attach images, PDFs, and text files. The limits are 10 files per message: images up to 5 MB, PDFs up to 20 MB, text files up to 512 KB, and 25 MB in total. The **Teamwork** tab takes only text.
+In the **Code** and **Teamwork** tabs you can paste, drop, or attach images, PDFs, and text files. The limits are 10 files per message: images up to 5 MB, PDFs up to 20 MB, text files up to 512 KB, and 25 MB in total.
 
 Type `@` to mention a file and `/` for commands. Press `Shift+Tab` to change the permission mode.
+
+### Permission modes
+
+| Mode | What Claude can do |
+|---|---|
+| Plan | Reads the project and proposes, without changing files |
+| Edit | Changes files, but runs no commands |
+| Full | Changes files and also runs terminal commands without asking |
+
+In **Teamwork**, `@verifier` can run commands for its checks in every mode.
+
+### Voice
+
+The microphone button in the input box writes what you say (macOS only for now). The first use asks for **Microphone** and **Speech Recognition** permission. When on-device recognition is not available for your language, the speech may be processed by Apple.
 
 ## Model, effort and tokens
 
 Click the model name to open the menu.
 
 - **Effort** sets how much Claude thinks, from Low to Max. Higher effort spends more tokens.
-- **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. Picking a model by hand turns the mode off.
+- **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort; with **Default** it is automatic. Picking a model by hand turns the mode off.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
 - **Plan limits** (`5h` and `7d`) appear at the top after the first message and show how much of your plan is used.

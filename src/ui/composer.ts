@@ -18,10 +18,17 @@ export interface ComposerPayload {
   attachments: OutgoingAttachment[];
 }
 
+/** `text` is the whole transcript so far, not the newest piece. */
+export interface VoiceStatus {
+  state: "idle" | "starting" | "listening" | "done" | "error";
+  text: string;
+  error?: string;
+}
+
+export type VoiceAction = "start" | "poll" | "stop" | "cancel";
+
 export interface ComposerOptions {
   placeholder: string;
-  /** False where the receiver only takes text. */
-  attachments?: boolean;
   slashCommands: SlashCommandDef[];
   /** Resolves false (or rejects) when the message was not accepted, so it returns to the box. */
   onSend: (payload: ComposerPayload) => Promise<boolean>;
@@ -32,7 +39,23 @@ export interface ComposerOptions {
   searchFiles: (query: string) => Promise<string[]>;
   getWorkspacePath: () => string;
   onToast: (message: string) => void;
+  voice: (action: VoiceAction) => Promise<VoiceStatus>;
 }
+
+/** A dictation in progress. The transcript replaces only what was dictated before. */
+interface Dictation {
+  /** Text of the box before and after the caret where dictation began. */
+  before: string;
+  after: string;
+  timer: ReturnType<typeof setTimeout> | undefined;
+  stopping: boolean;
+}
+
+const VOICE_POLL_MS = 400;
+/** Only one input may use the microphone. */
+let listeningComposer: Composer | null = null;
+/** One queue for both inputs: requests never overlap, and a late cancel cannot end a newer dictation. */
+let voiceQueue: Promise<unknown> = Promise.resolve();
 
 const MIN_TEXT_HEIGHT = 44;
 const MAX_TEXT_HEIGHT = 220;
@@ -61,6 +84,7 @@ interface Mention {
 }
 
 const ICONS = {
+  mic: ["M8 2a2 2 0 0 0-2 2v4a2 2 0 0 0 4 0V4a2 2 0 0 0-2-2Z", "M3.75 7.5a4.25 4.25 0 0 0 8.5 0", "M8 11.75V14"],
   plus: ["M8 3v10", "M3 8h10"],
   slash: ["M10 2.5 6 13.5"],
   at: [
@@ -85,6 +109,10 @@ export class Composer {
   private readonly statusEl: HTMLElement;
   private readonly sendBtn: HTMLButtonElement;
   private readonly fileInput: HTMLInputElement;
+  private readonly micBtn: HTMLButtonElement;
+  private dictation: Dictation | null = null;
+  /** The status line shows the caller's text again when dictation ends. */
+  private statusText = "";
 
   private chips: Chip[] = [];
   private running = false;
@@ -132,11 +160,12 @@ export class Composer {
     this.fileInput.hidden = true;
 
     const attachBtn = iconButton("cc-cmp-tool", "plus", "Attach images, PDFs or text files");
+    this.micBtn = iconButton("cc-cmp-tool cc-cmp-mic", "mic", "Dictate a message");
+    this.micBtn.setAttribute("aria-pressed", "false");
     const slashBtn = iconButton("cc-cmp-tool", "slash", "Commands (/)");
     const mentionBtn = iconButton("cc-cmp-tool", "at", "Mention a file (@)");
     const tools = div("cc-cmp-tools");
-    if (this.takesFiles) tools.append(attachBtn);
-    tools.append(slashBtn, mentionBtn);
+    tools.append(attachBtn, this.micBtn, slashBtn, mentionBtn);
 
     this.controlsSlot = div("cc-cmp-controls");
     this.statusEl = div("cc-cmp-status");
@@ -156,6 +185,17 @@ export class Composer {
     this.element.append(this.popupEl, box, dropOverlay, this.fileInput);
 
     attachBtn.addEventListener("click", () => this.fileInput.click());
+    this.micBtn.addEventListener("click", () => this.toggleDictation());
+    // Escape also works with the focus on the mic button
+    this.element.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Escape" || !this.dictation) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      this.cancelDictation();
+    }, true);
+    // Typing, pasting or dropping ends the dictation first, so nothing gets overwritten
+    this.textarea.addEventListener("beforeinput", () => this.endDictation());
+    this.textarea.addEventListener("compositionstart", () => this.endDictation());
     slashBtn.addEventListener("click", () => this.startSlashCommand());
     mentionBtn.addEventListener("click", () => this.startMention());
     this.sendBtn.addEventListener("click", (ev) => this.handleSendClick(ev));
@@ -229,17 +269,135 @@ export class Composer {
   }
 
   public setStatus(text: string): void {
+    this.statusText = text;
+    if (!this.dictation) this.showStatus(text);
+  }
+
+  private showStatus(text: string): void {
     if (this.statusEl.textContent === text) return;
     this.statusEl.textContent = text;
     this.statusEl.title = text;
   }
 
-  /** Reads the files and adds them as chips. Problems are reported with onToast. */
-  public async addFiles(files: Iterable<File>): Promise<void> {
-    if (!this.takesFiles) {
-      this.options.onToast("The team only takes text. Mention project files with @.");
+  /* ------------------------------------------------------------------------
+     Dictation
+     ------------------------------------------------------------------------ */
+
+  /** Stops listening and keeps what was transcribed. */
+  public endDictation(): void {
+    const dictation = this.dictation;
+    if (!dictation) return;
+    this.closeDictation(dictation);
+    // The box is about to be used, so the final transcript is not written into it
+    voiceQueue = voiceQueue.then(() => this.options.voice("cancel")).catch(() => {});
+  }
+
+  private cancelDictation(): void {
+    const dictation = this.dictation;
+    if (!dictation) return;
+    this.endDictation();
+    this.textarea.value = dictation.before + dictation.after;
+    this.textarea.setSelectionRange(dictation.before.length, dictation.before.length);
+    this.handleInput();
+    this.focus();
+  }
+
+  private toggleDictation(): void {
+    const dictation = this.dictation;
+    if (dictation) {
+      if (dictation.stopping) return;
+      dictation.stopping = true;
+      clearTimeout(dictation.timer);
+      this.requestVoice(dictation, "stop");
+      this.focus();
       return;
     }
+    listeningComposer?.endDictation();
+    listeningComposer = this;
+
+    const { value, selectionStart, selectionEnd } = this.textarea;
+    const started: Dictation = {
+      before: value.slice(0, selectionStart),
+      after: value.slice(selectionEnd),
+      timer: undefined,
+      stopping: false,
+    };
+    this.dictation = started;
+    this.closePopup();
+    this.showListening("starting");
+    this.focus();
+    this.requestVoice(started, "start");
+  }
+
+  private requestVoice(dictation: Dictation, action: VoiceAction): void {
+    voiceQueue = voiceQueue.then(async () => {
+      if (this.dictation !== dictation) return;
+      let status: VoiceStatus;
+      try {
+        status = await this.options.voice(action);
+      } catch (err) {
+        status = { state: "error", text: "", error: errorText(err, "") };
+      }
+      if (this.dictation !== dictation) return;
+      this.applyVoiceStatus(dictation, status, action);
+    });
+  }
+
+  private applyVoiceStatus(dictation: Dictation, status: VoiceStatus, action: VoiceAction): void {
+    // A reply to an earlier request must not undo a stop that is already on its way
+    if (dictation.stopping && action !== "stop") {
+      if (status.state !== "error") return;
+    }
+    if (status.text) this.showTranscript(dictation, status.text);
+    const over = status.state === "done" || status.state === "idle" || status.state === "error";
+    if (over || action === "stop") {
+      this.closeDictation(dictation);
+      if (status.state === "error") {
+        this.options.onToast(status.error || "Voice input is not available.");
+      }
+      return;
+    }
+    this.showListening(status.state === "listening" ? "listening" : "starting");
+    dictation.timer = setTimeout(() => this.requestVoice(dictation, "poll"), VOICE_POLL_MS);
+  }
+
+  private showTranscript(dictation: Dictation, transcript: string): void {
+    const { before, after } = dictation;
+    const spoken = transcript.trim();
+    const head = before + (spoken && /\S$/.test(before) ? " " : "") + spoken;
+    const value = head + (spoken && /^\S/.test(after) ? " " : "") + after;
+    if (this.textarea.value === value) return;
+    this.textarea.value = value;
+    this.textarea.setSelectionRange(head.length, head.length);
+    this.recallIndex = null;
+    this.resizeText();
+    this.updateSendButton();
+    this.textarea.scrollTop = after ? this.textarea.scrollTop : this.textarea.scrollHeight;
+  }
+
+  private closeDictation(dictation: Dictation): void {
+    clearTimeout(dictation.timer);
+    this.dictation = null;
+    if (listeningComposer === this) listeningComposer = null;
+    this.showListening(null);
+  }
+
+  private showListening(state: "starting" | "listening" | null): void {
+    const label = state ? "Stop dictation (Esc cancels)" : "Dictate a message";
+    this.micBtn.title = label;
+    this.micBtn.setAttribute("aria-label", label);
+    this.micBtn.setAttribute("aria-pressed", String(state !== null));
+    this.micBtn.classList.toggle("is-starting", state === "starting");
+    this.micBtn.classList.toggle("is-listening", state === "listening");
+    this.statusEl.setAttribute("role", "status");
+    this.statusEl.classList.toggle("is-voice", state !== null);
+    this.showStatus(
+      state === "listening" ? "Listening…" : state === "starting" ? "Starting…" : this.statusText
+    );
+  }
+
+  /** Reads the files and adds them as chips. Problems are reported with onToast. */
+  public async addFiles(files: Iterable<File>): Promise<void> {
     const accepted: { chip: Chip; file: File }[] = [];
     for (const file of files) {
       if (this.chips.length >= MAX_ATTACHMENTS) {
@@ -281,10 +439,6 @@ export class Composer {
      Sending
      ------------------------------------------------------------------------ */
 
-  private get takesFiles(): boolean {
-    return this.options.attachments !== false;
-  }
-
   private isEmpty(): boolean {
     return this.textarea.value.trim() === "" && this.chips.length === 0;
   }
@@ -312,6 +466,7 @@ export class Composer {
   }
 
   private async submit(): Promise<void> {
+    this.endDictation();
     const text = this.textarea.value.trim();
 
     const command = /^(\/\S+)/.exec(text)?.[1].toLowerCase();
@@ -447,6 +602,7 @@ export class Composer {
   }
 
   private replaceText(text: string): void {
+    this.endDictation();
     this.textarea.value = text;
     this.textarea.setSelectionRange(text.length, text.length);
     this.dismissedAt = null;
@@ -457,6 +613,7 @@ export class Composer {
 
   /** Replaces a range as if typed, so undo keeps working and 'input' fires. */
   private typeText(text: string, start: number, end: number): void {
+    this.endDictation();
     this.focus();
     this.textarea.setSelectionRange(start, end);
     const typed =

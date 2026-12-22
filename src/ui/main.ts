@@ -5,8 +5,8 @@
 
 import { formatBytes, type OutgoingAttachment } from "./attachments";
 import { bridge, copyTextSafe } from "./bridge";
-import { Composer } from "./composer";
-import { classifyMemberStatus, renderPipelineGraph } from "./graph";
+import { Composer, type VoiceAction, type VoiceStatus } from "./composer";
+import { classifyMemberStatus, renderPipelineGraph, updateGraphUsage } from "./graph";
 import { HistoryPanel, type NativeHistoryEntry } from "./history-panel";
 import type { OpenTarget } from "../shared/webview-protocol";
 import { HomeView } from "./home-view";
@@ -41,6 +41,7 @@ import {
   type TeamRunSummary,
   normalizePlanLimits,
 } from "./types";
+import { agentModelName } from "./model-name";
 import { AgentPanel, TeamConversation, teamSpending } from "./team-view";
 import { describePlan, describeUsage, usageTooltip } from "./usage-view";
 
@@ -100,19 +101,19 @@ const PERMISSION_MODES: Array<{
     mode: "plan",
     label: "Plan (Read-Only)",
     shortLabel: "Plan",
-    tip: "Read, Glob, Grep only — never modifies files",
+    tip: "Reads the project and proposes a plan. Changes nothing.",
   },
   {
     mode: "edit",
     label: "Edit Files",
     shortLabel: "Edit",
-    tip: "Read, Edit, Write, Glob, Grep",
+    tip: "Reads and changes files. Runs no terminal commands.",
   },
   {
     mode: "full",
     label: "Full Agent (Edit + Bash)",
     shortLabel: "Full",
-    tip: "Read, Edit, Write, Glob, Grep, and Bash terminal commands",
+    tip: "Changes files and runs terminal commands, such as tests, installs and git, without asking first.",
   },
 ];
 
@@ -221,6 +222,9 @@ class ClaudeTeamworkUI {
   private modelGroupEl!: HTMLElement;
   private modelPickerWrapEl!: HTMLElement;
   private modeCycleBtn!: HTMLButtonElement;
+  private modeMenu!: HTMLElement;
+  private modeMenuItems: HTMLButtonElement[] = [];
+  private modeMenuNote!: HTMLElement;
   private modelTriggerBtn!: HTMLButtonElement;
   private modelTriggerLabel!: HTMLElement;
   private modelPopover!: HTMLElement;
@@ -289,6 +293,9 @@ class ClaudeTeamworkUI {
         !this.modelTriggerBtn.contains(target)
       ) {
         this.setModelPopoverOpen(false);
+      }
+      if (target && !this.modeMenu.contains(target) && !this.modeCycleBtn.contains(target)) {
+        this.setModeMenuOpen(false);
       }
     });
 
@@ -633,6 +640,7 @@ class ClaudeTeamworkUI {
     this.modelTriggerBtn.append(this.modelTriggerLabel, this.modelTriggerEffort, caret);
     this.modelTriggerBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
+      this.setModeMenuOpen(false);
       this.setModelPopoverOpen(!this.modelPopoverOpen);
     });
 
@@ -712,7 +720,18 @@ class ClaudeTeamworkUI {
     // The same setting as one compact button, for the inputs
     this.modeCycleBtn = el("button", "cc-mode-cycle") as HTMLButtonElement;
     this.modeCycleBtn.type = "button";
-    this.modeCycleBtn.addEventListener("click", () => this.cyclePermissionMode());
+    this.modeCycleBtn.setAttribute("aria-haspopup", "menu");
+    this.modeCycleBtn.setAttribute("aria-expanded", "false");
+    this.modeCycleBtn.addEventListener("click", () => {
+      this.setModelPopoverOpen(false);
+      this.setModeMenuOpen(this.modeMenu.classList.contains("is-hidden"));
+    });
+    this.modeCycleBtn.addEventListener("keydown", (ev) => {
+      if (ev.key !== "ArrowUp" && ev.key !== "ArrowDown") return;
+      ev.preventDefault();
+      this.setModeMenuOpen(true);
+    });
+    this.buildModeMenu();
 
     // 3. Main Views Container
     const main = el("main", "cc-main");
@@ -808,6 +827,7 @@ class ClaudeTeamworkUI {
         this.searchWorkspaceFiles(query, this.activeSession?.workspacePath),
       getWorkspacePath: () => this.chatWorkspacePath(),
       onToast: (message) => this.showToast(message),
+      voice: (action) => this.callVoice(action),
     });
     this.composerDockEl = el("div", "cc-composer-dock");
     this.composerDockEl.appendChild(this.composer.element);
@@ -878,6 +898,7 @@ class ClaudeTeamworkUI {
         if (await copyTextSafe(text)) this.showToast("Copied response");
       },
       buildErrorCard: (text) => this.buildErrorCard(text),
+      buildAttachments: buildMessageAttachments,
     });
 
     this.agentPanel = new AgentPanel({
@@ -890,19 +911,20 @@ class ClaudeTeamworkUI {
       onStop: (name) => void this.stopTeamRun(name),
       onOpenFile: (p) => void bridge.openFileInSidePane(p, this.teamWorkspacePath()),
       onClose: () => this.showAgent(null),
+      getModels: () => this.state.models,
     });
 
     this.teamComposer = new Composer({
       placeholder: TEAM_GOAL_PLACEHOLDER,
-      attachments: false,
       slashCommands: TEAM_SLASH_COMMANDS,
-      onSend: (payload) => this.sendToTeam(payload.text),
+      onSend: (payload) => this.sendToTeam(payload.text, payload.attachments),
       onStop: () => void this.stopTeamRun(),
       onSlashCommand: (cmd, remainder) => this.runTeamSlashCommand(cmd, remainder),
       onCycleMode: () => this.cyclePermissionMode(),
       searchFiles: (query) => this.searchWorkspaceFiles(query, this.teamWorkspacePath()),
       getWorkspacePath: () => this.teamWorkspacePath(),
       onToast: (message) => this.showToast(message),
+      voice: (action) => this.callVoice(action),
     });
     this.teamTargetEl = el("div", "cc-team-target is-hidden");
     this.teamDockEl = el("div", "cc-composer-dock");
@@ -997,6 +1019,10 @@ class ClaudeTeamworkUI {
   private switchTab(tab: ActiveTab): void {
     const previous = this.activeTab;
     this.activeTab = tab;
+    if (tab !== previous) {
+      this.composer.endDictation();
+      this.teamComposer.endDictation();
+    }
     this.showActiveTab();
     if (tab === "settings") {
       this.renderSettingsView();
@@ -1025,6 +1051,7 @@ class ClaudeTeamworkUI {
     const composer =
       tab === "code" ? this.composer : tab === "teamwork" ? this.teamComposer : null;
     this.setModelPopoverOpen(false);
+    this.setModeMenuOpen(false);
     this.controlBarEl.classList.toggle("is-hidden", composer !== null || tab === "home");
     this.modelPopover.classList.toggle("is-upward", composer !== null);
     this.teamOptionsEl.classList.toggle("is-hidden", tab !== "teamwork");
@@ -1089,6 +1116,86 @@ class ClaudeTeamworkUI {
     );
     const next = PERMISSION_MODES[(current + 1) % PERMISSION_MODES.length];
     void this.setPermissionMode(next.mode);
+    this.showToast(`${next.label}: ${next.tip}`);
+  }
+
+  private async callVoice(action: VoiceAction): Promise<VoiceStatus> {
+    const res = await bridge.callTool<Partial<VoiceStatus>>("app_voice", { action });
+    const states: VoiceStatus["state"][] = ["idle", "starting", "listening", "done", "error"];
+    const state = states.find((s) => s === res?.state) ?? "error";
+    return {
+      state,
+      text: typeof res?.text === "string" ? res.text : "",
+      error: typeof res?.error === "string" ? res.error : undefined,
+    };
+  }
+
+  /** The three modes with what each may do, opened from the button in the inputs. */
+  private buildModeMenu(): void {
+    const menu = el("div", "cc-mode-menu is-hidden");
+    menu.setAttribute("role", "menu");
+    menu.setAttribute("aria-label", "Permission mode");
+    this.modeMenuItems = PERMISSION_MODES.map((p) => {
+      const item = el("button", "cc-mode-item") as HTMLButtonElement;
+      item.type = "button";
+      item.tabIndex = -1;
+      item.dataset.perm = p.mode;
+      item.setAttribute("role", "menuitemradio");
+      const mark = el("span", "cc-mode-item-mark", "✓");
+      mark.setAttribute("aria-hidden", "true");
+      const text = el("span", "cc-mode-item-text");
+      text.append(el("span", "cc-mode-item-name", p.label), el("span", "cc-mode-item-tip", p.tip));
+      item.append(mark, text);
+      item.addEventListener("click", () => {
+        this.setModeMenuOpen(false, true);
+        void this.setPermissionMode(p.mode);
+      });
+      menu.appendChild(item);
+      return item;
+    });
+    this.modeMenuNote = el("div", "cc-mode-menu-note", "The verifier can run commands for its checks in every mode.");
+    this.modeMenuNote.setAttribute("role", "note");
+    menu.appendChild(this.modeMenuNote);
+
+    menu.addEventListener("keydown", (ev) => {
+      const items = this.modeMenuItems;
+      const current = items.indexOf(document.activeElement as HTMLButtonElement);
+      const next: Record<string, number> = {
+        ArrowDown: current + 1,
+        ArrowUp: current - 1,
+        Home: 0,
+        End: items.length - 1,
+      };
+      if (ev.key === "Escape") {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.setModeMenuOpen(false, true);
+      } else if (ev.key === "Tab") {
+        this.setModeMenuOpen(false, true);
+      } else if (ev.key in next) {
+        ev.preventDefault();
+        items[(next[ev.key] + items.length) % items.length].focus();
+      }
+    });
+    this.modeMenu = menu;
+  }
+
+  private setModeMenuOpen(open: boolean, refocus = false): void {
+    if (!this.modeMenu) return;
+    const wasOpen = !this.modeMenu.classList.contains("is-hidden");
+    this.modeMenu.classList.toggle("is-hidden", !open);
+    this.modeCycleBtn.setAttribute("aria-expanded", String(open));
+    if (open) {
+      // Anchored to the whole input, so it fits a narrow panel
+      this.modelDockEl(this.activeTab).appendChild(this.modeMenu);
+      this.modeMenuNote.classList.toggle("is-hidden", this.activeTab !== "teamwork");
+      this.modeMenu.style.maxHeight = `${Math.max(140, this.modelDockEl(this.activeTab).offsetTop - 8)}px`;
+      this.modeMenuItems
+        .find((item) => item.dataset.perm === this.state.config.permissionMode)
+        ?.focus();
+    } else if (wasOpen && refocus) {
+      this.modeCycleBtn.focus();
+    }
   }
 
   /** Picking a model by hand turns economy mode off, which would override it. */
@@ -1148,17 +1255,16 @@ class ClaudeTeamworkUI {
   private renderSpendingControls(): void {
     const { economy, effort } = this.state.config;
     const index = Math.max(0, EFFORTS.findIndex((e) => e.id === effort));
-    const name = economy ? "Automatic" : EFFORTS[index].label;
+    const name = economy && index === 0 ? "Automatic" : EFFORTS[index].label;
     this.effortLabelEl.textContent = `Effort (${name})`;
     this.effortSlider.value = String(index);
-    this.effortSlider.disabled = economy;
     this.effortSlider.setAttribute("aria-valuetext", name);
     this.effortSlider.title = "Higher effort thinks more and spends more tokens";
     this.economyCheckbox.checked = economy;
     const economyText =
       this.activeTab === "teamwork"
-        ? "Economy mode: Opus plans, and each task gets the cheapest model that can do it"
-        : "Economy mode: Opus in Plan, Sonnet in Edit and Full";
+        ? "Economy mode: chooses the models (Opus plans, each task gets the cheapest that can do it). You can still set the effort."
+        : "Economy mode: chooses the model (Opus in Plan, Sonnet in Edit and Full). You can still set the effort.";
     this.economyTextEl.textContent = economyText;
     for (const select of [
       this.leadModelSelect,
@@ -1170,11 +1276,11 @@ class ClaudeTeamworkUI {
     }
 
     const model = this.modelLabel(this.state.config.defaultModel) || "Model";
-    const effortSuffix = !economy && index > 0 ? ` · ${EFFORTS[index].label}` : "";
+    const effortSuffix = index > 0 ? ` · ${EFFORTS[index].label}` : "";
     this.modelTriggerLabel.textContent = economy ? "Economy" : model;
     this.modelTriggerEffort.textContent = effortSuffix;
     this.modelTriggerBtn.title = economy
-      ? economyText
+      ? `${economyText}${effortSuffix}`
       : `Model: ${model}${effortSuffix}`;
   }
 
@@ -1369,8 +1475,11 @@ class ClaudeTeamworkUI {
     const info = PERMISSION_MODES.find((p) => p.mode === active) || PERMISSION_MODES[1];
     this.modeCycleBtn.dataset.perm = info.mode;
     this.modeCycleBtn.textContent = info.shortLabel;
-    this.modeCycleBtn.title = `${info.label}: ${info.tip}. Click or press Shift+Tab to change.`;
+    this.modeCycleBtn.title = `${info.label}: ${info.tip} Click to choose, or press Shift+Tab.`;
     this.modeCycleBtn.setAttribute("aria-label", `Permission mode: ${info.label}`);
+    for (const item of this.modeMenuItems) {
+      item.setAttribute("aria-checked", String(item.dataset.perm === info.mode));
+    }
   }
 
   private renderModelPopoverList(): void {
@@ -1602,16 +1711,7 @@ class ClaudeTeamworkUI {
           workspacePath: sessionId
             ? undefined
             : this.state.config.workspacePath || undefined,
-          attachments:
-            attachments.length > 0
-              ? attachments.map((a) => ({
-                  name: a.name,
-                  mediaType: a.mediaType,
-                  data: a.data,
-                  size: a.size,
-                  previewDataUrl: a.previewDataUrl,
-                }))
-              : undefined,
+          attachments: attachmentArgs(attachments),
         }
       );
       sentTo = res.sessionId || res.id || sessionId;
@@ -2407,10 +2507,16 @@ class ClaudeTeamworkUI {
   }
 
   /** The first message starts a team; the next ones go to it, or to the chosen agent. */
-  private async sendToTeam(text: string): Promise<boolean> {
+  private async sendToTeam(text: string, files: OutgoingAttachment[]): Promise<boolean> {
+    const attachments = attachmentArgs(files);
     if (this.activeRunId) {
       const runId = this.activeRunId;
-      await bridge.callTool("app_team_message", { runId, target: this.teamTarget, message: text });
+      await bridge.callTool("app_team_message", {
+        runId,
+        target: this.teamTarget,
+        message: text,
+        attachments,
+      });
       if (this.activeRunId === runId) {
         this.setTeamTarget("team");
         await this.pollTeamRun(true);
@@ -2421,6 +2527,7 @@ class ClaudeTeamworkUI {
 
     const res = await bridge.callTool<{ runId?: string }>("app_team_start", {
       goal: text,
+      attachments,
       workspacePath: this.state.config.workspacePath || undefined,
       permissionMode: this.state.config.permissionMode,
     });
@@ -2637,14 +2744,25 @@ class ClaudeTeamworkUI {
       compact,
       this.openAgent,
       this.activeRun.status,
-      this.teamMembers.map((m) => [m.name, m.status, m.taskTitle, m.activeModel ?? m.model]),
+      // Tokens are left out: they are updated in place below
+      this.teamMembers.map((m) => [
+        m.name,
+        m.status,
+        m.taskTitle,
+        agentModelName(m, this.state.models),
+        m.effort,
+      ]),
     ]);
-    if (signature === this.graphSignature) return;
+    if (signature === this.graphSignature) {
+      updateGraphUsage(this.graphEl, this.teamMembers, this.state.models);
+      return;
+    }
     this.graphSignature = signature;
     this.graphEl.replaceChildren(
       renderPipelineGraph(this.teamMembers, this.activeRun.status, {
         compact,
         selected: this.openAgent,
+        models: this.state.models,
         onSelectMember: (name) =>
           this.showAgent(stripAt(name) === this.openAgent ? null : name),
       })
@@ -3131,6 +3249,17 @@ function createClockSvg(size: number): SVGSVGElement {
     svg.appendChild(p);
   }
   return svg;
+}
+
+function attachmentArgs(attachments: OutgoingAttachment[]) {
+  if (attachments.length === 0) return undefined;
+  return attachments.map(({ name, mediaType, data, size, previewDataUrl }) => ({
+    name,
+    mediaType,
+    data,
+    size,
+    previewDataUrl,
+  }));
 }
 
 function buildMessageAttachments(attachments: ChatItemAttachment[]): HTMLElement {

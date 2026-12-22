@@ -158,6 +158,29 @@
   fill: currentColor;
 }
 
+/* Dictation --------------------------------------------------------------- */
+.cc-cmp-mic.is-starting {
+  color: var(--cc-warning);
+}
+
+.cc-cmp-mic.is-listening,
+.cc-cmp-mic.is-listening:hover {
+  background: var(--cc-danger);
+  color: #ffffff;
+  animation: cc-cmp-listen 1.3s ease-in-out infinite;
+}
+
+.cc-cmp-status.is-voice {
+  color: var(--cc-danger);
+  font-weight: 600;
+}
+
+@keyframes cc-cmp-listen {
+  50% {
+    opacity: 0.55;
+  }
+}
+
 /* Attachments ------------------------------------------------------------- */
 .cc-cmp-chips {
   display: flex;
@@ -341,5 +364,9 @@
 @media (prefers-reduced-motion: reduce) {
   .cc-cmp-spinner {
     animation-duration: 3s;
+  }
+
+  .cc-cmp-mic.is-listening {
+    animation: none;
   }
 }

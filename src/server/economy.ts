@@ -18,8 +18,13 @@ const WORKER_CHOICE: Record<TaskDifficulty, ModelChoice> = {
   hard: { model: "opus", effort: "medium" },
 };
 
-export function chooseForTask(difficulty: TaskDifficulty): ModelChoice {
-  return WORKER_CHOICE[difficulty];
+/** The effort the user chose wins; `default` keeps the economy one. */
+export function withEffort(choice: ModelChoice, effort: EffortSetting = "default"): ModelChoice {
+  return effort === "default" ? choice : { ...choice, effort };
+}
+
+export function chooseForTask(difficulty: TaskDifficulty, effort?: EffortSetting): ModelChoice {
+  return withEffort(WORKER_CHOICE[difficulty], effort);
 }
 
 /** One step up, for a worker whose result did not pass the audit. */
@@ -27,8 +32,8 @@ export function harder(difficulty: TaskDifficulty): TaskDifficulty {
   return difficulty === "simple" ? "normal" : "hard";
 }
 
-export function chooseForChat(mode: PermissionMode): ModelChoice {
-  return mode === "plan" ? PLANNER : WORKER_CHOICE.normal;
+export function chooseForChat(mode: PermissionMode, effort?: EffortSetting): ModelChoice {
+  return withEffort(mode === "plan" ? PLANNER : WORKER_CHOICE.normal, effort);
 }
 
 /**

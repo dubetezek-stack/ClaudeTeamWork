@@ -24,6 +24,7 @@ import {
 } from "./platform";
 import { MAX_PARALLEL_WORKERS, TeamworkEngine } from "./teamwork-engine";
 import { latestPlanLimits } from "./usage";
+import { VoiceInput } from "./voice";
 import { listWorkspaceFiles } from "./workspace-files";
 import { EFFORT_SETTINGS } from "./types";
 import type {
@@ -363,6 +364,37 @@ const SaveConfigInputSchema = z.object({
   removeCustomModelId: z.string().optional(),
 });
 
+const AttachmentsSchema = z
+  .array(
+    z.object({
+      name: z.string(),
+      mediaType: z.string(),
+      data: z.string(),
+      size: z.number().optional(),
+      previewDataUrl: z.string().optional(),
+    })
+  )
+  .optional();
+
+const ATTACHMENTS_JSON_SCHEMA = {
+  type: "array",
+  items: {
+    type: "object",
+    properties: {
+      name: { type: "string" },
+      mediaType: { type: "string" },
+      data: { type: "string", description: "Base64 file content" },
+      size: { type: "number" },
+      previewDataUrl: { type: "string" },
+    },
+    required: ["name", "mediaType", "data"],
+  },
+};
+
+const VoiceInputSchema = z.object({
+  action: z.enum(["start", "poll", "stop", "cancel"]),
+});
+
 const ChatSendInputSchema = z.object({
   sessionId: z.string().optional(),
   // May be empty when there are attachments; ChatSessionManager checks it.
@@ -370,17 +402,7 @@ const ChatSendInputSchema = z.object({
   model: z.string().optional(),
   permissionMode: PermissionModeSchema.optional(),
   workspacePath: z.string().optional(),
-  attachments: z
-    .array(
-      z.object({
-        name: z.string(),
-        mediaType: z.string(),
-        data: z.string(),
-        size: z.number().optional(),
-        previewDataUrl: z.string().optional(),
-      })
-    )
-    .optional(),
+  attachments: AttachmentsSchema,
 });
 
 const WorkspaceSearchInputSchema = z.object({
@@ -404,7 +426,8 @@ const ChatSessionIdSchema = z.object({
 });
 
 const TeamStartInputSchema = z.object({
-  goal: z.string().min(1),
+  // May be empty when there are attachments; TeamworkEngine checks it.
+  goal: z.string().default(""),
   workspacePath: z.string().optional(),
   leadModel: z.string().optional(),
   workerModel: z.string().optional(),
@@ -412,6 +435,7 @@ const TeamStartInputSchema = z.object({
   parallelWorkers: z.number().min(0).max(MAX_PARALLEL_WORKERS).optional(),
   permissionMode: PermissionModeSchema.optional(),
   useNativeAgentTeams: z.boolean().optional(),
+  attachments: AttachmentsSchema,
 });
 
 const TeamPollInputSchema = z.object({
@@ -428,7 +452,8 @@ const TeamStopInputSchema = z.object({
 const TeamMessageInputSchema = z.object({
   runId: z.string().min(1),
   target: z.string().min(1),
-  message: z.string().min(1),
+  message: z.string().default(""),
+  attachments: AttachmentsSchema,
 });
 
 function formatAppToolResponse<T extends Record<string, unknown>>(res: T) {
@@ -451,6 +476,7 @@ async function main(): Promise<void> {
   const modelEngine = new ModelDiscoveryEngine(configDir);
   const chatManager = new ChatSessionManager(dataDir);
   const teamworkEngine = new TeamworkEngine(dataDir);
+  const voice = new VoiceInput();
 
   // Trigger non-blocking background refresh on startup if cache > 6 hours old
   modelEngine.ensureFreshInBackground(
@@ -676,20 +702,7 @@ async function main(): Promise<void> {
               model: { type: "string" },
               permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
               workspacePath: { type: "string" },
-              attachments: {
-                type: "array",
-                items: {
-                  type: "object",
-                  properties: {
-                    name: { type: "string" },
-                    mediaType: { type: "string" },
-                    data: { type: "string", description: "Base64 file content" },
-                    size: { type: "number" },
-                    previewDataUrl: { type: "string" },
-                  },
-                  required: ["name", "mediaType", "data"],
-                },
-              },
+              attachments: ATTACHMENTS_JSON_SCHEMA,
             },
             required: ["prompt"],
           },
@@ -789,8 +802,8 @@ async function main(): Promise<void> {
               parallelWorkers: { type: "number" },
               permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
               useNativeAgentTeams: { type: "boolean" },
+              attachments: ATTACHMENTS_JSON_SCHEMA,
             },
-            required: ["goal"],
           },
           _meta: APP_ONLY_META,
         },
@@ -832,9 +845,25 @@ async function main(): Promise<void> {
             properties: {
               runId: { type: "string" },
               target: { type: "string" },
-              message: { type: "string" },
+              message: {
+                type: "string",
+                description: "May be empty when there is at least one attachment",
+              },
+              attachments: ATTACHMENTS_JSON_SCHEMA,
             },
-            required: ["runId", "target", "message"],
+            required: ["runId", "target"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_voice",
+          description: "Dictate a message with the microphone (macOS): start, poll, stop or cancel.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              action: { type: "string", enum: ["start", "poll", "stop", "cancel"] },
+            },
+            required: ["action"],
           },
           _meta: APP_ONLY_META,
         },
@@ -1010,9 +1039,15 @@ async function main(): Promise<void> {
             parsed.runId,
             parsed.target,
             parsed.message,
-            effectiveConfig().config
+            effectiveConfig().config,
+            parsed.attachments
           );
           return formatAppToolResponse(res);
+        }
+
+        case "app_voice": {
+          const { action } = VoiceInputSchema.parse(args);
+          return formatAppToolResponse({ ...(await voice[action]()) });
         }
 
         default:
@@ -1032,8 +1067,12 @@ async function main(): Promise<void> {
   });
 
   // The host closes stdin when it goes away; exiting also stops every running agent.
-  process.stdin.once("end", () => process.exit(0));
-  process.stdin.once("close", () => process.exit(0));
+  const exit = () => {
+    voice.dispose();
+    process.exit(0);
+  };
+  process.stdin.once("end", exit);
+  process.stdin.once("close", exit);
 
   const transport = new StdioServerTransport(process.stdin, process.stdout, {
     maxBufferSize: MAX_MESSAGE_BYTES,

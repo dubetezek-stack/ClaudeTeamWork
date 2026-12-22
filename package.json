@@ -10,7 +10,7 @@
     "export:portable": "node scripts/export-portable.mjs",
     "package:extension": "node scripts/package-extension.mjs",
     "install:extension": "./install-extension.command",
-    "test": "node tests/behavior.mjs && node tests/chat-features.mjs && node tests/verify.mjs"
+    "test": "node tests/behavior.mjs && node tests/chat-features.mjs && node tests/voice.mjs && node tests/verify.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

@@ -73,7 +73,7 @@ const PLAN = JSON.stringify({
   verificationCriteria: "check",
 });
 
-function start(name, scenario, options = {}, parallelWorkers = 2) {
+function start(name, scenario, options = {}, parallelWorkers = 2, input = {}) {
   const ws = path.join(tmp, name.replace(/\W+/g, "-"));
   fs.mkdirSync(ws);
   fs.writeFileSync(
@@ -86,11 +86,15 @@ function start(name, scenario, options = {}, parallelWorkers = 2) {
     verifierModel: "", parallelWorkers: 2, permissionMode: "edit", useNativeAgentTeams: false,
     ...options,
   };
-  const { runId } = engine.startRun({ goal: "goal", workspacePath: ws, parallelWorkers: parallelWorkers || undefined }, defaults);
+  const { runId } = engine.startRun(
+    { goal: "goal", workspacePath: ws, parallelWorkers: parallelWorkers || undefined, ...input },
+    defaults
+  );
   const run = {
     poll: (outputOf) => engine.pollRun(runId, undefined, outputOf),
     member: (m) => run.poll().members.find((x) => x.name === m),
-    say: (to, msg, changed) => engine.postUserMessage(runId, to, msg, { ...defaults, ...changed }),
+    say: (to, msg, changed, files) =>
+      engine.postUserMessage(runId, to, msg, { ...defaults, ...changed }, files),
     stop: (m) => engine.stopRun(runId, m),
     calls: (role) => {
       const f = path.join(ws, "calls.jsonl");
@@ -143,6 +147,53 @@ const tests = {
       assert.equal(flag(call, "--tools"), flag(call, "--allowedTools"));
       assert.ok(call.args.includes("--strict-mcp-config"));
     }
+  },
+  async "economy mode uses the chosen effort, also in the fix round"() {
+    const plan = JSON.parse(PLAN);
+    plan.workers[0].difficulty = "simple";
+    const r = start(
+      "economy-effort",
+      { lead: [{ text: JSON.stringify(plan) }], verifier: [{ text: "[fix:@w1] typo" }, {}] },
+      { economy: true, effort: "high" }
+    );
+    assert.equal((await r.finish()).status, "done");
+    assert.ok(r.calls().every((c) => flag(c, "--effort") === "high"));
+    assert.deepEqual(r.calls("w1").map((c) => flag(c, "--model")), ["haiku", "sonnet"]);
+    assert.deepEqual(r.calls("w2").map((c) => flag(c, "--model")), ["sonnet"]);
+  },
+  async "attached files are saved and given to every agent"() {
+    const file = (name, text) => ({
+      name, mediaType: "text/plain", data: Buffer.from(text).toString("base64"),
+    });
+    const r = start("attach", {}, {}, 2, { goal: "", attachments: [file("../../x.txt", "hello")] });
+    assert.equal((await r.finish()).status, "done");
+    const [post] = r.poll().board;
+    assert.equal(post.text, "@lead Goal: See the attached files.");
+    assert.equal(post.attachments[0].name, "../../x.txt");
+
+    const folder = flag(r.calls("lead")[0], "--add-dir");
+    const [saved] = fs.readdirSync(folder);
+    assert.match(saved, /^[0-9a-f]{8}-x\.txt$/);
+    assert.equal(path.basename(path.dirname(folder)), "team-attachments");
+    assert.equal(fs.readFileSync(path.join(folder, saved), "utf8"), "hello");
+    for (const call of r.calls()) {
+      assert.ok(call.prompt.includes(path.join(folder, saved)), call.role);
+      assert.ok(call.args[call.args.indexOf("--add-dir") + 2].startsWith("--"));
+    }
+
+    r.say("w1", "", {}, [file("notes.md", "more")]);
+    await r.finish();
+    assert.match(r.calls("w1")[1].prompt, /See the attached files\.[^]*-notes\.md \(notes\.md\)/);
+    const message = r.poll().board.find((p) => p.text === "@w1 See the attached files.");
+    assert.equal(message.attachments[0].name, "notes.md");
+  },
+  async "an invalid attachment leaves nothing behind"() {
+    const bad = [{ name: "a.bin", mediaType: "application/octet-stream", data: "AAAA" }];
+    const ws = path.join(tmp, "badfile");
+    const engine = new TeamworkEngine(ws);
+    assert.throws(() => engine.startRun({ goal: "goal", attachments: bad }, {}), /not a supported/);
+    assert.equal(engine.listSummaries().length, 0);
+    assert.ok(!fs.existsSync(path.join(ws, "team-attachments")));
   },
   async "economy mode allows a single worker"() {
     const plan = JSON.parse(PLAN);

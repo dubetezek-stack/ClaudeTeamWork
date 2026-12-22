@@ -261,8 +261,10 @@ export interface SendChatInput {
 
 type ContentBlock = Record<string, unknown>;
 
-interface PreparedAttachment {
+export interface PreparedAttachment {
   meta: ChatAttachment;
+  /** The decoded file content. */
+  bytes: Buffer;
   block: ContentBlock;
 }
 
@@ -291,7 +293,7 @@ function decodeUtf8(bytes: Buffer): string | null {
 }
 
 /** Validates the files sent with a message and builds their API content blocks. */
-function prepareAttachments(inputs: AttachmentInput[]): PreparedAttachment[] {
+export function prepareAttachments(inputs: AttachmentInput[]): PreparedAttachment[] {
   if (inputs.length > MAX_ATTACHMENTS) {
     throw new Error(
       `Too many attachments: ${inputs.length}. You can send up to ${MAX_ATTACHMENTS} per message.`
@@ -361,11 +363,12 @@ function prepareAttachments(inputs: AttachmentInput[]): PreparedAttachment[] {
     }
 
     if (kind === "text") {
-      return { meta, block: { type: "text", text: `Attached file: ${name}\n\n${text}` } };
+      return { meta, bytes, block: { type: "text", text: `Attached file: ${name}\n\n${text}` } };
     }
     const source = { type: "base64", media_type: mediaType, data: bytes.toString("base64") };
     return {
       meta,
+      bytes,
       block:
         kind === "image"
           ? { type: "image", source }
@@ -475,7 +478,7 @@ export class ChatSessionManager {
       input.permissionMode || session?.permissionMode || defaults.permissionMode || "edit";
     const economy = defaults.economy ?? false;
     const { model, effort } = economy
-      ? chooseForChat(permissionMode)
+      ? chooseForChat(permissionMode, defaults.effort)
       : {
           model: input.model?.trim() || session?.model || defaults.model || "default",
           effort: defaults.effort ?? "default",

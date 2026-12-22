@@ -3,8 +3,9 @@
    Renders @lead -> parallel @worker-* nodes -> @verifier with animated edges.
    ========================================================================== */
 
-import { shortModelName } from "./model-name";
-import type { TeamMember } from "./types";
+import { agentModelName, effortName } from "./model-name";
+import type { ClaudeModelInfo, TeamMember } from "./types";
+import { describeUsage, formatTokens, totalTokens, usageTooltip } from "./usage-view";
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
@@ -48,6 +49,8 @@ export interface GraphOptions {
   compact?: boolean;
   selected?: string | null;
   onSelectMember?: (memberName: string) => void;
+  /** Tell the version of an agent that only has an alias; newest first. */
+  models?: ClaudeModelInfo[];
 }
 
 interface NodeSize {
@@ -63,7 +66,7 @@ const MAX_WORKERS_IN_COLUMN = 6;
 export function renderPipelineGraph(
   members: TeamMember[],
   runStatus: string,
-  { compact = false, selected, onSelectMember }: GraphOptions = {}
+  { compact = false, selected, onSelectMember, models = [] }: GraphOptions = {}
 ): SVGSVGElement {
   const leadNode: TeamMember =
     members.find(
@@ -129,10 +132,10 @@ export function renderPipelineGraph(
 
   const isGrid = workerNodes.length > MAX_WORKERS_IN_COLUMN;
   const size: NodeSize = compact
-    ? { w: 104, h: 32, compact, showTask: false }
-    : { w: isGrid ? 172 : 194, h: isGrid ? 40 : 50, compact, showTask: !isGrid };
+    ? { w: 112, h: 44, compact, showTask: false }
+    : { w: isGrid ? 172 : 194, h: isGrid ? 53 : 66, compact, showTask: !isGrid };
   const { w: nodeW, h: nodeH } = size;
-  const gapX = compact ? 20 : 64;
+  const gapX = compact ? 14 : 64;
   const gapY = compact ? 6 : 8;
   const padX = compact ? 2 : 10;
   const padY = 6;
@@ -163,24 +166,22 @@ export function renderPipelineGraph(
     "aria-label": "Agents in this team",
   });
   svg.style.maxWidth = `${Math.round(totalWidth * 1.15)}px`;
-  svg.style.minWidth = `${Math.round(totalWidth * (compact ? 0.8 : isGrid ? 0.55 : 0.7))}px`;
+  svg.style.minWidth = `${Math.round(totalWidth * (compact ? 0.78 : isGrid ? 0.55 : 0.7))}px`;
   // A large team scrolls instead of shrinking until it cannot be read
-  if (isGrid) svg.style.maxHeight = "none";
+  if (isGrid || totalHeight > 320) svg.style.maxHeight = "none";
 
   const centerY = totalHeight / 2 - nodeH / 2;
   const leadState = classifyMemberStatus(leadNode.status);
   const verifierState = classifyMemberStatus(verifierNode.status);
 
   const draw = (member: TeamMember, x: number, y: number) =>
-    drawMemberNode(
-      member,
-      x,
-      y,
-      size,
-      selected != null && stripAt(selected) === stripAt(member.name),
+    drawMemberNode(member, x, y, size, {
+      models,
+      isSelected: selected != null && stripAt(selected) === stripAt(member.name),
       // Placeholders have no details to show
-      members.includes(member) ? onSelectMember : undefined
-    );
+      isPlaceholder: !members.includes(member),
+      onSelectMember,
+    });
 
   const edgesGroup = createSvgEl("g");
   const nodesGroup = createSvgEl("g");
@@ -313,21 +314,32 @@ function drawMemberNode(
   x: number,
   y: number,
   { w, h, compact, showTask }: NodeSize,
-  isSelected: boolean,
-  onSelectMember?: (name: string) => void
+  {
+    models,
+    isSelected,
+    isPlaceholder,
+    onSelectMember,
+  }: {
+    models: ClaudeModelInfo[];
+    isSelected: boolean;
+    isPlaceholder: boolean;
+    onSelectMember?: (name: string) => void;
+  }
 ): SVGGElement {
   const state = classifyMemberStatus(member.status);
   const color = STATE_COLORS[state];
-  const stateLabel = member.status === "stopped" ? "Stopped" : STATE_LABELS[state];
+  const stateLabel = statusLabel(member);
   const handle = `@${stripAt(member.name)}`;
-  const model = shortModelName(member.activeModel ?? member.model);
+  const model = agentModelName(member, models);
   const g = createSvgEl("g", {
     class: `cc-node-group status-${state}${isSelected ? " is-selected" : ""}`,
     transform: `translate(${x}, ${y})`,
   });
 
   const tooltip = createSvgEl("title");
-  tooltip.textContent = `${[handle, stateLabel, model].filter(Boolean).join(" · ")}\n${member.taskTitle}`;
+  tooltip.textContent = isPlaceholder
+    ? `${handle} · ${stateLabel}\n${member.taskTitle}`
+    : memberTooltip(member, models);
   g.append(
     tooltip,
     createSvgEl("rect", { x: 0, y: 0, width: w, height: h, rx: 8, ry: 8, class: "cc-node-box" })
@@ -350,33 +362,48 @@ function drawMemberNode(
     "font-weight": "700",
     "font-family": "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
   });
-  name.textContent = truncate(handle, compact ? 14 : showTask ? 23 : 20);
+  name.textContent = truncate(handle, compact ? 15 : showTask ? 23 : 20);
   g.appendChild(name);
 
+  const line = (lineY: number, size: number, text: string, attrs: Record<string, string> = {}) => {
+    const el = createSvgEl("text", {
+      x: compact ? 7 : 11,
+      y: lineY,
+      fill: "currentColor",
+      "font-size": size,
+      ...attrs,
+    });
+    el.textContent = text;
+    g.appendChild(el);
+    return el;
+  };
+
+  // Placeholders have no model, effort or tokens yet
+  const effort = effortName(member.effort);
+  const modelLine = isPlaceholder
+    ? ""
+    : [truncate(model, showTask ? 15 : 12), compact && effort === "Default effort" ? "Default" : effort]
+        .filter(Boolean)
+        .join(" · ");
+
   if (compact) {
-    const modelText = createSvgEl("text", { x: 18, y: 25, fill: "currentColor", opacity: "0.68", "font-size": "8.5" });
-    modelText.textContent = truncate(model || stateLabel, 18);
-    g.appendChild(modelText);
+    line(26, 8.4, modelLine || stateLabel, { "font-weight": "600" });
+    const tokens = line(37, 8.4, "", { opacity: "0.68", class: "cc-node-tokens", "data-form": "short" });
+    if (!isPlaceholder) tokens.textContent = tokensText(member, true);
   } else {
-    const detail = createSvgEl("text", { x: 11, y: 32, fill: "currentColor", "font-size": "10" });
+    const detail = line(32, 10, "");
     const status = createSvgEl("tspan", { fill: color, "font-weight": "700" });
     status.textContent = stateLabel;
-    detail.appendChild(status);
-    if (model) {
-      const modelText = createSvgEl("tspan", { "font-weight": "600" });
-      modelText.textContent = `  ·  ${truncate(model, 20)}`;
-      detail.appendChild(modelText);
-    }
-    g.appendChild(detail);
-  }
-  if (showTask) {
-    const task = createSvgEl("text", { x: 11, y: 45, fill: "currentColor", opacity: "0.68", "font-size": "10" });
-    task.textContent = truncate(member.taskTitle, 34);
-    g.appendChild(task);
+    const tokens = createSvgEl("tspan", { class: "cc-node-tokens", "data-form": "full" });
+    if (!isPlaceholder) tokens.textContent = tokensText(member, false);
+    detail.append(status, tokens);
+    if (modelLine) line(45, 10, modelLine, { "font-weight": "600" });
+    if (showTask) line(58, 10, truncate(member.taskTitle, 33), { opacity: "0.68" });
   }
 
-  if (onSelectMember) {
+  if (onSelectMember && !isPlaceholder) {
     const select = () => onSelectMember(member.name);
+    g.setAttribute("data-member", stripAt(member.name));
     g.setAttribute("role", "button");
     g.setAttribute("tabindex", "0");
     g.addEventListener("click", select);
@@ -390,6 +417,53 @@ function drawMemberNode(
   }
 
   return g;
+}
+
+/**
+ * Tokens change all the time: only their texts and the tooltips are replaced in the drawn
+ * graph, so that a click on a node is never lost to an update.
+ */
+export function updateGraphUsage(
+  graph: Element,
+  members: TeamMember[],
+  models: ClaudeModelInfo[]
+): void {
+  for (const node of graph.querySelectorAll("g[data-member]")) {
+    const member = members.find((m) => stripAt(m.name) === node.getAttribute("data-member"));
+    if (!member) continue;
+    const tokens = node.querySelector(".cc-node-tokens");
+    if (tokens) {
+      const text = tokensText(member, tokens.getAttribute("data-form") === "short");
+      if (tokens.textContent !== text) tokens.textContent = text;
+    }
+    const tooltip = node.querySelector("title");
+    const text = memberTooltip(member, models);
+    if (tooltip && tooltip.textContent !== text) tooltip.textContent = text;
+  }
+}
+
+function statusLabel(member: TeamMember): string {
+  return member.status === "stopped" ? "Stopped" : STATE_LABELS[classifyMemberStatus(member.status)];
+}
+
+/** Empty while there is no usage. The long form follows the status on the same line. */
+function tokensText(member: TeamMember, short: boolean): string {
+  const total = member.usage ? totalTokens(member.usage) : 0;
+  if (total <= 0) return "";
+  return short ? `${formatTokens(total)} tok` : ` · ${formatTokens(total)} tokens`;
+}
+
+function memberTooltip(member: TeamMember, models: ClaudeModelInfo[]): string {
+  const head = [
+    `@${stripAt(member.name)}`,
+    statusLabel(member),
+    agentModelName(member, models),
+    effortName(member.effort),
+  ];
+  const lines = [head.filter(Boolean).join(" · "), member.taskTitle];
+  const spent = describeUsage(member.usage, member.costUsd);
+  if (spent) lines.push("", spent, usageTooltip(member.usage));
+  return lines.join("\n");
 }
 
 function stripAt(name: string): string {

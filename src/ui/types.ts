@@ -173,6 +173,7 @@ export interface TeamBoardPost {
   to: string;
   kind: string;
   text: string;
+  attachments?: ChatItemAttachment[];
 }
 
 export interface TeamPollResponse {
@@ -548,5 +549,6 @@ export function normalizeBoardPost(raw: unknown, fallbackSeq: number): TeamBoard
     to: asString(r.to, "all"),
     kind: asString(r.kind, "progress"),
     text: asString(r.text, ""),
+    attachments: normalizeAttachments(r.attachments),
   };
 }

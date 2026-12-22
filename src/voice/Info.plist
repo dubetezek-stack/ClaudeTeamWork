@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>local.claude-teamwork.voice</string>
+  <key>CFBundleName</key>
+  <string>Claude Teamwork Voice</string>
+  <key>CFBundleDisplayName</key>
+  <string>Claude Teamwork Voice</string>
+  <key>CFBundleExecutable</key>
+  <string>ClaudeTeamworkVoice</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>1.0</string>
+  <key>CFBundleVersion</key>
+  <string>1</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSMicrophoneUsageDescription</key>
+  <string>Claude Teamwork listens only while you are dictating a message. The audio is never saved.</string>
+  <key>NSSpeechRecognitionUsageDescription</key>
+  <string>Claude Teamwork turns what you say into text for your message. When this Mac cannot recognize your language by itself, the audio is sent to Apple.</string>
+</dict>
+</plist>

@@ -515,7 +515,7 @@ const tests = {
     }
   },
   async "economy mode plans with Opus, edits with Sonnet, and leaves skills on for commands"() {
-    const c = chat("economy", { economy: true, effort: "max" });
+    const c = chat("economy", { economy: true });
     const id = c.send({ prompt: "one", permissionMode: "plan", model: "haiku" });
     await c.finish(id);
     c.send({ prompt: "two", permissionMode: "edit", sessionId: id });

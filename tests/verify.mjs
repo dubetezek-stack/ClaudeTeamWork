@@ -51,6 +51,7 @@ const REQUIRED_APP_TOOLS = [
   "app_history_list",
   "app_history_open",
   "app_list_files",
+  "app_voice",
 ];
 
 const EVERGREEN_ALIASES = ["default", "sonnet", "opus", "haiku", "opusplan"];
@@ -1385,7 +1386,16 @@ async function verifyStandaloneMcpAndE2E() {
     }
     recordPass(
       "MCP tools/list metadata",
-      "open_claude_teamwork (aux_pane + global) and all 15 app_* tools (visibility: ['app']) verified"
+      "open_claude_teamwork (aux_pane + global) and all 16 app_* tools (visibility: ['app']) verified"
+    );
+
+    // Only polls: a test must never start a recording
+    const voice = await client.callTool("app_voice", { action: "poll" });
+    assert(
+      voice.data?.state === "idle",
+      "@backend",
+      "app_voice poll",
+      `Expected state "idle", got ${JSON.stringify(voice.data)}`
     );
 
     // Entrypoint empty-args launch check

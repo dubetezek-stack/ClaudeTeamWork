@@ -4,8 +4,21 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { summarizeToolCall } from "./chat-runner";
-import { chooseForTask, harder, leanArgs, modelArgs, PLANNER, VERIFIER } from "./economy";
+import {
+  prepareAttachments,
+  summarizeToolCall,
+  type AttachmentInput,
+  type PreparedAttachment,
+} from "./chat-runner";
+import {
+  chooseForTask,
+  harder,
+  leanArgs,
+  modelArgs,
+  PLANNER,
+  VERIFIER,
+  withEffort,
+} from "./economy";
 import {
   INSTALL_COMMANDS,
   isWindows,
@@ -17,6 +30,7 @@ import {
 import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
+  type ChatAttachment,
   type EffortSetting,
   type PermissionMode,
   type PlanLimits,
@@ -52,6 +66,23 @@ export function parallelLimit(setting: number | undefined): number {
   if (setting && setting > 0) return Math.min(MAX_PARALLEL_WORKERS, Math.round(setting));
   // Each agent is a process of its own, so it depends on the computer
   return Math.max(4, Math.min(16, os.cpus().length));
+}
+
+/** Stands for a goal or message that only has files. */
+const FILES_ONLY_TEXT = "See the attached files.";
+const FILES_HEADER =
+  "Files the user attached (open them with the Read tool when they matter to your task):";
+
+function filesSection(files: TeamRunRecord["files"]): string[] {
+  if (!files?.length) return [];
+  return ["", FILES_HEADER, ...files.map((f) => `- ${f.path} (${f.name})`)];
+}
+
+/** A file name that cannot leave its folder, with the extension kept. */
+function safeFileName(name: string): string {
+  const base = path.posix.basename(name.replace(/\\/g, "/")).replace(/[^\p{L}\p{N}._-]/gu, "_");
+  const ext = path.posix.extname(base).slice(0, 12);
+  return `${base.slice(0, base.length - path.posix.extname(base).length).slice(0, 48)}${ext}`;
 }
 
 const TEAM_SIZE_RULES = [
@@ -260,6 +291,7 @@ export interface StartTeamInput {
   parallelWorkers?: number;
   permissionMode?: PermissionMode;
   useNativeAgentTeams?: boolean;
+  attachments?: AttachmentInput[];
 }
 
 /** Settings a run starts from; the input of one run overrides them. */
@@ -295,8 +327,8 @@ function resolveTeamSettings(input: Omit<StartTeamInput, "goal">, defaults: Team
       useNativeAgentTeams: input.useNativeAgentTeams ?? defaults.useNativeAgentTeams ?? false,
       economy,
     },
-    leadEffort: economy ? PLANNER.effort : effort,
-    verifierEffort: economy ? VERIFIER.effort : effort,
+    leadEffort: economy ? withEffort(PLANNER, effort).effort : effort,
+    verifierEffort: economy ? withEffort(VERIFIER, effort).effort : effort,
   };
 }
 
@@ -352,12 +384,42 @@ function newRunState(record: TeamRunRecord): InternalRunState {
 
 export class TeamworkEngine {
   private readonly runsFilePath: string;
+  private readonly attachmentsDir: string;
   private runs = new Map<string, InternalRunState>();
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.runsFilePath = path.join(dataDir, "team-runs.json");
+    this.attachmentsDir = path.resolve(dataDir, "team-attachments");
     this.loadRuns();
+    this.removeOldAttachments();
+  }
+
+  /** Deletes the files of runs that are no longer saved. */
+  private removeOldAttachments(): void {
+    try {
+      for (const name of fs.readdirSync(this.attachmentsDir)) {
+        if (this.runs.has(name)) continue;
+        fs.rmSync(path.join(this.attachmentsDir, name), { recursive: true, force: true });
+      }
+    } catch {
+      // nothing was attached yet, or a folder is in use
+    }
+  }
+
+  /** Writes the files where the agents can read them, outside the workspace. */
+  private saveFiles(record: TeamRunRecord, prepared: PreparedAttachment[]) {
+    if (prepared.length === 0) return [];
+    const dir = path.join(this.attachmentsDir, record.run.id);
+    fs.mkdirSync(dir, { recursive: true });
+    const saved = prepared.map(({ meta, bytes }) => {
+      const id = crypto.randomUUID().slice(0, 8);
+      const file = path.join(dir, `${id}-${safeFileName(meta.name)}`);
+      fs.writeFileSync(file, bytes);
+      return { name: meta.name, path: file };
+    });
+    record.files = [...(record.files ?? []), ...saved];
+    return saved;
   }
 
   private loadRuns(): void {
@@ -428,13 +490,15 @@ export class TeamworkEngine {
     from: string,
     to: string,
     kind: TeamBoardKind,
-    text: string
+    text: string,
+    attachments?: ChatAttachment[]
   ): TeamBoardPost {
     const board = state.record.board;
     const last = board[board.length - 1];
     const seq = last ? last.seq + 1 : 1;
     const timestamp = new Date().toISOString();
     const post: TeamBoardPost = { seq, timestamp, from, to, kind, text };
+    if (attachments?.length) post.attachments = attachments;
     board.push(post);
     state.record.run.updatedAt = timestamp;
     return post;
@@ -444,7 +508,8 @@ export class TeamworkEngine {
     input: StartTeamInput,
     defaults: TeamDefaults
   ): { runId: string; status: TeamRunStatus } {
-    const goal = input.goal.trim();
+    const prepared = prepareAttachments(input.attachments ?? []);
+    const goal = input.goal.trim() || (prepared.length > 0 ? FILES_ONLY_TEXT : "");
     if (!goal) {
       throw new Error("Teamwork goal cannot be empty.");
     }
@@ -499,10 +564,12 @@ export class TeamworkEngine {
       board: [],
     };
 
+    this.saveFiles(record, prepared);
     const state = newRunState(record);
     this.runs.set(runId, state);
 
-    this.postBoard(state, "user", "lead", "brief", `@lead Goal: ${goal}`);
+    const metas = prepared.map((a) => a.meta);
+    this.postBoard(state, "user", "lead", "brief", `@lead Goal: ${goal}`, metas);
 
     const binaryPath = locateClaudeBinary();
     if (!binaryPath) {
@@ -548,6 +615,7 @@ export class TeamworkEngine {
         `You are @lead, the Team Lead architect for a parallel Claude Code Teamwork swarm.`,
         `Workspace directory: ${record.run.workspacePath}`,
         `User Goal: ${goal}`,
+        ...filesSection(record.files),
         ...(followUp ? followUpContext(record) : []),
         ``,
         `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into non-overlapping parallel worker tasks.`,
@@ -641,7 +709,7 @@ export class TeamworkEngine {
           name: spec.name,
           role: "worker",
           ...(record.run.economy
-            ? { ...chooseForTask(spec.difficulty), difficulty: spec.difficulty }
+            ? { ...chooseForTask(spec.difficulty, lead.effort), difficulty: spec.difficulty }
             : { model: record.run.workerModel, effort: lead.effort }),
           status: "waiting",
           taskTitle: spec.taskTitle,
@@ -718,6 +786,7 @@ export class TeamworkEngine {
             `Your Owned Files: ${worker.ownedFiles.length > 0 ? worker.ownedFiles.join(", ") : "(see instructions — stay strictly inside your assigned scope)"}`,
             peerList ? `\nPeer Workers (DO NOT touch their files):\n${peerList}` : "",
             `\nYour Assignment:\n${instructions}`,
+            ...filesSection(record.files),
             `\nExecute your assignment thoroughly. End your final response with "[done] <concise summary of what you implemented or found>".`,
           ].join("\n");
 
@@ -824,7 +893,8 @@ export class TeamworkEngine {
         name,
         "user",
         "error",
-        `@user Not delivered, @${name} is no longer running: ${messages.join(" | ")}`
+        // The file paths are for the agents, not for the board
+        `@user Not delivered, @${name} is no longer running: ${messages.map((m) => m.split(`\n\n${FILES_HEADER}`)[0]).join(" | ")}`
       );
     }
     if (state.inbox.size > 0) {
@@ -929,6 +999,7 @@ export class TeamworkEngine {
         `Worker Deliverables:`,
         workerReports,
         ...userChanges(record),
+        ...filesSection(record.files),
         ``,
         `Inspect the modified files/diffs and run read-only or test checks as needed (do NOT edit code yourself).`,
         `- If everything satisfies the goal and briefs, start your response with "[verified]" followed by a concise verification report.`,
@@ -996,7 +1067,7 @@ export class TeamworkEngine {
         if (!state.stoppedMembers.has(targetWorker.name) && !state.cancelled) {
           if (record.run.economy) {
             targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
-            Object.assign(targetWorker, chooseForTask(targetWorker.difficulty));
+            Object.assign(targetWorker, chooseForTask(targetWorker.difficulty, targetWorker.effort));
           }
           const fixPrompt = [
             `[TEAMWORK_ROLE: @${targetWorker.name}]`,
@@ -1091,9 +1162,12 @@ export class TeamworkEngine {
         "--output-format",
         "stream-json",
         "--verbose",
-        "--allowedTools",
-        allowedTools,
       ];
+      // --add-dir takes several values, so a flag must follow it
+      if (record.files?.length) {
+        args.push("--add-dir", path.join(this.attachmentsDir, record.run.id));
+      }
+      args.push("--allowedTools", allowedTools);
 
       if (resumeSession && member.claudeSessionId) {
         args.push("--resume", member.claudeSessionId);
@@ -1437,7 +1511,8 @@ export class TeamworkEngine {
     runId: string,
     target: string,
     message: string,
-    defaults: TeamDefaults
+    defaults: TeamDefaults,
+    attachments: AttachmentInput[] = []
   ): { ok: boolean } {
     const configuredApiKey = defaults.anthropicApiKey;
     const state = this.runs.get(runId);
@@ -1445,14 +1520,15 @@ export class TeamworkEngine {
       throw new Error(`Teamwork run not found: ${runId}`);
     }
 
-    const trimmedMsg = message.trim();
+    const prepared = prepareAttachments(attachments);
+    const trimmedMsg = message.trim() || (prepared.length > 0 ? FILES_ONLY_TEXT : "");
     if (!trimmedMsg) {
       throw new Error("Message cannot be empty.");
     }
 
     const cleanTarget = target.replace(/^@+/, "").trim().toLowerCase() || "all";
     if (cleanTarget === "team" && !state.orchestrating && state.followUps.size === 0) {
-      return this.startFollowUpRound(state, trimmedMsg, defaults);
+      return this.startFollowUpRound(state, trimmedMsg, defaults, prepared);
     }
     if (cleanTarget === "team" && state.cancelled) {
       throw new Error("The team is still stopping. Try again in a moment.");
@@ -1464,12 +1540,15 @@ export class TeamworkEngine {
     ) {
       throw new Error(`There is no agent named @${cleanTarget} in this run.`);
     }
+    const newFiles = this.saveFiles(state.record, prepared);
+    const agentText = [trimmedMsg, ...filesSection(newFiles)].join("\n");
     this.postBoard(
       state,
       "user",
       cleanTarget,
       "brief",
-      `@${cleanTarget} ${trimmedMsg}`
+      `@${cleanTarget} ${trimmedMsg}`,
+      prepared.map((a) => a.meta)
     );
     this.saveRuns();
 
@@ -1506,7 +1585,7 @@ export class TeamworkEngine {
       const busy = state.activeProcs.has(member.name);
       if (busy || (state.orchestrating && !state.cancelled && member.status === "waiting")) {
         const queued = state.inbox.get(member.name) ?? [];
-        queued.push(trimmedMsg);
+        queued.push(agentText);
         state.inbox.set(member.name, queued);
         this.postBoard(
           state,
@@ -1535,7 +1614,7 @@ export class TeamworkEngine {
         `Recent Shared Board Context:\n${recentBoardContext}`,
         ``,
         `New User Guidance for @${cleanTarget}:`,
-        trimmedMsg,
+        agentText,
         ``,
         `Act on this guidance within your role/owned files and respond concisely for the shared team board.`,
       ].join("\n");
@@ -1606,7 +1685,8 @@ export class TeamworkEngine {
   private startFollowUpRound(
     state: InternalRunState,
     request: string,
-    defaults: TeamDefaults
+    defaults: TeamDefaults,
+    prepared: PreparedAttachment[]
   ): { ok: boolean } {
     const binaryPath = locateClaudeBinary();
     if (!binaryPath) {
@@ -1619,6 +1699,8 @@ export class TeamworkEngine {
     if (!lead || !verifier) {
       throw new Error("This run cannot be continued. Start a new one.");
     }
+
+    const newFiles = this.saveFiles(state.record, prepared);
 
     // The settings may have changed since the last request
     const settings = resolveTeamSettings({}, defaults);
@@ -1636,9 +1718,13 @@ export class TeamworkEngine {
     lead.status = "working";
     lead.currentActivity = "Reading the new request...";
 
-    this.postBoard(state, "user", "team", "brief", `@team ${request}`);
+    const metas = prepared.map((a) => a.meta);
+    this.postBoard(state, "user", "team", "brief", `@team ${request}`, metas);
     this.saveRuns();
-    void this.orchestrateRun(state, binaryPath, defaults.anthropicApiKey, { request, previous });
+    void this.orchestrateRun(state, binaryPath, defaults.anthropicApiKey, {
+      request: [request, ...filesSection(newFiles)].join("\n"),
+      previous,
+    });
     return { ok: true };
   }
 }

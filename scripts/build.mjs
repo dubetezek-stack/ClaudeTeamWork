@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as esbuild from "esbuild";
@@ -23,6 +25,92 @@ const MAX_APP_HTML_BYTES = 10 * 1024 * 1024; // 10 MiB Antigravity MCP App limit
 function assertExists(filePath, ownerHint) {
   if (!fs.existsSync(filePath)) {
     throw new Error(`Missing required source file: ${filePath} (${ownerHint})`);
+  }
+}
+
+const VOICE_APP = "ClaudeTeamworkVoice.app";
+const VOICE_TARGETS = ["arm64-apple-macos12.0", "x86_64-apple-macos12.0"];
+const VOICE_FLAGS = ["-O", "-swift-version", "5"];
+
+function hasSwift() {
+  try {
+    // Without developer tools xcrun would open an install dialog; xcode-select -p does not
+    execFileSync("xcode-select", ["-p"], { stdio: "ignore" });
+    execFileSync("xcrun", ["--find", "swiftc"], { stdio: "ignore" });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Compiles and signs the macOS voice helper. Returns its path, or null without it. */
+function buildVoiceApp() {
+  if (process.platform !== "darwin") {
+    console.log("[build] NOTE: the voice helper can only be built on macOS. Building without voice input.");
+    return null;
+  }
+  const swift = path.join(rootDir, "src", "voice", "main.swift");
+  const plist = path.join(rootDir, "src", "voice", "Info.plist");
+  assertExists(swift, "voice helper");
+  assertExists(plist, "voice helper");
+
+  // macOS sees a rebuilt app as a new one and asks for permission again, so an
+  // unchanged helper is taken from the cache.
+  const hash = createHash("sha256")
+    .update(fs.readFileSync(swift))
+    .update(fs.readFileSync(plist))
+    .update(JSON.stringify([VOICE_TARGETS, VOICE_FLAGS]))
+    .digest("hex")
+    .slice(0, 16);
+  const cacheDir = path.join(rootDir, "node_modules", ".cache", "claude-teamwork-voice", hash);
+  const cachedApp = path.join(cacheDir, VOICE_APP);
+  if (fs.existsSync(cachedApp)) {
+    console.log("[build] Voice helper unchanged, using the cached app.");
+    return cachedApp;
+  }
+  if (!hasSwift()) {
+    console.log(
+      "[build] NOTE: swiftc was not found (install it with: xcode-select --install). Building without voice input."
+    );
+    return null;
+  }
+
+  console.log("[build] Compiling the voice helper (src/voice/main.swift)...");
+  // Outside the project: iCloud Drive adds extended attributes that codesign refuses
+  const work = fs.mkdtempSync(path.join(os.tmpdir(), "claude-teamwork-voice-build-"));
+  try {
+    const compile = (target) => {
+      const out = path.join(work, target);
+      execFileSync("xcrun", ["swiftc", ...VOICE_FLAGS, "-target", target, swift, "-o", out], {
+        stdio: "inherit",
+      });
+      return out;
+    };
+    const binaries = [compile(VOICE_TARGETS[0])];
+    try {
+      binaries.push(compile(VOICE_TARGETS[1]));
+    } catch {
+      console.log("[build] NOTE: the x86_64 build failed. The voice helper will run on Apple silicon only.");
+    }
+
+    const app = path.join(work, VOICE_APP);
+    const binary = path.join(app, "Contents", "MacOS", "ClaudeTeamworkVoice");
+    fs.mkdirSync(path.dirname(binary), { recursive: true });
+    fs.writeFileSync(path.join(app, "Contents", "Info.plist"), fs.readFileSync(plist));
+    execFileSync("lipo", ["-create", ...binaries, "-output", binary]);
+    fs.chmodSync(binary, 0o755);
+    execFileSync("codesign", ["--force", "--sign", "-", app], { stdio: "inherit" });
+    execFileSync("codesign", ["--verify", "--strict", app], { stdio: "inherit" });
+
+    // Renamed into place, so an interrupted copy is never used
+    const partial = `${cacheDir}.partial`;
+    fs.rmSync(partial, { recursive: true, force: true });
+    fs.rmSync(cacheDir, { recursive: true, force: true });
+    fs.cpSync(app, path.join(partial, VOICE_APP), { recursive: true });
+    fs.renameSync(partial, cacheDir);
+    return cachedApp;
+  } finally {
+    fs.rmSync(work, { recursive: true, force: true });
   }
 }
 
@@ -140,6 +228,14 @@ async function main() {
   fs.copyFileSync(serverOutfile, path.join(extensionDist, "server.cjs"));
   fs.writeFileSync(path.join(extensionDist, "app.js"), rawJs, "utf8");
   fs.writeFileSync(path.join(extensionDist, "app.css"), rawCss, "utf8");
+
+  // 5. macOS voice helper, next to both copies of server.cjs
+  const voiceApp = buildVoiceApp();
+  for (const dir of [distDir, extensionDist]) {
+    const voiceDir = path.join(dir, "voice");
+    fs.rmSync(voiceDir, { recursive: true, force: true });
+    if (voiceApp) fs.cpSync(voiceApp, path.join(voiceDir, VOICE_APP), { recursive: true });
+  }
 
   const serverBytes = fs.statSync(serverOutfile).size;
   const appBytes = fs.statSync(appOutfile).size;
