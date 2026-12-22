@@ -1,0 +1,425 @@
+/* Past conversations overlay (history-panel.ts). Variables come from styles.css. */
+
+.cc-hist-panel {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--cc-bg-primary);
+  color: var(--cc-text-primary);
+}
+
+/* Several elements below set display, which would otherwise beat [hidden] */
+.cc-hist-panel[hidden],
+.cc-hist-panel [hidden] {
+  display: none;
+}
+
+.cc-hist-icon {
+  flex-shrink: 0;
+}
+
+/* Header */
+.cc-hist-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 8px 8px 6px 12px;
+}
+
+.cc-hist-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.cc-hist-new,
+.cc-hist-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  flex-shrink: 0;
+  height: 26px;
+  border: 1px solid transparent;
+  border-radius: var(--cc-radius-sm);
+  background: transparent;
+  color: var(--cc-text-secondary);
+}
+
+.cc-hist-new {
+  padding: 0 9px 0 7px;
+  border-color: var(--cc-border-primary);
+  background: var(--cc-bg-elevated);
+  color: var(--cc-text-primary);
+  font-size: 12px;
+  font-weight: 550;
+}
+
+.cc-hist-new:hover {
+  border-color: var(--cc-accent);
+}
+
+.cc-hist-new[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.cc-hist-close {
+  width: 26px;
+  padding: 0;
+}
+
+.cc-hist-close:hover {
+  background: var(--cc-border-secondary);
+  color: var(--cc-text-primary);
+}
+
+/* Search */
+.cc-hist-search {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+  margin: 0 10px 8px;
+  padding: 0 9px;
+  border: 1px solid var(--cc-border-primary);
+  border-radius: var(--cc-radius-md);
+  background: var(--cc-bg-elevated);
+  color: var(--cc-text-tertiary);
+}
+
+.cc-hist-search:focus-within {
+  border-color: var(--cc-accent);
+}
+
+.cc-hist-search-input {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 30px;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--cc-text-primary);
+  font-size: 12.5px;
+}
+
+.cc-hist-search-input::placeholder {
+  color: var(--cc-text-tertiary);
+  opacity: 1;
+}
+
+/* Loading line: takes no space, so the rows do not jump while it comes and goes */
+.cc-hist-progress {
+  position: relative;
+  flex-shrink: 0;
+  height: 2px;
+  margin-bottom: -2px;
+  overflow: hidden;
+  z-index: 2;
+}
+
+.cc-hist-progress::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  width: 35%;
+  border-radius: 2px;
+  background: var(--cc-accent);
+  animation: cc-hist-slide 1.1s infinite ease-in-out;
+}
+
+/* Inline errors */
+.cc-hist-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  flex-shrink: 0;
+  margin: 0 10px 8px;
+  padding: 7px 9px;
+  border-radius: var(--cc-radius-sm);
+  background: var(--cc-danger-soft);
+  font-size: 12px;
+}
+
+.cc-hist-error-text {
+  flex: 1 1 150px;
+  min-width: 0;
+  max-height: 96px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.cc-hist-retry {
+  flex-shrink: 0;
+  padding: 3px 8px;
+  border: 1px solid var(--cc-border-primary);
+  border-radius: var(--cc-radius-sm);
+  background: var(--cc-bg-elevated);
+  color: var(--cc-text-primary);
+  font-size: 11.5px;
+  font-weight: 550;
+}
+
+.cc-hist-retry:hover {
+  border-color: var(--cc-danger);
+}
+
+/* List */
+.cc-hist-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-x: hidden;
+  overflow-y: auto;
+  padding: 0 6px 12px;
+}
+
+.cc-hist-group-label {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  margin: 0;
+  padding: 8px 6px 4px;
+  background: var(--cc-bg-primary);
+  color: var(--cc-text-tertiary);
+  font-size: 11px;
+  font-weight: 600;
+}
+
+.cc-hist-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cc-hist-row {
+  position: relative;
+  border-radius: var(--cc-radius-sm);
+}
+
+.cc-hist-row:hover,
+.cc-hist-row:focus-within {
+  background: var(--cc-border-secondary);
+}
+
+.cc-hist-row.is-active {
+  background: var(--cc-accent-soft);
+}
+
+.cc-hist-row.is-active::before {
+  content: "";
+  position: absolute;
+  inset: 7px auto 7px 0;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--cc-accent);
+}
+
+.cc-hist-open {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  width: 100%;
+  min-width: 0;
+  padding: 6px 8px;
+  /* Keep keyboard focus clear of the sticky group label */
+  scroll-margin: 32px 0 8px;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+}
+
+.cc-hist-open[aria-disabled="true"] {
+  cursor: default;
+}
+
+.cc-hist-title-line,
+.cc-hist-meta {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.cc-hist-title-line {
+  gap: 7px;
+}
+
+.cc-hist-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.cc-hist-row.is-active .cc-hist-title {
+  font-weight: 600;
+}
+
+.cc-hist-dot {
+  flex-shrink: 0;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+}
+
+.cc-hist-dot.is-running {
+  background: var(--cc-accent);
+  animation: cc-hist-pulse 1.3s infinite ease-in-out;
+}
+
+.cc-hist-dot.is-error {
+  background: var(--cc-danger);
+}
+
+.cc-hist-meta {
+  gap: 10px;
+  min-height: 16px;
+  color: var(--cc-text-secondary);
+  font-size: 11px;
+}
+
+.cc-hist-time,
+.cc-hist-count {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
+.cc-hist-branch {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+}
+
+.cc-hist-branch-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Remove button: invisible but still reachable with Tab until hover or focus */
+.cc-hist-delete {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 26px;
+  height: 26px;
+  padding: 0 5px;
+  transform: translateY(-50%);
+  border: 0;
+  border-radius: var(--cc-radius-sm);
+  background: transparent;
+  color: var(--cc-text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  opacity: 0;
+}
+
+.cc-hist-row:hover .cc-hist-delete,
+.cc-hist-row:focus-within .cc-hist-delete,
+.cc-hist-row.is-confirming .cc-hist-delete {
+  opacity: 1;
+}
+
+.cc-hist-delete:hover,
+.cc-hist-row.is-confirming .cc-hist-delete {
+  background: var(--cc-danger-soft);
+  color: var(--cc-danger);
+}
+
+.cc-hist-row.is-confirming .cc-hist-delete {
+  width: 66px;
+}
+
+/* Make room for the button only on rows that have one */
+.cc-hist-row.is-removable:hover .cc-hist-open,
+.cc-hist-row.is-removable:focus-within .cc-hist-open {
+  padding-right: 38px;
+}
+
+.cc-hist-row.is-removable.is-confirming .cc-hist-open {
+  padding-right: 78px;
+}
+
+.cc-hist-row.is-busy .cc-hist-open {
+  animation: cc-hist-pulse 1.3s infinite ease-in-out;
+}
+
+.cc-hist-row.is-busy .cc-hist-delete {
+  visibility: hidden;
+}
+
+.cc-hist-panel button:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: -2px;
+}
+
+.cc-hist-empty {
+  padding: 28px 14px;
+  color: var(--cc-text-secondary);
+  font-size: 12.5px;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+/* No hover on touch screens: the remove button has to be visible */
+@media (hover: none) {
+  .cc-hist-delete {
+    opacity: 1;
+  }
+  .cc-hist-row.is-removable .cc-hist-open {
+    padding-right: 38px;
+  }
+}
+
+@keyframes cc-hist-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.45;
+  }
+}
+
+@keyframes cc-hist-slide {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(300%);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-hist-progress::before {
+    width: 100%;
+    animation: none;
+  }
+  .cc-hist-dot.is-running,
+  .cc-hist-row.is-busy .cc-hist-open {
+    animation: none;
+  }
+  .cc-hist-row.is-busy .cc-hist-open {
+    opacity: 0.6;
+  }
+}

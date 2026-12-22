@@ -13,6 +13,7 @@ import {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import { ChatSessionManager } from "./chat-runner";
+import { listNativeSessions, loadNativeSession } from "./claude-history";
 import { ModelDiscoveryEngine } from "./models";
 import {
   detectClaudeCli,
@@ -20,6 +21,7 @@ import {
   resolveValidWorkingDirectory,
 } from "./platform";
 import { TeamworkEngine } from "./teamwork-engine";
+import { listWorkspaceFiles } from "./workspace-files";
 import type {
   AppStatePayload,
   PermissionMode,
@@ -29,6 +31,13 @@ import type {
 
 const APP_RESOURCE_URI = "ui://claude-teamwork/app.html";
 const APP_MIME_TYPE = "text/html;profile=mcp-app";
+
+/**
+ * The SDK closes the connection when a message exceeds its 10 MB default. Attachments
+ * may add up to 25 MB (about 35 MB in base64); the rest leaves room to answer slightly
+ * larger messages with a readable error.
+ */
+const MAX_MESSAGE_BYTES = 64 * 1024 * 1024;
 
 const APP_ONLY_META = {
   ui: {
@@ -333,9 +342,32 @@ const SaveConfigInputSchema = z.object({
 
 const ChatSendInputSchema = z.object({
   sessionId: z.string().optional(),
-  prompt: z.string().min(1),
+  // May be empty when there are attachments; ChatSessionManager checks it.
+  prompt: z.string(),
   model: z.string().optional(),
   permissionMode: PermissionModeSchema.optional(),
+  workspacePath: z.string().optional(),
+  attachments: z
+    .array(
+      z.object({
+        name: z.string(),
+        mediaType: z.string(),
+        data: z.string(),
+        size: z.number().optional(),
+        previewDataUrl: z.string().optional(),
+      })
+    )
+    .optional(),
+});
+
+const WorkspaceSearchInputSchema = z.object({
+  query: z.string().optional(),
+  limit: z.number().int().positive().optional(),
+  workspacePath: z.string().optional(),
+});
+
+const HistoryOpenInputSchema = z.object({
+  claudeSessionId: z.string().min(1),
   workspacePath: z.string().optional(),
 });
 
@@ -408,6 +440,9 @@ async function main(): Promise<void> {
     cfg.workerModel,
     cfg.verifierModel,
   ];
+
+  const workspaceOrDefault = (requested?: string): string =>
+    requested?.trim() || configStore.getRaw().workspacePath;
 
   const buildAppState = async (): Promise<AppStatePayload> => {
     const rawCfg = configStore.getRaw();
@@ -550,15 +585,32 @@ async function main(): Promise<void> {
         {
           name: "app_chat_send",
           description:
-            "Send a prompt to a single-agent Claude Code session (creating or resuming via --resume).",
+            "Send a prompt, optionally with images, PDFs or text files, to a single-agent Claude Code session (creating or resuming via --resume).",
           inputSchema: {
             type: "object",
             properties: {
               sessionId: { type: "string" },
-              prompt: { type: "string" },
+              prompt: {
+                type: "string",
+                description: "May be empty when there is at least one attachment",
+              },
               model: { type: "string" },
               permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
               workspacePath: { type: "string" },
+              attachments: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string" },
+                    mediaType: { type: "string" },
+                    data: { type: "string", description: "Base64 file content" },
+                    size: { type: "number" },
+                    previewDataUrl: { type: "string" },
+                  },
+                  required: ["name", "mediaType", "data"],
+                },
+              },
             },
             required: ["prompt"],
           },
@@ -599,6 +651,47 @@ async function main(): Promise<void> {
               sessionId: { type: "string" },
             },
             required: ["sessionId"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_history_list",
+          description:
+            "List past Claude Code conversations of a workspace, including the ones started in the terminal.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              query: { type: "string" },
+              limit: { type: "number" },
+              workspacePath: { type: "string" },
+            },
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_history_open",
+          description:
+            "Open a past Claude Code conversation in the panel so that it can be continued.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              claudeSessionId: { type: "string" },
+              workspacePath: { type: "string" },
+            },
+            required: ["claudeSessionId"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_list_files",
+          description: "Search the files of a workspace to mention them in a prompt.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              query: { type: "string" },
+              limit: { type: "number" },
+              workspacePath: { type: "string" },
+            },
           },
           _meta: APP_ONLY_META,
         },
@@ -756,6 +849,49 @@ async function main(): Promise<void> {
           return formatAppToolResponse(res);
         }
 
+        case "app_history_list": {
+          const parsed = WorkspaceSearchInputSchema.parse(args);
+          const found = await listNativeSessions(workspaceOrDefault(parsed.workspacePath), {
+            query: parsed.query,
+            limit: parsed.limit,
+          });
+          return formatAppToolResponse({
+            sessions: found.map((s) => ({
+              ...s,
+              sessionId: chatManager.findByClaudeSessionId(s.claudeSessionId),
+            })),
+          });
+        }
+
+        case "app_history_open": {
+          const parsed = HistoryOpenInputSchema.parse(args);
+          const data = await loadNativeSession(
+            workspaceOrDefault(parsed.workspacePath),
+            parsed.claudeSessionId
+          );
+          if (!data) {
+            throw new Error(
+              "This conversation was not found in the Claude Code history. It may have been deleted, or it belongs to another workspace."
+            );
+          }
+          const rawCfg = configStore.getRaw();
+          const session = chatManager.importNativeSession(data, {
+            model: rawCfg.defaultModel,
+            permissionMode: rawCfg.permissionMode,
+          });
+          return formatAppToolResponse({ sessionId: session.id, session });
+        }
+
+        case "app_list_files": {
+          const parsed = WorkspaceSearchInputSchema.parse(args);
+          const files = await listWorkspaceFiles(
+            workspaceOrDefault(parsed.workspacePath),
+            parsed.query,
+            parsed.limit
+          );
+          return formatAppToolResponse({ files });
+        }
+
         case "app_team_start": {
           const parsed = TeamStartInputSchema.parse(args);
           const rawCfg = configStore.getRaw();
@@ -817,7 +953,9 @@ async function main(): Promise<void> {
   process.stdin.once("end", () => process.exit(0));
   process.stdin.once("close", () => process.exit(0));
 
-  const transport = new StdioServerTransport();
+  const transport = new StdioServerTransport(process.stdin, process.stdout, {
+    maxBufferSize: MAX_MESSAGE_BYTES,
+  });
   await server.connect(transport);
 }
 

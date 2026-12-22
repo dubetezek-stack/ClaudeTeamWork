@@ -3,8 +3,11 @@
    Replicates the Claude Code IDE extension experience + Multi-Agent Swarm UI.
    ========================================================================== */
 
+import { formatBytes, type OutgoingAttachment } from "./attachments";
 import { bridge, copyTextSafe } from "./bridge";
+import { Composer } from "./composer";
 import { classifyMemberStatus, renderPipelineGraph } from "./graph";
+import { HistoryPanel, type NativeHistoryEntry } from "./history-panel";
 import {
   buildFallbackDiffFromInput,
   createFileLinkButton,
@@ -24,6 +27,7 @@ import {
   normalizeTeamRunSummary,
   type ActiveTab,
   type BackendAppState,
+  type ChatItemAttachment,
   type ChatSessionSummary,
   type ChatStreamItem,
   type ClaudeModelInfo,
@@ -35,12 +39,7 @@ import {
   type TeamSubTab,
 } from "./types";
 
-interface SlashCommandDef {
-  cmd: string;
-  desc: string;
-}
-
-const SLASH_COMMANDS: SlashCommandDef[] = [
+const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
   {
     cmd: "/teamwork",
     desc: "Switch to Teamwork Swarm mode with current prompt as goal",
@@ -57,8 +56,43 @@ const SLASH_COMMANDS: SlashCommandDef[] = [
     cmd: "/new",
     desc: "Start a fresh Claude Code session",
   },
+  {
+    cmd: "/resume",
+    desc: "Open a past conversation",
+  },
+  {
+    cmd: "/history",
+    desc: "Same as /resume",
+  },
 ];
 
+const PERMISSION_MODES: Array<{
+  mode: PermissionMode;
+  label: string;
+  shortLabel: string;
+  tip: string;
+}> = [
+  {
+    mode: "plan",
+    label: "Plan (Read-Only)",
+    shortLabel: "Plan",
+    tip: "Read, Glob, Grep only — never modifies files",
+  },
+  {
+    mode: "edit",
+    label: "Edit Files",
+    shortLabel: "Edit",
+    tip: "Read, Edit, Write, Glob, Grep",
+  },
+  {
+    mode: "full",
+    label: "Full Agent (Edit + Bash)",
+    shortLabel: "Full",
+    tip: "Read, Edit, Write, Glob, Grep, and Bash terminal commands",
+  },
+];
+
+const MAX_WELCOME_RECENTS = 3;
 const CHAT_POLL_MS = 650;
 const TEAM_POLL_MS = 750;
 
@@ -104,9 +138,9 @@ class ClaudeTeamworkUI {
   private activeTab: ActiveTab = "code";
   private teamSubTab: TeamSubTab = "roster";
   private modelPopoverOpen = false;
-  private sessionsDrawerOpen = false;
   private setupModalOpen = false;
   private syncingModels = false;
+  private configSaveSeq = 0;
 
   // Code session runtime state
   private activeSessionId: string | null = null;
@@ -116,14 +150,15 @@ class ClaudeTeamworkUI {
   private chatLiveText = "";
   private chatLiveThinking = "";
   private chatPollTimer: number | null = null;
-  private chatPollInFlight = false;
+  /** Changes whenever another chat is shown, so late replies for the previous one are dropped. */
+  private chatViewId = 0;
+  /** Changes on every request to go to another chat, so only the latest one wins. */
+  private chatNavigation = 0;
+  private chatPoll: { viewId: number; promise: Promise<void> } | null = null;
+  private startupChatChosen = false;
+  private welcomeRecentsViewId: number | null = null;
   private expandedThinkingKeys = new Set<string>();
   private expandedToolOutputKeys = new Set<string>();
-
-  // Slash command popup state
-  private slashPopupVisible = false;
-  private slashFiltered: SlashCommandDef[] = [];
-  private slashSelectedIndex = 0;
 
   // Teamwork runtime state
   private launcherOpen = true;
@@ -147,6 +182,10 @@ class ClaudeTeamworkUI {
   private wsInput!: HTMLInputElement;
   private wsSaveBtn!: HTMLButtonElement;
 
+  private controlBarEl!: HTMLElement;
+  private modelGroupEl!: HTMLElement;
+  private modelPickerWrapEl!: HTMLElement;
+  private modeCycleBtn!: HTMLButtonElement;
   private modelTriggerBtn!: HTMLButtonElement;
   private modelTriggerLabel!: HTMLElement;
   private modelPopover!: HTMLElement;
@@ -160,15 +199,12 @@ class ClaudeTeamworkUI {
   private viewEls = new Map<ActiveTab, HTMLElement>();
 
   // Code View refs
-  private sessionsToggleBtn!: HTMLButtonElement;
   private sessionTitleEl!: HTMLElement;
-  private sessionsDrawerEl!: HTMLElement;
   private chatStreamEl!: HTMLElement;
-  private slashPopupEl!: HTMLElement;
-  private composerTextarea!: HTMLTextAreaElement;
-  private chatStopBtn!: HTMLButtonElement;
-  private chatSendBtn!: HTMLButtonElement;
-  private composerHintStatus!: HTMLElement;
+  private composerDockEl!: HTMLElement;
+  private composer!: Composer;
+  private historyPanel!: HistoryPanel;
+  private welcomeRecentsEl: HTMLElement | null = null;
 
   // Teamwork View refs
   private teamRunsSelect!: HTMLSelectElement;
@@ -249,7 +285,7 @@ class ClaudeTeamworkUI {
     }
 
     if (typeof args.prompt === "string" && args.prompt.trim()) {
-      this.composerTextarea.value = args.prompt;
+      this.composer.setText(args.prompt);
     }
     if (typeof args.goal === "string" && args.goal.trim()) {
       this.launcherGoalInput.value = args.goal;
@@ -282,11 +318,11 @@ class ClaudeTeamworkUI {
   private applyBackendState(next: BackendAppState): void {
     this.state = next;
 
-    // Auto-select latest session if none selected and sessions exist
-    if (!this.activeSessionId && next.sessions.length > 0) {
+    // On startup, reopen the latest chat
+    if (!this.startupChatChosen && next.sessions.length > 0) {
       const running = next.sessions.find((s) => s.status === "running");
       const chosen = running || next.sessions[0];
-      this.selectChatSession(chosen.id, false);
+      this.selectChatSession(chosen.id);
     }
 
     // Auto-select active teamwork run if one exists
@@ -300,7 +336,10 @@ class ClaudeTeamworkUI {
     }
 
     this.renderAllStaticControls();
-    this.renderSessionsDrawer();
+    this.renderChatChrome();
+    if (!this.activeSessionId) {
+      this.renderChatStream(false);
+    }
     this.renderTeamRunsSelector();
     this.renderSettingsView();
     if (this.setupModalOpen) {
@@ -388,9 +427,9 @@ class ClaudeTeamworkUI {
     header.append(headerTop, headerSub);
 
     // 2. Dynamic Model Picker + Permission Bar
-    const controlBar = el("div", "cc-control-bar");
-    const modelGroup = el("div", "cc-model-group");
-    const pickerWrap = el("div", "cc-model-picker-wrap");
+    this.controlBarEl = el("div", "cc-control-bar");
+    this.modelGroupEl = el("div", "cc-model-group");
+    this.modelPickerWrapEl = el("div", "cc-model-picker-wrap");
 
     this.modelTriggerBtn = el("button", "cc-model-trigger") as HTMLButtonElement;
     this.modelTriggerBtn.type = "button";
@@ -439,7 +478,7 @@ class ClaudeTeamworkUI {
     customBar.append(this.customModelQuickInput, customAddBtn);
 
     this.modelPopover.append(popHead, this.modelListEl, customBar);
-    pickerWrap.append(this.modelTriggerBtn, this.modelPopover);
+    this.modelPickerWrapEl.append(this.modelTriggerBtn, this.modelPopover);
 
     this.syncModelsBtnTop = el(
       "button",
@@ -453,29 +492,11 @@ class ClaudeTeamworkUI {
       void this.refreshModels();
     });
 
-    modelGroup.append(pickerWrap, this.syncModelsBtnTop);
+    this.modelGroupEl.append(this.modelPickerWrapEl, this.syncModelsBtnTop);
 
     // Permission Pills
     const permGroup = el("div", "cc-perm-pills");
-    const perms: Array<{ mode: PermissionMode; label: string; tip: string }> = [
-      {
-        mode: "plan",
-        label: "Plan (Read-Only)",
-        tip: "Read, Glob, Grep only — never modifies files",
-      },
-      {
-        mode: "edit",
-        label: "Edit Files",
-        tip: "Read, Edit, Write, Glob, Grep",
-      },
-      {
-        mode: "full",
-        label: "Full Agent (Edit + Bash)",
-        tip: "Read, Edit, Write, Glob, Grep, and Bash terminal commands",
-      },
-    ];
-
-    for (const p of perms) {
+    for (const p of PERMISSION_MODES) {
       const btn = el("button", "cc-perm-pill", p.label) as HTMLButtonElement;
       btn.type = "button";
       btn.dataset.perm = p.mode;
@@ -485,7 +506,12 @@ class ClaudeTeamworkUI {
       permGroup.appendChild(btn);
     }
 
-    controlBar.append(modelGroup, permGroup);
+    this.controlBarEl.append(this.modelGroupEl, permGroup);
+
+    // The same setting as one compact button, for the input on the Code tab
+    this.modeCycleBtn = el("button", "cc-mode-cycle") as HTMLButtonElement;
+    this.modeCycleBtn.type = "button";
+    this.modeCycleBtn.addEventListener("click", () => this.cyclePermissionMode());
 
     // 3. Main Views Container
     const main = el("main", "cc-main");
@@ -513,151 +539,81 @@ class ClaudeTeamworkUI {
 
     this.root.append(
       header,
-      controlBar,
+      this.controlBarEl,
       main,
       this.modalBackdropEl,
       this.toastStackEl
     );
+    this.placeModelControls(this.activeTab);
   }
 
   private buildCodeView(): HTMLElement {
-    const view = el("section", "cc-view");
+    const view = el("section", "cc-view cc-code-view");
 
     // Session Topbar
     const topbar = el("div", "cc-code-topbar");
-    const stripLeft = el("div", "cc-session-strip-left");
-    this.sessionsToggleBtn = el(
-      "button",
-      "cc-btn-xs",
-      "☰ Sessions (0)"
-    ) as HTMLButtonElement;
-    this.sessionsToggleBtn.type = "button";
-    this.sessionsToggleBtn.addEventListener("click", () => {
-      this.sessionsDrawerOpen = !this.sessionsDrawerOpen;
-      this.sessionsDrawerEl.classList.toggle("is-hidden", !this.sessionsDrawerOpen);
+    const historyBtn = el("button", "cc-btn-xs cc-history-btn") as HTMLButtonElement;
+    historyBtn.type = "button";
+    historyBtn.title = "Past conversations";
+    historyBtn.setAttribute("aria-label", "Past conversations");
+    historyBtn.append(
+      createClockSvg(13),
+      el("span", "cc-history-btn-label", "Past conversations")
+    );
+    historyBtn.addEventListener("click", () => this.openHistory());
+
+    this.sessionTitleEl = el("span", "cc-session-current-title", "New chat");
+
+    const newSessionBtn = el("button", "cc-btn-xs", "+ New") as HTMLButtonElement;
+    newSessionBtn.type = "button";
+    newSessionBtn.title = "Start a new chat";
+    newSessionBtn.addEventListener("click", () => {
+      this.startNewChatSession();
+      this.composer.focus();
     });
 
-    this.sessionTitleEl = el(
-      "span",
-      "cc-session-current-title",
-      "New Session"
-    );
-    stripLeft.append(this.sessionsToggleBtn, this.sessionTitleEl);
+    topbar.append(historyBtn, this.sessionTitleEl, newSessionBtn);
 
-    const newSessionBtn = el(
-      "button",
-      "cc-btn-xs",
-      "+ New Session"
-    ) as HTMLButtonElement;
-    newSessionBtn.type = "button";
-    newSessionBtn.addEventListener("click", () => this.startNewChatSession());
-
-    topbar.append(stripLeft, newSessionBtn);
-
-    // Collapsible Sessions Drawer
-    this.sessionsDrawerEl = el("div", "cc-sessions-drawer is-hidden");
+    // Past Conversations
+    this.historyPanel = new HistoryPanel({
+      loadNative: (query) => this.loadNativeHistory(query),
+      onOpenPanel: (sessionId) => {
+        this.selectChatSession(sessionId);
+        this.composer.focus();
+      },
+      onOpenNative: (claudeSessionId) => this.openNativeConversation(claudeSessionId),
+      onDelete: (sessionId) => void this.deleteChatSession(sessionId),
+      onNew: () => {
+        this.startNewChatSession();
+        this.composer.focus();
+      },
+    });
 
     // Conversation Stream
     this.chatStreamEl = el("div", "cc-chat-stream");
 
-    // Bottom Claude Code Composer
-    const composerWrap = el("div", "cc-composer-wrap");
-    this.slashPopupEl = el("div", "cc-slash-popup is-hidden");
-
-    const composerBox = el("div", "cc-composer-box");
-    this.composerTextarea = el(
-      "textarea",
-      "cc-composer-textarea"
-    ) as HTMLTextAreaElement;
-    this.composerTextarea.rows = 2;
-    this.composerTextarea.placeholder =
-      "Ask Claude Code to inspect, edit, or test files… (Type / for commands, Enter to send, Shift+Enter newline)";
-
-    this.composerTextarea.addEventListener("input", () => {
-      this.autoResizeComposer();
-      this.updateSlashPopupFromInput();
+    // Input
+    this.composer = new Composer({
+      placeholder: "Ask Claude to inspect, edit, or test files…",
+      slashCommands: SLASH_COMMANDS,
+      onSend: (payload) => this.sendChat(payload.text, payload.attachments),
+      onStop: () => void this.stopActiveChat(),
+      onSlashCommand: (cmd, remainder) => this.runSlashCommand(cmd, remainder),
+      onCycleMode: () => this.cyclePermissionMode(),
+      searchFiles: (query) => this.searchWorkspaceFiles(query),
+      getWorkspacePath: () => this.chatWorkspacePath(),
+      onToast: (message) => this.showToast(message),
     });
+    this.composer.controlsSlot.appendChild(this.modeCycleBtn);
+    this.composerDockEl = el("div", "cc-composer-dock");
+    this.composerDockEl.appendChild(this.composer.element);
 
-    this.composerTextarea.addEventListener("keydown", (ev) => {
-      if (this.slashPopupVisible && this.slashFiltered.length > 0) {
-        if (ev.key === "ArrowDown") {
-          ev.preventDefault();
-          this.slashSelectedIndex =
-            (this.slashSelectedIndex + 1) % this.slashFiltered.length;
-          this.renderSlashPopup();
-          return;
-        }
-        if (ev.key === "ArrowUp") {
-          ev.preventDefault();
-          this.slashSelectedIndex =
-            (this.slashSelectedIndex - 1 + this.slashFiltered.length) %
-            this.slashFiltered.length;
-          this.renderSlashPopup();
-          return;
-        }
-        if (ev.key === "Tab" || (ev.key === "Enter" && !ev.shiftKey)) {
-          const exactOrPrefix = this.composerTextarea.value.trim();
-          // Trigger slash command if user typed just "/cmd" without trailing message
-          if (!exactOrPrefix.includes(" ") || ev.key === "Tab") {
-            ev.preventDefault();
-            this.applySlashCommand(this.slashFiltered[this.slashSelectedIndex]);
-            return;
-          }
-        }
-        if (ev.key === "Escape") {
-          ev.preventDefault();
-          this.hideSlashPopup();
-          return;
-        }
-      }
-
-      if (ev.key === "Enter" && !ev.shiftKey) {
-        ev.preventDefault();
-        void this.handleSendChat();
-      }
-    });
-
-    const composerFooter = el("div", "cc-composer-footer");
-    const hints = el("div", "cc-composer-hints");
-    const slashBtn = el("button", "cc-btn-xs", "/") as HTMLButtonElement;
-    slashBtn.type = "button";
-    slashBtn.title = "Slash commands (/teamwork, /plan, /review, /new)";
-    slashBtn.addEventListener("click", () => {
-      if (!this.composerTextarea.value.startsWith("/")) {
-        this.composerTextarea.value = `/${this.composerTextarea.value}`;
-      }
-      this.composerTextarea.focus();
-      this.updateSlashPopupFromInput();
-    });
-
-    this.composerHintStatus = el(
-      "span",
-      "",
-      "Runs on your Claude CLI · Gemini chats stay separate"
+    view.append(
+      topbar,
+      this.chatStreamEl,
+      this.composerDockEl,
+      this.historyPanel.element
     );
-    hints.append(slashBtn, this.composerHintStatus);
-
-    const actions = el("div", "cc-composer-actions");
-    this.chatStopBtn = el("button", "cc-btn-stop", "■ Stop") as HTMLButtonElement;
-    this.chatStopBtn.type = "button";
-    this.chatStopBtn.style.display = "none";
-    this.chatStopBtn.addEventListener("click", () => void this.stopActiveChat());
-
-    this.chatSendBtn = el(
-      "button",
-      "cc-btn-primary",
-      "Send ↵"
-    ) as HTMLButtonElement;
-    this.chatSendBtn.type = "button";
-    this.chatSendBtn.addEventListener("click", () => void this.handleSendChat());
-
-    actions.append(this.chatStopBtn, this.chatSendBtn);
-    composerFooter.append(hints, actions);
-
-    composerBox.append(this.composerTextarea, composerFooter);
-    composerWrap.append(this.slashPopupEl, composerBox);
-
-    view.append(topbar, this.sessionsDrawerEl, this.chatStreamEl, composerWrap);
     return view;
   }
 
@@ -909,8 +865,25 @@ class ClaudeTeamworkUI {
     for (const [k, section] of this.viewEls.entries()) {
       section.classList.toggle("is-hidden", k !== tab);
     }
+    this.placeModelControls(tab);
     if (tab === "settings") {
       this.renderSettingsView();
+    }
+  }
+
+  /** The model picker sits inside the input on the Code tab and in the control bar elsewhere. */
+  private placeModelControls(tab: ActiveTab): void {
+    const inComposer = tab === "code";
+    this.setModelPopoverOpen(false);
+    this.controlBarEl.classList.toggle("is-hidden", inComposer);
+    this.modelPopover.classList.toggle("is-upward", inComposer);
+    if (inComposer) {
+      this.composer.controlsSlot.prepend(this.modelPickerWrapEl);
+      // Anchored to the whole input, so it can use the panel's width
+      this.composerDockEl.appendChild(this.modelPopover);
+    } else {
+      this.modelGroupEl.prepend(this.modelPickerWrapEl);
+      this.modelPickerWrapEl.appendChild(this.modelPopover);
     }
   }
 
@@ -942,12 +915,25 @@ class ClaudeTeamworkUI {
     this.modelPopover.classList.toggle("is-hidden", !open);
     if (open) {
       this.renderModelPopoverList();
+      // Opening upward, it must fit between the top of the view and the input
+      this.modelPopover.style.maxHeight =
+        this.activeTab === "code"
+          ? `${Math.max(140, Math.min(410, this.composerDockEl.offsetTop - 8))}px`
+          : "";
     }
   }
 
   private async saveWorkspacePath(): Promise<void> {
     const nextPath = this.wsInput.value.trim();
     await this.saveConfigPatch({ workspacePath: nextPath });
+    // Past conversations belong to the workspace
+    if (this.historyPanel.isOpen) {
+      void this.historyPanel.refresh();
+    }
+    if (!this.activeSessionId) {
+      this.welcomeRecentsViewId = null;
+      this.renderChatStream(false);
+    }
     this.showToast(
       nextPath ? `Workspace set to ${nextPath}` : "Cleared workspace path override"
     );
@@ -957,6 +943,14 @@ class ClaudeTeamworkUI {
     this.state.config.permissionMode = mode;
     this.renderPermissionPills();
     await this.saveConfigPatch({ permissionMode: mode });
+  }
+
+  private cyclePermissionMode(): void {
+    const current = PERMISSION_MODES.findIndex(
+      (p) => p.mode === this.state.config.permissionMode
+    );
+    const next = PERMISSION_MODES[(current + 1) % PERMISSION_MODES.length];
+    void this.setPermissionMode(next.mode);
   }
 
   private async selectDefaultModel(modelId: string): Promise<void> {
@@ -979,12 +973,14 @@ class ClaudeTeamworkUI {
   }
 
   private async saveConfigPatch(patch: SaveConfigPayload): Promise<void> {
+    const seq = ++this.configSaveSeq;
     try {
       const res = await bridge.callTool<{
         config?: unknown;
         models?: unknown[];
       }>("app_save_config", patch as Record<string, unknown>);
-      if (res.config) {
+      // A newer change is on its way: its reply has the final values
+      if (res.config && seq === this.configSaveSeq) {
         this.state.config = normalizeConfig(res.config);
       }
       if (Array.isArray(res.models)) {
@@ -1107,6 +1103,7 @@ class ClaudeTeamworkUI {
         source: "alias",
       };
     this.modelTriggerLabel.textContent = activeModel.label;
+    this.modelTriggerBtn.title = `Model: ${activeModel.label}`;
 
     this.renderPermissionPills();
     this.populateRoleModelSelects();
@@ -1128,6 +1125,12 @@ class ClaudeTeamworkUI {
     for (const [mode, btn] of this.permButtons.entries()) {
       btn.classList.toggle("is-active", mode === active);
     }
+
+    const info = PERMISSION_MODES.find((p) => p.mode === active) || PERMISSION_MODES[1];
+    this.modeCycleBtn.dataset.perm = info.mode;
+    this.modeCycleBtn.textContent = info.shortLabel;
+    this.modeCycleBtn.title = `${info.label}: ${info.tip}. Click or press Shift+Tab to change.`;
+    this.modeCycleBtn.setAttribute("aria-label", `Permission mode: ${info.label}`);
   }
 
   private renderModelPopoverList(): void {
@@ -1233,194 +1236,196 @@ class ClaudeTeamworkUI {
   /* ========================================================================
      CODE TAB — Chat Sessions, Slash Commands & Live Streaming Poll
      ======================================================================== */
-  private autoResizeComposer(): void {
-    const ta = this.composerTextarea;
-    ta.style.height = "auto";
-    ta.style.height = `${Math.min(150, Math.max(44, ta.scrollHeight))}px`;
-  }
-
-  private updateSlashPopupFromInput(): void {
-    const val = this.composerTextarea.value;
-    if (!val.startsWith("/")) {
-      this.hideSlashPopup();
-      return;
-    }
-    const firstToken = val.split(/\s+/)[0].toLowerCase();
-    // Hide if user has moved past command into multiline text that doesn't match
-    if (val.includes("\n")) {
-      this.hideSlashPopup();
-      return;
-    }
-
-    this.slashFiltered = SLASH_COMMANDS.filter((c) =>
-      c.cmd.startsWith(firstToken)
-    );
-    if (this.slashFiltered.length === 0) {
-      this.hideSlashPopup();
-      return;
-    }
-
-    this.slashSelectedIndex = Math.min(
-      this.slashSelectedIndex,
-      this.slashFiltered.length - 1
-    );
-    this.slashPopupVisible = true;
-    this.renderSlashPopup();
-  }
-
-  private renderSlashPopup(): void {
-    this.slashPopupEl.textContent = "";
-    this.slashPopupEl.classList.toggle("is-hidden", !this.slashPopupVisible);
-    if (!this.slashPopupVisible) return;
-
-    this.slashFiltered.forEach((item, idx) => {
-      const btn = el("button", "cc-slash-item") as HTMLButtonElement;
-      btn.type = "button";
-      if (idx === this.slashSelectedIndex) {
-        btn.classList.add("is-active");
-      }
-      btn.append(
-        el("span", "cc-slash-cmd", item.cmd),
-        el("span", "cc-slash-desc", item.desc)
-      );
-      btn.addEventListener("click", () => this.applySlashCommand(item));
-      this.slashPopupEl.appendChild(btn);
-    });
-  }
-
-  private hideSlashPopup(): void {
-    this.slashPopupVisible = false;
-    this.slashPopupEl.classList.add("is-hidden");
-  }
-
-  private applySlashCommand(def: SlashCommandDef): void {
-    const remainder = this.composerTextarea.value
-      .replace(/^\/\S*\s*/, "")
-      .trim();
-    this.hideSlashPopup();
-
-    switch (def.cmd) {
+  private runSlashCommand(cmd: string, remainder: string): void {
+    switch (cmd) {
       case "/teamwork": {
-        this.composerTextarea.value = "";
-        this.autoResizeComposer();
+        // Only the text moves over: pending attachments stay in the input
+        this.composer.setText("");
         this.switchTab("teamwork");
         this.setLauncherOpen(true);
-        if (remainder) {
-          this.launcherGoalInput.value = remainder;
+        if (remainder.trim()) {
+          this.launcherGoalInput.value = remainder.trim();
         }
         this.launcherGoalInput.focus();
         return;
       }
       case "/plan": {
-        this.composerTextarea.value = remainder;
-        this.autoResizeComposer();
         void this.setPermissionMode("plan");
         this.showToast("Switched to Plan (Read-Only) mode");
-        this.composerTextarea.focus();
+        this.composer.focus();
         return;
       }
       case "/review": {
-        const reviewPrompt =
-          remainder ||
-          "Perform a thorough code review of recent changes in this workspace: check correctness, edge cases, security, cross-platform behavior, and suggest concrete fixes.";
-        this.composerTextarea.value = reviewPrompt;
-        this.autoResizeComposer();
-        this.composerTextarea.focus();
+        if (!remainder.trim()) {
+          this.composer.setText(
+            "Perform a thorough code review of recent changes in this workspace: check correctness, edge cases, security, cross-platform behavior, and suggest concrete fixes."
+          );
+        }
+        this.composer.focus();
         return;
       }
       case "/new": {
-        this.composerTextarea.value = remainder;
-        this.autoResizeComposer();
         this.startNewChatSession();
-        this.composerTextarea.focus();
+        this.composer.focus();
+        return;
+      }
+      case "/resume":
+      case "/history": {
+        this.openHistory();
         return;
       }
     }
   }
 
-  private startNewChatSession(): void {
+  /** Shows another chat (or none), dropping everything loaded for the current one. */
+  private resetChatView(sessionId: string | null): void {
     this.stopChatPollingTimer();
-    this.activeSessionId = null;
-    this.activeSession = null;
+    this.chatViewId++;
+    this.startupChatChosen = true;
+    this.activeSessionId = sessionId;
+    this.activeSession =
+      this.state.sessions.find((s) => s.id === sessionId) || null;
     this.chatItemsBySeq.clear();
     this.chatHighestSeq = 0;
     this.chatLiveText = "";
     this.chatLiveThinking = "";
-    this.sessionsDrawerOpen = false;
-    this.sessionsDrawerEl.classList.add("is-hidden");
-    this.renderSessionsDrawer();
+    this.expandedThinkingKeys.clear();
+    this.expandedToolOutputKeys.clear();
+  }
+
+  private startNewChatSession(): void {
+    this.chatNavigation++;
+    this.resetChatView(null);
+    this.historyPanel.close();
+    this.renderChatChrome();
     this.renderChatStream(true);
     this.renderAllStaticControls();
   }
 
-  private selectChatSession(sessionId: string, closeDrawer = true): void {
+  private selectChatSession(sessionId: string): void {
+    this.chatNavigation++;
     if (this.activeSessionId !== sessionId) {
-      this.stopChatPollingTimer();
-      this.activeSessionId = sessionId;
-      this.activeSession =
-        this.state.sessions.find((s) => s.id === sessionId) || null;
-      this.chatItemsBySeq.clear();
-      this.chatHighestSeq = 0;
-      this.chatLiveText = "";
-      this.chatLiveThinking = "";
+      this.resetChatView(sessionId);
     }
-    if (closeDrawer) {
-      this.sessionsDrawerOpen = false;
-      this.sessionsDrawerEl.classList.add("is-hidden");
-    }
-    this.renderSessionsDrawer();
+    this.historyPanel.close();
+    this.renderChatChrome();
     void this.pollChatSession(true);
   }
 
-  private async handleSendChat(): Promise<void> {
-    const raw = this.composerTextarea.value.trim();
-    if (!raw) return;
-
-    // Handle direct slash commands entered + Enter
-    if (raw.startsWith("/")) {
-      const first = raw.split(/\s+/)[0].toLowerCase();
-      const matched = SLASH_COMMANDS.find((c) => c.cmd === first);
-      if (matched) {
-        this.applySlashCommand(matched);
-        return;
+  private openHistory(): void {
+    this.historyPanel.open();
+    // Only the open chat is polled, so others may have finished since
+    for (const s of this.state.sessions) {
+      if (s.status === "running" && s.id !== this.activeSessionId) {
+        void this.refreshSessionSummary(s.id);
       }
     }
+  }
 
-    this.hideSlashPopup();
-    this.composerTextarea.value = "";
-    this.autoResizeComposer();
-    this.chatSendBtn.disabled = true;
+  private async loadNativeHistory(query: string): Promise<NativeHistoryEntry[]> {
+    const res = await bridge.callTool<{ sessions?: NativeHistoryEntry[] }>(
+      "app_history_list",
+      { query: query.trim() || undefined }
+    );
+    return Array.isArray(res.sessions) ? res.sessions : [];
+  }
 
+  /** Continues a conversation from Claude Code's own history. Throws if it cannot be opened. */
+  private async openNativeConversation(claudeSessionId: string): Promise<void> {
+    const navigation = ++this.chatNavigation;
+    const res = await bridge.callTool<{ sessionId?: string; session?: unknown }>(
+      "app_history_open",
+      { claudeSessionId }
+    );
+    if (!res.sessionId) {
+      throw new Error("Could not open this conversation.");
+    }
+    if (res.session) {
+      this.upsertSessionSummary(normalizeSessionSummary(res.session));
+    }
+    if (navigation !== this.chatNavigation) {
+      this.renderChatChrome();
+      return;
+    }
+
+    // The server may have replaced the items, so reload even if it was already open
+    this.resetChatView(res.sessionId);
+    this.historyPanel.close();
+    this.renderChatChrome();
+    void this.pollChatSession(true);
+    this.composer.focus();
+  }
+
+  private async searchWorkspaceFiles(query: string): Promise<string[]> {
+    const res = await bridge.callTool<{ files?: unknown[] }>("app_list_files", {
+      query: query || undefined,
+      // A continued chat may belong to another folder than the current workspace
+      workspacePath: this.activeSession?.workspacePath,
+    });
+    return (res.files || []).filter((f): f is string => typeof f === "string");
+  }
+
+  private chatWorkspacePath(): string {
+    return this.activeSession?.workspacePath || this.state.config.workspacePath;
+  }
+
+  /** Returns false when nothing was sent, so the input keeps its content. */
+  private async sendChat(
+    text: string,
+    attachments: OutgoingAttachment[]
+  ): Promise<boolean> {
+    const viewId = this.chatViewId;
+    const sessionId = this.activeSessionId;
+    this.startupChatChosen = true;
+
+    let sentTo: string | null;
     try {
-      const res = await bridge.callTool<{
-        sessionId?: string;
-        id?: string;
-        status?: string;
-      }>("app_chat_send", {
-        sessionId: this.activeSessionId || undefined,
-        prompt: raw,
-        model: this.state.config.defaultModel,
-        permissionMode: this.state.config.permissionMode,
-        workspacePath: this.state.config.workspacePath || undefined,
-      });
-
-      const sid = res.sessionId || res.id || this.activeSessionId;
-      if (sid) {
-        if (this.activeSessionId !== sid) {
-          this.activeSessionId = sid;
-          this.chatItemsBySeq.clear();
-          this.chatHighestSeq = 0;
+      const res = await bridge.callTool<{ sessionId?: string; id?: string }>(
+        "app_chat_send",
+        {
+          sessionId: sessionId || undefined,
+          prompt: text,
+          model: this.state.config.defaultModel,
+          permissionMode: this.state.config.permissionMode,
+          // An existing session stays in its own folder: --resume only works from there
+          workspacePath: sessionId
+            ? undefined
+            : this.state.config.workspacePath || undefined,
+          attachments:
+            attachments.length > 0
+              ? attachments.map((a) => ({
+                  name: a.name,
+                  mediaType: a.mediaType,
+                  data: a.data,
+                  size: a.size,
+                  previewDataUrl: a.previewDataUrl,
+                }))
+              : undefined,
         }
-        await this.pollChatSession(true);
-        this.ensureChatPolling();
-      }
+      );
+      sentTo = res.sessionId || res.id || sessionId;
     } catch (err) {
       this.showToast(
         err instanceof Error ? err.message : "Failed to send prompt to Claude."
       );
-    } finally {
-      this.chatSendBtn.disabled = false;
+      return false;
     }
+    if (!sentTo) return true;
+
+    if (this.chatViewId !== viewId) {
+      // The user moved to another chat meanwhile: only list this one
+      void this.refreshSessionSummary(sentTo);
+      return true;
+    }
+    if (this.activeSessionId !== sentTo) {
+      this.resetChatView(sentTo);
+    }
+    const sentViewId = this.chatViewId;
+    await this.pollChatSession(true);
+    if (this.chatViewId === sentViewId) {
+      this.ensureChatPolling();
+    }
+    return true;
   }
 
   private async stopActiveChat(): Promise<void> {
@@ -1453,7 +1458,7 @@ class ClaudeTeamworkUI {
       if (this.activeSessionId === sessionId) {
         this.startNewChatSession();
       } else {
-        this.renderSessionsDrawer();
+        this.renderChatChrome();
       }
     } catch (err) {
       this.showToast(
@@ -1476,13 +1481,37 @@ class ClaudeTeamworkUI {
     }
   }
 
-  private async pollChatSession(forceFullScroll: boolean): Promise<void> {
-    if (!this.activeSessionId || this.chatPollInFlight) return;
-    this.chatPollInFlight = true;
-    const requestedSessionId = this.activeSessionId;
+  private pollChatSession(forceFullScroll: boolean): Promise<void> {
+    if (!this.activeSessionId) return Promise.resolve();
+    const viewId = this.chatViewId;
+    const current = this.chatPoll;
 
+    if (current?.viewId === viewId) {
+      if (!forceFullScroll) return current.promise;
+      // The poll in flight may be older than the change that asked for this one
+      return current.promise.then(() =>
+        this.chatViewId === viewId ? this.pollChatSession(true) : undefined
+      );
+    }
+
+    const promise = this.runChatPoll(
+      this.activeSessionId,
+      viewId,
+      forceFullScroll
+    ).finally(() => {
+      if (this.chatPoll?.viewId === viewId) this.chatPoll = null;
+    });
+    this.chatPoll = { viewId, promise };
+    return promise;
+  }
+
+  private async runChatPoll(
+    sessionId: string,
+    viewId: number,
+    forceFullScroll: boolean
+  ): Promise<void> {
     try {
-      const args: Record<string, unknown> = { sessionId: requestedSessionId };
+      const args: Record<string, unknown> = { sessionId };
       if (this.chatHighestSeq > 0) {
         args.sinceSeq = this.chatHighestSeq;
       }
@@ -1495,7 +1524,7 @@ class ClaudeTeamworkUI {
         nextSeq?: number;
       }>("app_chat_poll", args);
 
-      if (this.activeSessionId !== requestedSessionId) return;
+      if (this.chatViewId !== viewId) return;
 
       if (raw.session) {
         const normSession = normalizeSessionSummary(raw.session);
@@ -1524,13 +1553,34 @@ class ClaudeTeamworkUI {
         this.stopChatPollingTimer();
       }
 
-      this.renderSessionsDrawer();
+      this.renderChatChrome();
       this.renderChatStream(forceFullScroll);
       this.renderAllStaticControls();
-    } catch {
+    } catch (err) {
+      if (this.chatViewId !== viewId) return;
       this.stopChatPollingTimer();
-    } finally {
-      this.chatPollInFlight = false;
+      if (this.chatItemsBySeq.size === 0) {
+        this.showToast(
+          err instanceof Error ? err.message : "Could not load this chat."
+        );
+        // Do not leave the previous chat's messages under this one's title
+        this.renderChatStream(true);
+      }
+    }
+  }
+
+  /** Updates the list entry of a chat that is not on screen. */
+  private async refreshSessionSummary(sessionId: string): Promise<void> {
+    try {
+      const raw = await bridge.callTool<{ session?: unknown }>("app_chat_poll", {
+        sessionId,
+        sinceSeq: Number.MAX_SAFE_INTEGER,
+      });
+      if (!raw.session) return;
+      this.upsertSessionSummary(normalizeSessionSummary(raw.session));
+      this.renderChatChrome();
+    } catch {
+      // The list keeps what it already shows
     }
   }
 
@@ -1543,64 +1593,32 @@ class ClaudeTeamworkUI {
     }
   }
 
-  private renderSessionsDrawer(): void {
-    const count = this.state.sessions.length;
-    this.sessionsToggleBtn.textContent = `☰ Sessions (${count})`;
-    this.sessionTitleEl.textContent = this.activeSession
-      ? `${this.activeSession.title} · ${this.activeSession.model}`
-      : "New Claude Session";
+  /** Title, input state and past conversations: everything around the messages. */
+  private renderChatChrome(): void {
+    const session = this.activeSession;
+    this.sessionTitleEl.textContent =
+      session?.title || (this.activeSessionId ? "Loading…" : "New chat");
+    this.sessionTitleEl.title = session
+      ? [session.title, session.model, session.workspacePath]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
 
-    const isRunning = this.activeSession?.status === "running";
-    this.chatStopBtn.style.display = isRunning ? "inline-flex" : "none";
-    this.composerHintStatus.textContent = isRunning
-      ? "● Claude is working…"
-      : "Runs on your Claude CLI · Gemini chats stay separate";
+    const isRunning = session?.status === "running";
+    this.composer.setRunning(isRunning);
+    this.composer.setStatus(isRunning ? "Claude is working…" : "");
 
-    this.sessionsDrawerEl.textContent = "";
-    if (count === 0) {
-      const empty = el(
-        "div",
-        "cc-session-current-title",
-        "No saved sessions yet — send a prompt below to start."
-      );
-      empty.style.padding = "6px 4px";
-      this.sessionsDrawerEl.appendChild(empty);
-      return;
-    }
-
-    for (const s of this.state.sessions) {
-      const row = el("div", "cc-session-row");
-      if (s.id === this.activeSessionId) {
-        row.classList.add("is-active");
-      }
-
-      const left = el("div", "cc-session-row-main");
-      const dot = el(
-        "span",
-        `cc-status-dot ${
-          s.status === "running"
-            ? "working"
-            : s.status === "error"
-              ? "err"
-              : "ok"
-        }`
-      );
-      const title = el("span", "cc-session-row-title", s.title);
-      const modelBadge = el("span", "cc-badge", s.model);
-      left.append(dot, title, modelBadge);
-
-      const delBtn = el("button", "cc-session-del-btn", "×") as HTMLButtonElement;
-      delBtn.type = "button";
-      delBtn.title = "Delete session";
-      delBtn.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        void this.deleteChatSession(s.id);
-      });
-
-      row.append(left, delBtn);
-      row.addEventListener("click", () => this.selectChatSession(s.id, true));
-      this.sessionsDrawerEl.appendChild(row);
-    }
+    this.historyPanel.setPanelSessions(
+      this.state.sessions.map((s) => ({
+        id: s.id,
+        title: s.title,
+        model: s.model,
+        status: s.status,
+        updatedAt: s.updatedAt,
+        claudeSessionId: s.claudeSessionId,
+      }))
+    );
+    this.historyPanel.setActive(this.activeSessionId);
   }
 
   private renderChatStream(forceScrollBottom: boolean): void {
@@ -1645,8 +1663,13 @@ class ClaudeTeamworkUI {
           el("span", "", "You"),
           el("span", "", formatTimeShort(item.timestamp))
         );
-        const body = el("div", "", item.text || "");
-        bubble.append(meta, body);
+        bubble.appendChild(meta);
+        if (item.attachments?.length) {
+          bubble.appendChild(buildMessageAttachments(item.attachments));
+        }
+        if (item.text) {
+          bubble.appendChild(el("div", "cc-msg-user-text", item.text));
+        }
         stream.appendChild(bubble);
         continue;
       }
@@ -1806,18 +1829,20 @@ class ClaudeTeamworkUI {
         sub: "Summarize modules & entrypoints (Plan mode)",
         action: () => {
           void this.setPermissionMode("plan");
-          this.composerTextarea.value =
-            "Map out the architecture, key entrypoints, and data flow of this project.";
-          this.composerTextarea.focus();
+          this.composer.setText(
+            "Map out the architecture, key entrypoints, and data flow of this project."
+          );
+          this.composer.focus();
         },
       },
       {
         title: "Review Recent Changes",
         sub: "Audit code quality, types & edge cases",
         action: () => {
-          this.composerTextarea.value =
-            "Review recent changes for bugs, missing error handling, and cross-platform issues.";
-          this.composerTextarea.focus();
+          this.composer.setText(
+            "Review recent changes for bugs, missing error handling, and cross-platform issues."
+          );
+          this.composer.focus();
         },
       },
       {
@@ -1846,8 +1871,67 @@ class ClaudeTeamworkUI {
       starters.appendChild(btn);
     }
 
-    card.append(head, starters);
+    card.appendChild(head);
+    if (!this.activeSessionId) {
+      card.appendChild(this.buildWelcomeRecents());
+    }
+    card.appendChild(starters);
     return card;
+  }
+
+  /** Recent conversations, loaded once each time the welcome screen is shown. */
+  private buildWelcomeRecents(): HTMLElement {
+    if (this.welcomeRecentsEl && this.welcomeRecentsViewId === this.chatViewId) {
+      return this.welcomeRecentsEl;
+    }
+    const section = el("div", "cc-recents is-hidden");
+    this.welcomeRecentsEl = section;
+    if (bridge.isConnected()) {
+      this.welcomeRecentsViewId = this.chatViewId;
+      void this.fillWelcomeRecents(section);
+    }
+    return section;
+  }
+
+  private async fillWelcomeRecents(section: HTMLElement): Promise<void> {
+    let entries: NativeHistoryEntry[];
+    try {
+      entries = (await this.loadNativeHistory("")).slice(0, MAX_WELCOME_RECENTS);
+    } catch {
+      return;
+    }
+    if (entries.length === 0) return;
+
+    const head = el("div", "cc-recents-head");
+    const seeAll = el("button", "cc-link-btn", "See all") as HTMLButtonElement;
+    seeAll.type = "button";
+    seeAll.addEventListener("click", () => this.openHistory());
+    head.append(el("span", "", "Recent conversations"), seeAll);
+    section.appendChild(head);
+
+    for (const entry of entries) {
+      const row = el("button", "cc-recent-row") as HTMLButtonElement;
+      row.type = "button";
+      row.title = entry.title;
+      row.append(
+        el("span", "cc-recent-title", entry.title),
+        el("span", "cc-recent-time", formatRelativeTime(entry.updatedAt))
+      );
+      row.addEventListener("click", async () => {
+        row.disabled = true;
+        try {
+          await this.openNativeConversation(entry.claudeSessionId);
+        } catch (err) {
+          this.showToast(
+            err instanceof Error ? err.message : "Could not open this conversation."
+          );
+        } finally {
+          row.disabled = false;
+        }
+      });
+      section.appendChild(row);
+    }
+    section.classList.remove("is-hidden");
   }
 
   private buildThinkingCard(
@@ -2926,6 +3010,51 @@ function createClaudeSparkSvg(size: number): SVGSVGElement {
   return svg;
 }
 
+function createClockSvg(size: number): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("fill", "none");
+  svg.setAttribute("stroke", "currentColor");
+  svg.setAttribute("stroke-width", "2");
+  svg.setAttribute("stroke-linecap", "round");
+  svg.setAttribute("stroke-linejoin", "round");
+  svg.setAttribute("aria-hidden", "true");
+  for (const d of ["M12 3a9 9 0 1 0 0 18 9 9 0 0 0 0-18", "M12 7v5l3 2"]) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+function buildMessageAttachments(attachments: ChatItemAttachment[]): HTMLElement {
+  const wrap = el("div", "cc-msg-attachments");
+  for (const a of attachments) {
+    if (a.previewDataUrl) {
+      const img = document.createElement("img");
+      img.className = "cc-msg-thumb";
+      // The stream is rebuilt on every poll: decode in step with it to avoid flicker
+      img.decoding = "sync";
+      img.src = a.previewDataUrl;
+      img.alt = a.name;
+      img.title = a.name;
+      wrap.appendChild(img);
+    } else {
+      const chip = el("span", "cc-msg-file");
+      chip.title = a.name;
+      chip.append(
+        el("span", "cc-msg-file-name", a.name),
+        el("span", "cc-msg-file-size", formatBytes(a.size))
+      );
+      wrap.appendChild(chip);
+    }
+  }
+  return wrap;
+}
+
 function createSourceBadge(source: string): HTMLElement {
   const s = (source || "").toLowerCase();
   let cls = "cc-badge";
@@ -2979,6 +3108,18 @@ function formatTimeShort(ts?: string | number | null): string {
   const d = new Date(ts);
   if (Number.isNaN(d.getTime())) return String(ts);
   return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatRelativeTime(ts?: string | number | null): string {
+  if (!ts) return "";
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return "";
+  const minutes = Math.floor((Date.now() - d.getTime()) / 60_000);
+  if (minutes < 1) return "now";
+  if (minutes < 60) return `${minutes}m`;
+  if (minutes < 60 * 24) return `${Math.floor(minutes / 60)}h`;
+  if (minutes < 60 * 24 * 7) return `${Math.floor(minutes / (60 * 24))}d`;
+  return d.toLocaleDateString([], { month: "short", day: "numeric" });
 }
 
 function isTeamStatusActive(status: string): boolean {

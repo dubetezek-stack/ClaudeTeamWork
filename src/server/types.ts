@@ -58,6 +58,16 @@ export interface DiscoveredModel {
 
 export type ChatItemKind = "text" | "thinking" | "tool_use" | "tool_result" | "error" | "meta";
 
+/** Describes a file sent with a message. The file content itself is never stored. */
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mediaType: string;
+  size: number;
+  kind: "image" | "pdf" | "text";
+  previewDataUrl?: string;
+}
+
 export interface ChatItem {
   seq: number;
   timestamp: string;
@@ -72,6 +82,7 @@ export interface ChatItem {
   isError?: boolean;
   costUsd?: number;
   durationMs?: number;
+  attachments?: ChatAttachment[];
 }
 
 export type ChatSessionStatus = "idle" | "running" | "stopped" | "error";
@@ -89,6 +100,8 @@ export interface ChatSessionSummary {
   totalCostUsd?: number;
   lastError?: string;
   itemCount?: number;
+  /** "native" when the conversation was imported from the Claude Code history. */
+  origin?: "panel" | "native";
 }
 
 export interface ChatSessionRecord extends ChatSessionSummary {

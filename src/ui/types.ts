@@ -58,6 +58,17 @@ export interface ChatSessionSummary {
   costUsd?: number;
   durationMs?: number;
   lastError?: string;
+  /** Claude Code's own id for the conversation, shared with the CLI history. */
+  claudeSessionId?: string;
+}
+
+export interface ChatItemAttachment {
+  id: string;
+  name: string;
+  mediaType: string;
+  size: number;
+  kind: "image" | "pdf" | "text";
+  previewDataUrl?: string;
 }
 
 export type ChatItemKind =
@@ -83,6 +94,7 @@ export interface ChatStreamItem {
   costUsd?: number;
   durationMs?: number;
   lastError?: string;
+  attachments?: ChatItemAttachment[];
 }
 
 export interface ChatPollResponse {
@@ -223,6 +235,8 @@ export function normalizeSessionSummary(raw: unknown): ChatSessionSummary {
           : undefined,
     durationMs: typeof r.durationMs === "number" ? r.durationMs : undefined,
     lastError: typeof r.lastError === "string" ? r.lastError : undefined,
+    claudeSessionId:
+      typeof r.claudeSessionId === "string" ? r.claudeSessionId : undefined,
   };
 }
 
@@ -395,7 +409,36 @@ export function normalizeChatItem(raw: unknown, fallbackSeq: number): ChatStream
           : undefined,
     durationMs: typeof r.durationMs === "number" ? r.durationMs : undefined,
     lastError: typeof r.lastError === "string" ? r.lastError : undefined,
+    attachments: normalizeAttachments(r.attachments),
   };
+}
+
+function normalizeAttachments(raw: unknown): ChatItemAttachment[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const list: ChatItemAttachment[] = [];
+  raw.forEach((entry, idx) => {
+    const a = asRecord(entry);
+    const name = asString(a.name).trim();
+    if (!name) return;
+    const mediaType = asString(a.mediaType);
+    const preview = asString(a.previewDataUrl);
+    list.push({
+      id: asString(a.id) || `attachment-${idx}`,
+      name,
+      mediaType,
+      size: Math.max(0, asNumber(a.size)),
+      kind:
+        a.kind === "image" || a.kind === "pdf" || a.kind === "text"
+          ? a.kind
+          : mediaType.startsWith("image/")
+            ? "image"
+            : mediaType === "application/pdf"
+              ? "pdf"
+              : "text",
+      previewDataUrl: preview.startsWith("data:image/") ? preview : undefined,
+    });
+  });
+  return list.length > 0 ? list : undefined;
 }
 
 export function normalizeTeamMember(raw: unknown): TeamMember {

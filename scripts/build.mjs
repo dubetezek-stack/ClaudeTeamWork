@@ -13,7 +13,10 @@ const distDir = path.join(rootDir, "dist");
 const serverEntry = path.join(rootDir, "src", "server", "index.ts");
 const uiEntry = path.join(rootDir, "src", "ui", "main.ts");
 const uiHtmlPath = path.join(rootDir, "src", "ui", "index.html");
-const uiCssPath = path.join(rootDir, "src", "ui", "styles.css");
+// Joined in this order: the component styles build on the shared ones
+const uiCssPaths = ["styles.css", "composer.css", "history.css"].map((name) =>
+  path.join(rootDir, "src", "ui", name)
+);
 
 const MAX_APP_HTML_BYTES = 10 * 1024 * 1024; // 10 MiB Antigravity MCP App limit
 
@@ -28,7 +31,7 @@ async function main() {
   assertExists(serverEntry, "owned by @backend");
   assertExists(uiEntry, "owned by @frontend");
   assertExists(uiHtmlPath, "owned by @frontend");
-  assertExists(uiCssPath, "owned by @frontend");
+  for (const cssPath of uiCssPaths) assertExists(cssPath, "owned by @frontend");
 
   // 1. Run TypeScript typecheck across src/server/** and src/ui/**
   const tscJs = path.join(rootDir, "node_modules", "typescript", "bin", "tsc");
@@ -77,7 +80,7 @@ async function main() {
   }
 
   const rawJs = uiBuild.outputFiles[0].text;
-  const rawCss = fs.readFileSync(uiCssPath, "utf8");
+  const rawCss = uiCssPaths.map((cssPath) => fs.readFileSync(cssPath, "utf8")).join("\n");
   const templateHtml = fs.readFileSync(uiHtmlPath, "utf8");
 
   // Prevent accidental premature closing of <script> or <style> tags inside HTML
@@ -136,7 +139,7 @@ async function main() {
   });
   fs.copyFileSync(serverOutfile, path.join(extensionDist, "server.cjs"));
   fs.writeFileSync(path.join(extensionDist, "app.js"), rawJs, "utf8");
-  fs.copyFileSync(uiCssPath, path.join(extensionDist, "app.css"));
+  fs.writeFileSync(path.join(extensionDist, "app.css"), rawCss, "utf8");
 
   const serverBytes = fs.statSync(serverOutfile).size;
   const appBytes = fs.statSync(appOutfile).size;

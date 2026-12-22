@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import type { NativeSessionData } from "./claude-history";
 import {
   INSTALL_COMMANDS,
   isWindows,
@@ -13,6 +14,7 @@ import {
 } from "./platform";
 import {
   allowedToolsForMode,
+  type ChatAttachment,
   type ChatItem,
   type ChatSessionRecord,
   type ChatSessionSummary,
@@ -163,6 +165,12 @@ function formatUnifiedHunk(
   );
 }
 
+/** Placeholder for binary parts, whose base64 data must not end up in the chat. */
+function binaryPartLabel(part: unknown): string | null {
+  const type = part && typeof part === "object" ? (part as { type?: unknown }).type : null;
+  return type === "image" || type === "document" ? `[${type}]` : null;
+}
+
 export function extractToolResultOutput(content: unknown): string {
   if (typeof content === "string") {
     return content;
@@ -171,6 +179,8 @@ export function extractToolResultOutput(content: unknown): string {
     return content
       .map((part) => {
         if (typeof part === "string") return part;
+        const label = binaryPartLabel(part);
+        if (label) return label;
         if (part && typeof part === "object") {
           const obj = part as Record<string, unknown>;
           if (typeof obj.text === "string") return obj.text;
@@ -181,6 +191,8 @@ export function extractToolResultOutput(content: unknown): string {
       .join("\n");
   }
   if (content && typeof content === "object") {
+    const label = binaryPartLabel(content);
+    if (label) return label;
     const obj = content as Record<string, unknown>;
     if (typeof obj.text === "string") return obj.text;
     if (typeof obj.stdout === "string") {
@@ -220,7 +232,17 @@ export function toSessionSummary(rec: ChatSessionRecord): ChatSessionSummary {
     totalCostUsd: rec.totalCostUsd,
     lastError: rec.lastError,
     itemCount: rec.items.length,
+    origin: rec.origin ?? "panel",
   };
+}
+
+export interface AttachmentInput {
+  name: string;
+  mediaType: string;
+  /** Base64 content; a leading `data:...,` prefix is accepted and removed. */
+  data: string;
+  size?: number;
+  previewDataUrl?: string;
 }
 
 export interface SendChatInput {
@@ -229,6 +251,122 @@ export interface SendChatInput {
   model?: string;
   permissionMode?: PermissionMode;
   workspacePath?: string;
+  attachments?: AttachmentInput[];
+}
+
+type ContentBlock = Record<string, unknown>;
+
+interface PreparedAttachment {
+  meta: ChatAttachment;
+  block: ContentBlock;
+}
+
+const KB = 1024;
+const MB = 1024 * KB;
+const MAX_ATTACHMENTS = 10;
+const MAX_TOTAL_ATTACHMENT_BYTES = 25 * MB;
+const MAX_PREVIEW_CHARS = 60_000;
+const MAX_ATTACHMENT_BYTES: Record<ChatAttachment["kind"], number> = {
+  image: 5 * MB,
+  pdf: 20 * MB,
+  text: 512 * KB,
+};
+const IMAGE_MEDIA_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
+
+function formatLimit(bytes: number): string {
+  return bytes >= MB ? `${bytes / MB} MB` : `${bytes / KB} KB`;
+}
+
+function decodeUtf8(bytes: Buffer): string | null {
+  try {
+    return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+/** Validates the files sent with a message and builds their API content blocks. */
+function prepareAttachments(inputs: AttachmentInput[]): PreparedAttachment[] {
+  if (inputs.length > MAX_ATTACHMENTS) {
+    throw new Error(
+      `Too many attachments: ${inputs.length}. You can send up to ${MAX_ATTACHMENTS} per message.`
+    );
+  }
+
+  let totalBytes = 0;
+  return inputs.map((input) => {
+    const name = input.name.replace(/\s+/g, " ").trim().slice(0, 200) || "attachment";
+    let mediaType = input.mediaType.split(";")[0].trim().toLowerCase();
+    if (mediaType === "image/jpg") mediaType = "image/jpeg";
+
+    const data = input.data.replace(/^data:[^,]*,/, "").replace(/\s+/g, "");
+    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(data)) {
+      throw new Error(`"${name}" could not be read: its content is not valid base64.`);
+    }
+    const bytes = Buffer.from(data, "base64");
+
+    const kind: ChatAttachment["kind"] = IMAGE_MEDIA_TYPES.has(mediaType)
+      ? "image"
+      : mediaType === "application/pdf"
+        ? "pdf"
+        : "text";
+
+    // Browsers mislabel source files (.ts is reported as video/mp2t), so apart from
+    // other image formats the content decides whether a file is text.
+    let text: string | null = null;
+    if (kind === "text") {
+      const unsupportedImage = mediaType.startsWith("image/") && !mediaType.endsWith("+xml");
+      if (!unsupportedImage && !bytes.includes(0)) {
+        text = decodeUtf8(bytes);
+        if (text === null && mediaType.startsWith("text/")) {
+          text = new TextDecoder("windows-1252").decode(bytes);
+        }
+      }
+      if (text === null) {
+        throw new Error(
+          `"${name}" is not a supported file type. Attach PNG, JPEG, GIF or WebP images, PDFs, or text files.`
+        );
+      }
+    } else if (bytes.length === 0) {
+      throw new Error(`"${name}" is empty.`);
+    }
+
+    const limit = MAX_ATTACHMENT_BYTES[kind];
+    if (bytes.length > limit) {
+      const label = { image: "images", pdf: "PDFs", text: "text files" }[kind];
+      throw new Error(`"${name}" is too large. The limit for ${label} is ${formatLimit(limit)}.`);
+    }
+    totalBytes += bytes.length;
+    if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
+      throw new Error(
+        `The attachments are too large together. The limit is ${formatLimit(MAX_TOTAL_ATTACHMENT_BYTES)} per message.`
+      );
+    }
+
+    const meta: ChatAttachment = {
+      id: `att_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
+      name,
+      mediaType: mediaType || "text/plain",
+      size: bytes.length,
+      kind,
+    };
+    const preview = input.previewDataUrl;
+    if (preview?.startsWith("data:image/") && preview.length <= MAX_PREVIEW_CHARS) {
+      meta.previewDataUrl = preview;
+    }
+
+    if (kind === "text") {
+      return { meta, block: { type: "text", text: `Attached file: ${name}\n\n${text}` } };
+    }
+    const source = { type: "base64", media_type: mediaType, data: bytes.toString("base64") };
+    return {
+      meta,
+      block:
+        kind === "image"
+          ? { type: "image", source }
+          : { type: "document", source, title: name },
+    };
+  });
 }
 
 export class ChatSessionManager {
@@ -315,7 +453,8 @@ export class ChatSessionManager {
     }
   ): { sessionId: string; status: ChatSessionRecord["status"] } {
     const prompt = input.prompt.trim();
-    if (!prompt) {
+    const attachments = prepareAttachments(input.attachments ?? []);
+    if (!prompt && attachments.length === 0) {
       throw new Error("Prompt cannot be empty.");
     }
 
@@ -328,14 +467,22 @@ export class ChatSessionManager {
     const model = (input.model?.trim() || session?.model || defaults.model || "default");
     const permissionMode =
       input.permissionMode || session?.permissionMode || defaults.permissionMode || "edit";
+    // `--resume` only finds a conversation from the folder it was started in, which
+    // for an imported one may differ from the workspace open in the panel.
+    const importedCwd =
+      session?.origin === "native" && fs.existsSync(session.workspacePath)
+        ? session.workspacePath
+        : undefined;
     const workspacePath = resolveValidWorkingDirectory(
-      input.workspacePath || session?.workspacePath || defaults.workspacePath
+      importedCwd || input.workspacePath || session?.workspacePath || defaults.workspacePath
     );
 
     if (!session) {
       const id =
         input.sessionId?.trim() || `chat_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
-      const cleanTitle = prompt.replace(/\s+/g, " ").slice(0, 64);
+      const cleanTitle = (prompt || attachments[0]?.meta.name || "")
+        .replace(/\s+/g, " ")
+        .slice(0, 64);
       session = {
         id,
         title: cleanTitle || "New Claude Session",
@@ -347,6 +494,7 @@ export class ChatSessionManager {
         createdAt: now,
         updatedAt: now,
         totalCostUsd: 0,
+        origin: "panel",
         items: [],
       };
       this.sessions.set(id, session);
@@ -366,6 +514,7 @@ export class ChatSessionManager {
       role: "user",
       kind: "text",
       text: prompt,
+      ...(attachments.length > 0 ? { attachments: attachments.map((a) => a.meta) } : {}),
     });
 
     const binaryPath = locateClaudeBinary();
@@ -386,23 +535,40 @@ export class ChatSessionManager {
     }
 
     this.saveSessions();
-    this.spawnTurn(session, prompt, binaryPath, defaults.anthropicApiKey);
+    this.spawnTurn(
+      session,
+      prompt,
+      attachments.map((a) => a.block),
+      binaryPath,
+      defaults.anthropicApiKey
+    );
     return { sessionId: session.id, status: session.status };
   }
 
   private spawnTurn(
     session: ChatSessionRecord,
     prompt: string,
+    attachmentBlocks: ContentBlock[],
     binaryPath: string,
     configuredApiKey?: string
   ): void {
-    const args: string[] = [
-      "-p",
-      prompt,
-      "--output-format",
-      "stream-json",
-      "--verbose",
-    ];
+    // Files cannot go on the command line, so those messages are sent through stdin.
+    let stdinData: string | undefined;
+    const args: string[] = ["-p"];
+    if (attachmentBlocks.length > 0) {
+      const content = prompt
+        ? [...attachmentBlocks, { type: "text", text: prompt }]
+        : attachmentBlocks;
+      stdinData = `${JSON.stringify({
+        type: "user",
+        message: { role: "user", content },
+        parent_tool_use_id: null,
+      })}\n`;
+      args.push("--input-format", "stream-json");
+    } else {
+      args.push(prompt);
+    }
+    args.push("--output-format", "stream-json", "--verbose");
 
     if (session.claudeSessionId) {
       args.push("--resume", session.claudeSessionId);
@@ -424,6 +590,7 @@ export class ChatSessionManager {
         cwd: session.workspacePath,
         env: extraEnv,
         binaryPath,
+        stdinData,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -440,6 +607,9 @@ export class ChatSessionManager {
     }
 
     this.activeProcs.set(session.id, child);
+    // False once this turn was stopped, deleted or replaced by a newer message. Its
+    // late events must not touch the session, which may already be running a new turn.
+    const isCurrent = () => this.activeProcs.get(session.id) === child;
 
     let stderrBuf = "";
     const plainStdoutLines: string[] = [];
@@ -699,6 +869,7 @@ export class ChatSessionManager {
         crlfDelay: Infinity,
       });
       rl.on("line", (line) => {
+        if (!isCurrent()) return;
         const trimmed = line.trim();
         if (!trimmed) return;
         if (trimmed.startsWith("{")) {
@@ -721,6 +892,7 @@ export class ChatSessionManager {
     });
 
     child.once("error", (err) => {
+      if (!isCurrent()) return;
       this.activeProcs.delete(session.id);
       session.liveText = undefined;
       session.liveThinking = undefined;
@@ -738,6 +910,7 @@ export class ChatSessionManager {
     });
 
     child.once("close", (code) => {
+      if (!isCurrent()) return;
       this.activeProcs.delete(session.id);
 
       // Flush unfinalized live partial streams if any
@@ -811,6 +984,61 @@ export class ChatSessionManager {
     });
   }
 
+  private findRecordByClaudeSessionId(id: string): ChatSessionRecord | undefined {
+    for (const session of this.sessions.values()) {
+      if (session.claudeSessionId === id) return session;
+    }
+    return undefined;
+  }
+
+  /** Returns the panel session that already holds a Claude Code conversation. */
+  public findByClaudeSessionId(id: string): string | null {
+    return this.findRecordByClaudeSessionId(id)?.id ?? null;
+  }
+
+  /**
+   * Adds a conversation from the Claude Code history to the panel, or refreshes the
+   * copy imported before. The next message continues it through `--resume`.
+   */
+  public importNativeSession(
+    data: NativeSessionData,
+    defaults: { model: string; permissionMode: PermissionMode }
+  ): ChatSessionSummary {
+    // Polling and nextItemSeq rely on a gapless, increasing sequence.
+    const importedItems = () => data.items.map((item, i) => ({ ...item, seq: i + 1 }));
+    const title = data.title.replace(/\s+/g, " ").trim() || "Claude Session";
+
+    const existing = this.findRecordByClaudeSessionId(data.claudeSessionId);
+    if (existing) {
+      const isNewer = Date.parse(data.updatedAt) > Date.parse(existing.updatedAt);
+      if (!this.activeProcs.has(existing.id) && existing.origin === "native" && isNewer) {
+        existing.items = importedItems();
+        existing.title = title;
+        existing.updatedAt = data.updatedAt;
+        this.saveSessions();
+      }
+      return toSessionSummary(existing);
+    }
+
+    const session: ChatSessionRecord = {
+      id: `chat_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
+      title,
+      claudeSessionId: data.claudeSessionId,
+      model: defaults.model || "default",
+      permissionMode: defaults.permissionMode,
+      workspacePath: data.cwd,
+      status: "idle",
+      createdAt: data.createdAt,
+      updatedAt: data.updatedAt,
+      totalCostUsd: 0,
+      origin: "native",
+      items: importedItems(),
+    };
+    this.sessions.set(session.id, session);
+    this.saveSessions();
+    return toSessionSummary(session);
+  }
+
   public pollSession(
     sessionId: string,
     sinceSeq?: number
@@ -871,6 +1099,7 @@ export class ChatSessionManager {
     return { ok: true, status: session.status };
   }
 
+  /** Removes the panel's copy only; the Claude Code history in ~/.claude is kept. */
   public deleteSession(sessionId: string): {
     ok: boolean;
     sessions: ChatSessionSummary[];

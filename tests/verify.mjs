@@ -6,9 +6,10 @@
  * 1. Plugin manifest / config validation
  * 2. Cross-platform Windows (`win32`) portability & `release/claude-teamwork/` check
  * 3. Standalone bundle check (`dist/server.cjs` running in `os.tmpdir()` with ZERO `node_modules`)
- * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 11 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
+ * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 14 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
  * 5. Dynamic Model Discovery check (evergreen aliases, versioned models, custom future model add/remove, mock CLI binary model extraction)
  * 6. End-to-End Single-Agent Chat (`--resume`, thinking, Edit tool diff) & Multi-Agent Teamwork Engine (`@lead` -> parallel workers -> `@verifier`)
+ *    and past conversations (`app_history_list` -> `app_history_open` -> `app_chat_poll`) from a temp CLAUDE_CONFIG_DIR
  * 7. Live Antigravity Plugin installation & Language Server RPC check (`GetAllPlugins` + `RefreshMcpServers`)
  */
 
@@ -46,6 +47,9 @@ const REQUIRED_APP_TOOLS = [
   "app_team_poll",
   "app_team_stop",
   "app_team_message",
+  "app_history_list",
+  "app_history_open",
+  "app_list_files",
 ];
 
 const EVERGREEN_ALIASES = ["default", "sonnet", "opus", "haiku", "opusplan"];
@@ -1259,6 +1263,37 @@ async function verifyStandaloneMcpAndE2E() {
     probe = parent;
   }
 
+  // Claude Code history fixture, so the server never reads the real ~/.claude history
+  const tmpClaudeConfig = path.join(tmpRoot, "claude-config");
+  const nativeSessionId = "11111111-2222-4333-8444-555555555555";
+  const realWorkspace = fs.realpathSync(tmpWorkspace);
+  const historyDir = path.join(
+    tmpClaudeConfig,
+    "projects",
+    realWorkspace.replace(/[^a-zA-Z0-9]/g, "-")
+  );
+  fs.mkdirSync(historyDir, { recursive: true });
+  fs.writeFileSync(
+    path.join(historyDir, `${nativeSessionId}.jsonl`),
+    [
+      { type: "user", message: { role: "user", content: "Question from the terminal" } },
+      {
+        type: "assistant",
+        message: { role: "assistant", content: [{ type: "text", text: "Answer from the terminal" }] },
+      },
+    ]
+      .map((entry, i) =>
+        JSON.stringify({
+          ...entry,
+          sessionId: nativeSessionId,
+          cwd: realWorkspace,
+          timestamp: `2026-01-10T12:00:0${i}.000Z`,
+        })
+      )
+      .join("\n") + "\n",
+    "utf8"
+  );
+
   const { mockBinPath, logFile } = createMockClaudeBinary(tmpRoot);
 
   const client = new McpStdioClient(
@@ -1269,6 +1304,7 @@ async function verifyStandaloneMcpAndE2E() {
       env: {
         ...process.env,
         CLAUDE_TEAMWORK_MOCK_BIN: mockBinPath,
+        CLAUDE_CONFIG_DIR: tmpClaudeConfig,
       },
     }
   );
@@ -1343,7 +1379,7 @@ async function verifyStandaloneMcpAndE2E() {
     }
     recordPass(
       "MCP tools/list metadata",
-      "open_claude_teamwork (aux_pane + global) and all 11 app_* tools (visibility: ['app']) verified"
+      "open_claude_teamwork (aux_pane + global) and all 14 app_* tools (visibility: ['app']) verified"
     );
 
     // Entrypoint empty-args launch check
@@ -1467,6 +1503,8 @@ async function verifyStandaloneMcpAndE2E() {
       "app_team_poll",
       "app_refresh_models",
       "app_save_config",
+      "app_history_list",
+      "app_history_open",
       "Teamwork",
     ]) {
       assert(
@@ -1710,6 +1748,41 @@ async function verifyStandaloneMcpAndE2E() {
     recordPass(
       "End-to-End Claude Code Chat",
       "Verified stream-json NDJSON thinking, Edit tool card + diff preview, --resume continuity, and session lifecycle"
+    );
+
+    // Past conversations: list -> open -> poll
+    const historyList = await client.callTool("app_history_list", { workspacePath: tmpWorkspace });
+    const listed = historyList.data?.sessions?.find((s) => s.claudeSessionId === nativeSessionId);
+    assert(
+      listed?.title === "Question from the terminal",
+      "@chat-server",
+      "app_history_list",
+      `Expected the fixture session in the list, got ${JSON.stringify(historyList.data)}`
+    );
+    const historyOpen = await client.callTool("app_history_open", {
+      claudeSessionId: nativeSessionId,
+      workspacePath: tmpWorkspace,
+    });
+    const openedId = historyOpen.data?.sessionId;
+    assert(
+      typeof openedId === "string" && openedId.length > 0,
+      "@chat-server",
+      "app_history_open sessionId",
+      `Expected non-empty sessionId, got ${JSON.stringify(historyOpen.data)}`
+    );
+    const openedPoll = await client.callTool("app_chat_poll", { sessionId: openedId });
+    const openedTexts = (openedPoll.data?.items ?? []).map((it) => `${it.role}: ${it.text}`);
+    assert(
+      openedTexts.join("|") ===
+        "user: Question from the terminal|assistant: Answer from the terminal",
+      "@chat-server",
+      "app_chat_poll on an opened past conversation",
+      `Expected the fixture messages, got ${JSON.stringify(openedPoll.data)}`
+    );
+    await client.callTool("app_chat_delete", { sessionId: openedId });
+    recordPass(
+      "Past conversations",
+      "app_history_list, app_history_open and app_chat_poll return a Claude Code conversation"
     );
 
     // ------------------------------------------------------------------------

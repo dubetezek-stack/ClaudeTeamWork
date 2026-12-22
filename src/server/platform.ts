@@ -271,6 +271,8 @@ export interface SpawnClaudeOptions {
   cwd?: string;
   env?: Record<string, string | undefined>;
   binaryPath?: string;
+  /** Written to the child's stdin, which is then closed. Without it stdin stays closed. */
+  stdinData?: string;
 }
 
 export function resolveValidWorkingDirectory(requestedCwd?: string): string {
@@ -297,7 +299,7 @@ export function resolveValidWorkingDirectory(requestedCwd?: string): string {
 
 /**
  * Spawns the Claude CLI cleanly on macOS, Windows, and Linux:
- * - Closes stdin (`"ignore"`) so `claude -p` never hangs waiting for TTY input
+ * - Closes stdin (`"ignore"`, or right after `stdinData`) so `claude -p` never hangs waiting for TTY input
  * - Sets `windowsHide: true` so no console window flashes on Windows
  * - Safely handles `.js`/`.mjs` scripts, `.exe` binaries, and Windows `.cmd` wrappers
  */
@@ -341,10 +343,11 @@ export function spawnClaudeProcess(
     }
   }
 
+  const { stdinData } = options;
   const child = spawn(command, finalArgs, {
     cwd,
     env,
-    stdio: ["ignore", "pipe", "pipe"],
+    stdio: [stdinData === undefined ? "ignore" : "pipe", "pipe", "pipe"],
     windowsHide: true,
     shell: false,
     windowsVerbatimArguments,
@@ -358,6 +361,13 @@ export function spawnClaudeProcess(
   child.once("error", () => {
     activeChildren.delete(child);
   });
+
+  if (stdinData !== undefined && child.stdin) {
+    // The CLI may exit before reading everything (EPIPE, or EOF on Windows). Its
+    // exit code and stderr already report the failure, so this must not crash the server.
+    child.stdin.on("error", () => {});
+    child.stdin.end(stdinData, "utf8");
+  }
 
   return child;
 }
