@@ -12,13 +12,15 @@
    - **`@lead` Planner** inspects your workspace and decomposes your goal into `2..6` non-overlapping worker assignments (`ownedFiles`, task briefs, and verification criteria).
    - **Parallel `@worker-*` Agents** execute concurrently via your local `claude` CLI while reporting live tool activity and posting `[done]` updates to a shared `#seq` message board.
    - **`@verifier` Auditor** inspects modified files, diffs, and tests against the briefs — automatically triggering a targeted worker fix loop if issues are found before marking `[verified]`.
-   - **Live User Steering**: send `@lead`, `@all`, or `@<worker>` messages straight onto the shared board at any point.
+   - **Live User Steering**: message `@lead`, `@all`, or `@<worker>` at any point. A busy agent gets the message as soon as it finishes its current step, before its work is audited.
+   - **Honest results**: a run ends as an error, with the reason, if a worker fails or `@verifier` does not confirm the result.
 3. **Automatic Dynamic Discovery of New Claude Models**
    - New Anthropic Claude models appear **automatically** without manual plugin updates through a 5-layer discovery engine:
      1. **Evergreen Claude CLI Aliases** (`default`, `sonnet`, `opus`, `haiku`, `opusplan`) — always track Anthropic's latest flagship releases automatically.
      2. **Local Claude CLI & Config Introspection** (`~/.claude/settings.json`, `~/.claude.json`, and local CLI bundle inspection).
      3. **Direct Anthropic `/v1/models` API** (optional — used automatically whenever `ANTHROPIC_API_KEY` or a key in Settings is configured).
-     4. **Unauthenticated Live Public Catalog Sync** (discovers newly released `claude-*` model IDs and highlights recent releases with a `NEW` badge, cached for 6 hours with offline fallback).
+     4. **Unauthenticated Live Public Catalog Sync** (discovers newly released `claude-*` model IDs cached for 6 hours with offline fallback).
+        The list shows the 3 latest versions of each model family, without older generations. `NEW` marks models released in the last 45 days.
      5. **Custom Model IDs** — add or remove any brand-new or preview model slug directly in the UI.
 4. **Zero-Dependency Cross-Platform Runtime (macOS + Windows)**
    - `dist/server.cjs` and `dist/app.html` are pre-bundled into standalone files requiring **zero `node_modules`** at runtime and complying strictly with Antigravity's `default-src 'none'` iframe CSP.

@@ -2243,6 +2243,7 @@ class ClaudeTeamworkUI {
       await this.pollTeamRun(true);
       this.ensureTeamPolling();
     } catch (err) {
+      if (!this.boardMsgInput.value) this.boardMsgInput.value = msg;
       this.showToast(
         err instanceof Error ? err.message : "Failed to post board message."
       );
@@ -2265,13 +2266,28 @@ class ClaudeTeamworkUI {
 
     const statusState = classifyMemberStatus(run.status);
     this.teamStatusBadgeEl.className = `cc-status-pill status-${statusState}`;
-    this.teamStatusBadgeEl.textContent = `${formatPhaseLabel(run.status)}${fixSuffix}`;
+    const verifierDone = this.teamMembers.some(
+      (m) => m.role === "verifier" && m.status === "done"
+    );
+    const phaseLabel =
+      run.status === "done" && !verifierDone
+        ? "Complete · Not verified"
+        : formatPhaseLabel(run.status);
+    this.teamStatusBadgeEl.textContent = `${phaseLabel}${fixSuffix}`;
 
     this.teamStopGlobalBtn.style.display = active ? "inline-flex" : "none";
     this.boardStopBtn.style.display = active ? "inline-flex" : "none";
 
-    // 1. Visual Pipeline SVG Graph
+    // 1. Failure reason + Visual Pipeline SVG Graph
     this.pipelineWrapEl.textContent = "";
+    if (run.status === "error" && run.error) {
+      const errorCard = el("div", "cc-error-card");
+      errorCard.append(
+        el("div", "cc-error-card-title", "This run did not finish successfully"),
+        el("div", "", run.error)
+      );
+      this.pipelineWrapEl.appendChild(errorCard);
+    }
     this.pipelineWrapEl.appendChild(
       renderPipelineGraph(this.teamMembers, run.status, (memberName) => {
         this.focusMemberCard(memberName);

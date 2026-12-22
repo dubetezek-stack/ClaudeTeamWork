@@ -1,0 +1,289 @@
+#!/usr/bin/env node
+/**
+ * Behavior tests for the Teamwork engine and the model list.
+ * Each scenario scripts a fake `claude` CLI through `scenario.json` in its own
+ * workspace, so scenarios run in parallel without using a Claude account.
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import * as esbuild from "esbuild";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "claude-teamwork-behavior-"));
+
+const mockCli = path.join(tmp, "mock-claude.cjs");
+fs.writeFileSync(
+  mockCli,
+  `const fs = require("node:fs");
+const args = process.argv.slice(2);
+const prompt = args[args.indexOf("-p") + 1];
+const role = /^\\[TEAMWORK_ROLE: @([^\\]]+)\\]/.exec(prompt)[1];
+const resume = args.includes("--resume") ? args[args.indexOf("--resume") + 1] : null;
+const read = () => fs.existsSync("calls.jsonl")
+  ? fs.readFileSync("calls.jsonl", "utf8").trim().split("\\n").map((l) => JSON.parse(l)) : [];
+const index = read().filter((c) => c.role === role).length;
+fs.appendFileSync("calls.jsonl", JSON.stringify({ role, resume, prompt }) + "\\n");
+const steps = JSON.parse(fs.readFileSync("scenario.json", "utf8"))[role] || [{}];
+const step = steps[Math.min(index, steps.length - 1)];
+const out = (o) => process.stdout.write(JSON.stringify({ session_id: "s-" + role, ...o }) + "\\n");
+out({ type: "system", subtype: "init" });
+setTimeout(() => {
+  if (step.exit) { process.stderr.write(step.stderr || "boom"); process.exit(step.exit); }
+  const text = step.text ?? (role === "verifier" ? "[verified] ok" : "[done] ok");
+  if (!step.subtype) out({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  out({ type: "result", subtype: step.subtype || "success", result: step.subtype ? undefined : text });
+}, step.delay ?? 20);
+`
+);
+process.env.CLAUDE_TEAMWORK_MOCK_BIN = mockCli;
+
+async function load(entry) {
+  const outfile = path.join(tmp, `${path.basename(entry, ".ts")}.mjs`);
+  await esbuild.build({
+    entryPoints: [path.join(root, "src", "server", entry)],
+    bundle: true,
+    platform: "node",
+    format: "esm",
+    outfile,
+    logLevel: "error",
+  });
+  return import(pathToFileURL(outfile).href);
+}
+
+const { TeamworkEngine } = await load("teamwork-engine.ts");
+const { ModelDiscoveryEngine, isModelNew, selectRelevantModels } = await load("models.ts");
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const PLAN = JSON.stringify({
+  summary: "plan",
+  workers: ["w1", "w2"].map((name) => ({
+    name,
+    taskTitle: name,
+    ownedFiles: [`${name}.txt`],
+    instructions: `do ${name}`,
+  })),
+  verificationCriteria: "check",
+});
+
+function start(name, scenario) {
+  const ws = path.join(tmp, name.replace(/\W+/g, "-"));
+  fs.mkdirSync(ws);
+  fs.writeFileSync(
+    path.join(ws, "scenario.json"),
+    JSON.stringify({ lead: [{ text: PLAN }], ...scenario })
+  );
+  const engine = new TeamworkEngine(path.join(ws, "data"));
+  const { runId } = engine.startRun(
+    { goal: "goal", workspacePath: ws, maxWorkers: 2 },
+    {
+      workspacePath: ws, defaultModel: "default", leadModel: "", workerModel: "",
+      verifierModel: "", maxWorkers: 2, permissionMode: "edit", useNativeAgentTeams: false,
+    }
+  );
+  const run = {
+    poll: () => engine.pollRun(runId),
+    member: (m) => run.poll().members.find((x) => x.name === m),
+    say: (to, msg) => engine.postUserMessage(runId, to, msg),
+    stop: (m) => engine.stopRun(runId, m),
+    calls: (role) => {
+      const f = path.join(ws, "calls.jsonl");
+      const all = fs.existsSync(f)
+        ? fs.readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l))
+        : [];
+      return role ? all.filter((c) => c.role === role) : all;
+    },
+    until: async (check, what) => {
+      const deadline = Date.now() + 15000;
+      while (!check()) {
+        if (Date.now() > deadline) {
+          throw new Error(`timed out waiting for ${what}: ${JSON.stringify(run.poll(), null, 1)}`);
+        }
+        await sleep(15);
+      }
+    },
+    finish: async () => {
+      await run.until(
+        () => ["done", "error", "stopped"].includes(run.poll().run.status),
+        "the run to finish"
+      );
+      return run.poll().run;
+    },
+  };
+  return run;
+}
+
+const tests = {
+  async "a message reaches a worker that is busy, before the audit"() {
+    const r = start("busy", { w1: [{ delay: 500 }, { text: "[done] used blue" }] });
+    await r.until(() => r.calls("w1").length === 1, "w1 to start");
+    r.say("@w1", "use blue");
+    assert.equal((await r.finish()).status, "done");
+    const [, second] = r.calls("w1");
+    assert.match(second.prompt, /use blue/);
+    assert.equal(second.resume, "s-w1");
+    assert.equal(r.calls().at(-1).role, "verifier");
+    assert.match(r.calls("verifier")[0].prompt, /used blue/);
+    assert.match(r.calls("verifier")[0].prompt, /override the goal[^]*@w1 use blue/);
+  },
+  async "a message to a waiting verifier is part of its first prompt"() {
+    const r = start("waiting", { w1: [{ delay: 400 }] });
+    await r.until(() => r.calls("w1").length === 1, "w1 to start");
+    r.say("verifier", "check spelling");
+    await r.finish();
+    assert.equal(r.calls("verifier").length, 1);
+    assert.match(r.calls("verifier")[0].prompt, /check spelling/);
+  },
+  async "a message to all reaches every busy worker"() {
+    const r = start("all", { w1: [{ delay: 400 }, {}], w2: [{ delay: 400 }, {}] });
+    await r.until(() => r.calls("w1").length + r.calls("w2").length === 2, "workers to start");
+    r.say("all", "hurry");
+    await r.finish();
+    for (const w of ["w1", "w2"]) assert.match(r.calls(w)[1].prompt, /hurry/);
+  },
+  async "a chatty lead reply does not replace its plan"() {
+    const r = start("lead", { lead: [{ text: PLAN, delay: 400 }, { text: "sure, noted" }] });
+    await r.until(() => r.calls("lead").length === 1, "lead to start");
+    r.say("lead", "keep it small");
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.calls("lead").length, 2);
+    assert.match(r.calls("w1")[0].prompt, /do w1/);
+  },
+  async "editing during the audit repeats the audit"() {
+    const r = start("reaudit", { verifier: [{ delay: 500 }, {}] });
+    await r.until(() => r.calls("verifier").length === 1, "the audit to start");
+    r.say("w1", "one more change");
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.calls("verifier").length, 2);
+  },
+  async "an unknown recipient is rejected"() {
+    const r = start("unknown", {});
+    assert.throws(() => r.say("nobody", "hi"), /no agent named @nobody/);
+    await r.finish();
+  },
+  async "a failed worker makes the run an error"() {
+    const r = start("failed", { w1: [{ exit: 1, stderr: "disk full" }] });
+    const run = await r.finish();
+    assert.equal(run.status, "error");
+    assert.match(run.error, /@w1.*disk full/);
+  },
+  async "an error result without is_error counts as a failure"() {
+    const r = start("maxturns", { w1: [{ subtype: "error_max_turns" }] });
+    assert.match((await r.finish()).error, /error_max_turns/);
+  },
+  async "the audit is skipped when every worker fails"() {
+    const r = start("allfailed", { w1: [{ exit: 1 }], w2: [{ exit: 1 }] });
+    assert.equal((await r.finish()).status, "error");
+    assert.equal(r.calls("verifier").length, 0);
+  },
+  async "a failed worker repaired in the fix round ends well"() {
+    const r = start("repaired", {
+      w1: [{ exit: 1 }, {}],
+      verifier: [{ text: "[fix:@w1] file is missing" }, {}],
+    });
+    const run = await r.finish();
+    assert.equal(run.status, "done");
+    assert.equal(run.error, undefined);
+  },
+  async "problems left after the fix round are not reported as verified"() {
+    const r = start("stillbroken", { verifier: [{ text: "[fix:@w1] typo" }] });
+    const run = await r.finish();
+    assert.equal(run.status, "error");
+    assert.match(run.error, /found problems: typo/);
+    assert.ok(!r.poll().board.some((p) => /\[verified\]/i.test(p.text)));
+  },
+  async "a report without a verdict is not a success"() {
+    const r = start("noverdict", { verifier: [{ text: "looked around" }] });
+    assert.match((await r.finish()).error, /did not confirm/);
+  },
+  async "retrying a failed worker after the run clears the error"() {
+    const r = start("retry", { w1: [{ exit: 1 }, {}] });
+    assert.equal((await r.finish()).status, "error");
+    r.say("w1", "try again");
+    assert.equal(r.poll().run.status, "executing");
+    assert.equal((await r.finish()).status, "done");
+  },
+  async "stopping the lead ends the run"() {
+    const r = start("stoplead", { lead: [{ delay: 5000 }] });
+    await r.until(() => r.calls("lead").length === 1, "lead to start");
+    r.stop("lead");
+    assert.equal((await r.finish()).status, "stopped");
+    assert.equal(r.member("verifier").status, "stopped");
+  },
+  async "stopping the verifier ends the run"() {
+    const r = start("stopverifier", { verifier: [{ delay: 5000 }] });
+    await r.until(() => r.calls("verifier").length === 1, "the audit to start");
+    r.stop("verifier");
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.member("verifier").status, "stopped");
+  },
+  async "a message after stopping everything does not restart the pipeline"() {
+    const r = start("stopall", { w1: [{ delay: 5000 }, {}], w2: [{ delay: 5000 }] });
+    await r.until(() => r.calls("w1").length + r.calls("w2").length === 2, "workers to start");
+    r.stop();
+    r.say("w1", "just summarize");
+    await r.until(() => r.member("w1").status === "done", "w1 to answer");
+    assert.equal((await r.finish()).status, "stopped");
+    await sleep(150);
+    assert.equal(r.calls("verifier").length, 0);
+    assert.equal(r.calls("w2").length, 1);
+  },
+  async "the model list keeps recent versions, once each"() {
+    const ids = [
+      "claude-opus-5-6", "claude-opus-5-5", "claude-opus-5", "claude-opus-4-8",
+      "claude-haiku-5-5", "claude-haiku-4-5", "claude-haiku-4-5-20251001",
+      "claude-3-5-haiku", "claude-3-opus-20240229", "claude-sonnet-6-0-20270501",
+      "claude-newtier-5",
+    ];
+    const models = ids.map((id) => ({ id, label: id, family: "other", source: "cli" }));
+    const pick = (keep = []) =>
+      selectRelevantModels(models.filter((m) => !m.id.includes("6-0")), new Set(keep)).map((m) => m.id);
+    assert.deepEqual(pick().sort(), [
+      "claude-haiku-4-5", "claude-haiku-5-5", "claude-newtier-5",
+      "claude-opus-5", "claude-opus-5-5", "claude-opus-5-6",
+    ]);
+    assert.ok(pick(["claude-3-opus-20240229"]).includes("claude-3-opus-20240229"));
+    const withNext = selectRelevantModels(models, new Set()).map((m) => m.id);
+    assert.ok(withNext.includes("claude-sonnet-6-0-20270501"));
+    assert.ok(!withNext.includes("claude-haiku-4-5"));
+  },
+  async "NEW depends on the release date, then on when it was first seen"() {
+    const now = Date.parse("2026-12-22T00:00:00Z");
+    assert.equal(isModelNew("claude-opus-5-6", "2026-12-21T00:00:00Z", undefined, now), true);
+    assert.equal(isModelNew("claude-opus-5-5", "2026-09-22T00:00:00Z", "2026-12-20T00:00:00Z", now), false);
+    assert.equal(isModelNew("claude-opus-5-9-20261215", undefined, undefined, now), true);
+    assert.equal(isModelNew("claude-opus-9", undefined, undefined, now), false);
+    assert.equal(isModelNew("claude-opus-9", undefined, "2026-12-20T00:00:00Z", now), true);
+  },
+  async "a model that appears after the first sync is flagged"() {
+    const dir = path.join(tmp, "models-data");
+    fs.mkdirSync(dir);
+    const remote = (id) => ({ id, label: id, family: "other", source: "catalog" });
+    const old = "claude-opus-90";
+    fs.writeFileSync(
+      path.join(dir, "models-cache.json"),
+      JSON.stringify({
+        lastModelsSync: new Date().toISOString(),
+        remoteModels: [remote(old), remote("claude-opus-91")],
+        firstSeen: { [old]: null, "claude-opus-91": new Date().toISOString() },
+      })
+    );
+    const models = new ModelDiscoveryEngine(dir).getModels();
+    assert.equal(models.find((m) => m.id === old).isNew, false);
+    assert.equal(models.find((m) => m.id === "claude-opus-91").isNew, true);
+  },
+};
+
+const results = await Promise.allSettled(Object.values(tests).map((t) => t()));
+let failures = 0;
+Object.keys(tests).forEach((name, i) => {
+  const res = results[i];
+  if (res.status === "fulfilled") return console.log(`  [PASS] ${name}`);
+  failures += 1;
+  console.error(`  [FAIL] ${name}\n${res.reason.stack}`);
+});
+fs.rmSync(tmp, { recursive: true, force: true });
+console.log(`\n${results.length - failures}/${results.length} behavior tests passed`);
+process.exit(failures ? 1 : 0);

@@ -8,7 +8,7 @@
     "typecheck": "tsc --noEmit",
     "install:plugin": "node install.mjs",
     "export:portable": "node scripts/export-portable.mjs",
-    "test": "node tests/verify.mjs"
+    "test": "node tests/behavior.mjs && node tests/verify.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

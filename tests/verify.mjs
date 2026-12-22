@@ -3,7 +3,7 @@
  * Automated End-to-End Verification Suite for `claude-teamwork` Antigravity Plugin.
  *
  * Covers:
- * 1. Parent `Joguinho` git boundary check & plugin manifest / config validation
+ * 1. Plugin manifest / config validation
  * 2. Cross-platform Windows (`win32`) portability & `release/claude-teamwork/` check
  * 3. Standalone bundle check (`dist/server.cjs` running in `os.tmpdir()` with ZERO `node_modules`)
  * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 11 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
@@ -12,7 +12,7 @@
  * 7. Live Antigravity Plugin installation & Language Server RPC check (`GetAllPlugins` + `RefreshMcpServers`)
  */
 
-import { spawn, execFileSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -23,7 +23,6 @@ import { fileURLToPath } from "node:url";
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const PLUGIN_DIR = path.resolve(__dirname, "..");
-const REPO_ROOT = path.resolve(PLUGIN_DIR, "..");
 const INSTALLED_PLUGIN_DIR = path.join(
   os.homedir(),
   ".gemini",
@@ -1002,21 +1001,8 @@ function httpPostJson(urlStr, headers, bodyObj, timeoutMs = 8000) {
 // Verification Suites
 // ============================================================================
 
-function verifyParentRepoAndManifests() {
-  console.log("\n=== 1. Parent Repo Boundary & Plugin Manifest Check ===");
-
-  // 1a. Parent Joguinho git status check (tracked files must be untouched!)
-  const gitOut = execFileSync("git", ["status", "--porcelain", "-uno"], {
-    cwd: REPO_ROOT,
-    encoding: "utf8",
-  }).trim();
-  assert(
-    gitOut === "",
-    "@packaging",
-    "Parent Joguinho git cleanliness",
-    `Tracked files in parent Joguinho were modified:\n${gitOut}`
-  );
-  recordPass("Parent Joguinho git status", "Zero tracked parent files modified");
+function verifyManifests() {
+  console.log("\n=== 1. Plugin Manifest Check ===");
 
   // 1b. plugin.json validation
   const pluginJsonPath = path.join(PLUGIN_DIR, "plugin.json");
@@ -1922,7 +1908,7 @@ async function verifyLiveAntigravityPlugin() {
   const lsAddr = process.env.ANTIGRAVITY_LS_ADDRESS;
   const csrf = process.env.ANTIGRAVITY_CSRF_TOKEN;
   if (lsAddr && csrf) {
-    const workspaceUri = "file://" + encodeURI(REPO_ROOT);
+    const workspaceUri = "file://" + encodeURI(PLUGIN_DIR);
     const pluginsRes = await httpPostJson(
       `http://${lsAddr}/exa.language_server_pb.LanguageServerService/GetAllPlugins`,
       { "x-codeium-csrf-token": csrf },
@@ -1977,7 +1963,7 @@ async function verifyLiveAntigravityPlugin() {
 
 async function main() {
   console.log("Starting claude-teamwork end-to-end verification...");
-  verifyParentRepoAndManifests();
+  verifyManifests();
   verifyWindowsPortability();
   await verifyStandaloneMcpAndE2E();
   await verifyLiveAntigravityPlugin();

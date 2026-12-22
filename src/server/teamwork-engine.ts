@@ -235,6 +235,48 @@ interface InternalRunState {
   activeProcs: Map<string, ChildProcess>;
   stoppedMembers: Set<string>;
   cancelled: boolean;
+  /** True while the lead -> workers -> verifier pipeline is running. */
+  orchestrating: boolean;
+  /** User messages waiting for a member that is busy or has not started yet. */
+  inbox: Map<string, string[]>;
+  /** Turns started by a user message, outside the pipeline. */
+  followUps: Set<Promise<void>>;
+  /** Counts worker turns started by user messages, so the audit can be repeated. */
+  userEdits: number;
+  /** Why the run cannot count as successful, apart from failed workers. */
+  runProblem?: string;
+}
+
+interface MemberTurnOptions {
+  state: InternalRunState;
+  member: TeamMember;
+  prompt: string;
+  allowedTools: string;
+  binaryPath: string;
+  configuredApiKey?: string;
+  resumeSession?: boolean;
+}
+
+interface MemberTurnResult {
+  ok: boolean;
+  assistantText: string;
+  error?: string;
+  /** The user stopped this turn, so it is not a failure. */
+  stopped?: boolean;
+}
+
+function newRunState(record: TeamRunRecord): InternalRunState {
+  return {
+    record,
+    instructionsByMember: new Map(),
+    activeProcs: new Map(),
+    stoppedMembers: new Set(),
+    cancelled: false,
+    orchestrating: false,
+    inbox: new Map(),
+    followUps: new Set(),
+    userEdits: 0,
+  };
 }
 
 export class TeamworkEngine {
@@ -273,13 +315,11 @@ export class TeamworkEngine {
           rec.members = [];
         }
         if (!Array.isArray(rec.board)) rec.board = [];
-        this.runs.set(rec.run.id, {
-          record: rec,
-          instructionsByMember: new Map(),
-          activeProcs: new Map(),
-          stoppedMembers: new Set(),
-          cancelled: false,
-        });
+        const state = newRunState(rec);
+        if (rec.run.status === "error" && !rec.members.some((m) => m.status === "error")) {
+          state.runProblem = rec.run.error;
+        }
+        this.runs.set(rec.run.id, state);
       }
     } catch {
       // ignore corrupted file
@@ -405,13 +445,7 @@ export class TeamworkEngine {
       board: [],
     };
 
-    const state: InternalRunState = {
-      record,
-      instructionsByMember: new Map(),
-      activeProcs: new Map(),
-      stoppedMembers: new Set(),
-      cancelled: false,
-    };
+    const state = newRunState(record);
     this.runs.set(runId, state);
 
     this.postBoard(state, "user", "lead", "brief", `@lead Goal: ${goal}`);
@@ -423,6 +457,7 @@ export class TeamworkEngine {
         : `Claude CLI is not installed on this Mac. Run \`${INSTALL_COMMANDS.mac}\` in Terminal, then sign in with \`claude\`.`;
       record.run.status = "error";
       record.run.error = msg;
+      state.runProblem = msg;
       leadMember.status = "error";
       leadMember.currentActivity = "Claude CLI missing";
       verifierMember.status = "stopped";
@@ -445,6 +480,7 @@ export class TeamworkEngine {
     const { record } = state;
     const lead = record.members.find((m) => m.name === "lead")!;
     const verifier = record.members.find((m) => m.name === "verifier")!;
+    state.orchestrating = true;
 
     try {
       // ================= PHASE 1: @lead PLANNING =================
@@ -472,7 +508,7 @@ export class TeamworkEngine {
         `}`,
       ].join("\n");
 
-      const leadOut = await this.runMemberTurn({
+      const leadOut = await this.runTurnWithInbox({
         state,
         member: lead,
         prompt: leadPrompt,
@@ -481,7 +517,12 @@ export class TeamworkEngine {
         configuredApiKey,
       });
 
-      if (state.cancelled || state.stoppedMembers.has("lead")) {
+      if (state.cancelled) return;
+      if (leadOut.stopped) {
+        // Without a plan there is nothing left to run.
+        verifier.status = "stopped";
+        record.run.status = "stopped";
+        this.saveRuns();
         return;
       }
 
@@ -489,6 +530,7 @@ export class TeamworkEngine {
         lead.status = "error";
         record.run.status = "error";
         record.run.error = leadOut.error || "@lead planning failed";
+        state.runProblem = record.run.error;
         verifier.status = "stopped";
         this.postBoard(
           state,
@@ -594,7 +636,7 @@ export class TeamworkEngine {
             `\nExecute your assignment thoroughly. End your final response with "[done] <concise summary of what you implemented or found>".`,
           ].join("\n");
 
-          const res = await this.runMemberTurn({
+          const res = await this.runTurnWithInbox({
             state,
             member: worker,
             prompt: workerPrompt,
@@ -603,9 +645,12 @@ export class TeamworkEngine {
             configuredApiKey,
           });
 
-          if (state.cancelled || state.stoppedMembers.has(worker.name)) {
-            worker.status = "stopped";
-            worker.currentActivity = "Stopped";
+          if (state.cancelled || res.stopped) {
+            // A new user message may already have restarted this worker.
+            if (!state.activeProcs.has(worker.name)) {
+              worker.status = "stopped";
+              worker.currentActivity = "Stopped";
+            }
             continue;
           }
 
@@ -651,10 +696,95 @@ export class TeamworkEngine {
         const msg = err instanceof Error ? err.message : String(err);
         record.run.status = "error";
         record.run.error = msg;
+        state.runProblem = msg;
         this.postBoard(state, "lead", "all", "error", `Swarm error: ${msg}`);
         this.saveRuns();
       }
+    } finally {
+      state.orchestrating = false;
+      this.reportUndelivered(state);
     }
+  }
+
+  /** Sets the final status: a run with failed workers or a failed audit is an error. */
+  private settleRun(state: InternalRunState): void {
+    const { run, members } = state.record;
+    const failed = members.filter((m) => m.role === "worker" && m.status === "error");
+    const problems: string[] = [];
+    if (failed.length > 0) {
+      problems.push(
+        `Failed: ${failed
+          .map((w) => `@${w.name} (${(w.summary || "unknown error").slice(0, 200)})`)
+          .join(", ")}`
+      );
+    }
+    if (state.runProblem) problems.push(state.runProblem);
+    run.status = problems.length > 0 ? "error" : "done";
+    run.error = problems.length > 0 ? problems.join(" · ") : undefined;
+    this.saveRuns();
+  }
+
+  private takeInbox(state: InternalRunState, memberName: string): string[] {
+    const messages = state.inbox.get(memberName) ?? [];
+    state.inbox.delete(memberName);
+    return messages;
+  }
+
+  private reportUndelivered(state: InternalRunState): void {
+    for (const [name, messages] of state.inbox) {
+      if (messages.length === 0) continue;
+      this.postBoard(
+        state,
+        name,
+        "user",
+        "error",
+        `@user Not delivered, @${name} is no longer running: ${messages.join(" | ")}`
+      );
+    }
+    if (state.inbox.size > 0) {
+      state.inbox.clear();
+      this.saveRuns();
+    }
+  }
+
+  /**
+   * Runs a member's turn and then hands over the user messages that arrived
+   * meanwhile, resuming the same Claude session until the inbox is empty.
+   */
+  private async runTurnWithInbox(opts: MemberTurnOptions): Promise<MemberTurnResult> {
+    const { state, member } = opts;
+    const early = this.takeInbox(state, member.name);
+    let result = await this.runMemberTurn(
+      early.length > 0
+        ? { ...opts, prompt: `${opts.prompt}\n\nMessages from the user (follow them):\n${toBullets(early)}` }
+        : opts
+    );
+
+    while (result.ok) {
+      const messages = this.takeInbox(state, member.name);
+      if (messages.length === 0) break;
+      const next = await this.runMemberTurn({
+        ...opts,
+        resumeSession: true,
+        prompt: [
+          `[TEAMWORK_ROLE: @${member.name}]`,
+          `The user sent you new messages while you were working:`,
+          toBullets(messages),
+          ``,
+          `Act on them within your role and owned files, then reply again with your complete final answer in the same format as before.`,
+        ].join("\n"),
+      });
+      if (!next.ok) return next;
+      // If the lead or verifier only chatted back, keep the earlier plan or verdict.
+      const usable =
+        member.role === "lead"
+          ? extractJsonSubstring(next.assistantText) !== null
+          : member.role === "verifier"
+            ? parseVerdict(next.assistantText) !== null
+            : next.assistantText.length > 0;
+      if (usable) result = next;
+    }
+    return result;
   }
 
   private async runVerificationLoop(
@@ -668,10 +798,22 @@ export class TeamworkEngine {
     const { record } = state;
 
     while (!state.cancelled) {
+      // Never audit files that a worker is still changing on the user's request.
+      while (state.followUps.size > 0) {
+        await Promise.all(state.followUps);
+      }
+      if (state.cancelled) return;
+
       if (state.stoppedMembers.has("verifier")) {
         verifier.status = "stopped";
-        record.run.status = "done";
-        this.saveRuns();
+        this.settleRun(state);
+        return;
+      }
+
+      if (workerMembers.length > 0 && workerMembers.every((w) => w.status === "error")) {
+        verifier.status = "stopped";
+        verifier.currentActivity = "Nothing to verify: every worker failed";
+        this.settleRun(state);
         return;
       }
 
@@ -699,15 +841,18 @@ export class TeamworkEngine {
         ``,
         `Worker Deliverables:`,
         workerReports,
+        ...userChanges(record),
         ``,
         `Inspect the modified files/diffs and run read-only or test checks as needed (do NOT edit code yourself).`,
         `- If everything satisfies the goal and briefs, start your response with "[verified]" followed by a concise verification report.`,
         record.run.fixRound < 1
           ? `- If a specific worker introduced a concrete bug or missed a requirement, start your response with "[fix:@<worker-name>]" followed by exact actionable feedback for that worker.`
-          : `- This is the post-fix verification pass; summarize the final state starting with "[verified]".`,
+          : `- This is the final pass. If a problem remains, start your response with "[failed]" followed by what is still wrong.`,
+        `- Your response must start with one of these tags. Never report [verified] if a worker's deliverable is missing or broken.`,
       ].join("\n");
 
-      const verRes = await this.runMemberTurn({
+      const editsBefore = state.userEdits;
+      const verRes = await this.runTurnWithInbox({
         state,
         member: verifier,
         prompt: verifierPrompt,
@@ -717,15 +862,15 @@ export class TeamworkEngine {
         resumeSession: false,
       });
 
-      if (state.cancelled || state.stoppedMembers.has("verifier")) {
-        return;
-      }
+      if (state.cancelled) return;
+      if (verRes.stopped) continue;
 
       if (!verRes.ok) {
         verifier.status = "error";
         verifier.currentActivity = "Verification error";
         record.run.status = "error";
         record.run.error = verRes.error || "@verifier failed";
+        state.runProblem = record.run.error;
         this.postBoard(
           state,
           "verifier",
@@ -736,6 +881,9 @@ export class TeamworkEngine {
         this.saveRuns();
         return;
       }
+
+      // The user had a worker change files during the audit, so audit again.
+      if (state.userEdits !== editsBefore) continue;
 
       const fixDirective =
         record.run.fixRound < 1
@@ -767,7 +915,7 @@ export class TeamworkEngine {
             `Fix the issue within your owned files (${targetWorker.ownedFiles.join(", ") || "your assigned scope"}) and reply starting with "[done] <summary of fix>".`,
           ].join("\n");
 
-          const fixRes = await this.runMemberTurn({
+          const fixRes = await this.runTurnWithInbox({
             state,
             member: targetWorker,
             prompt: fixPrompt,
@@ -777,7 +925,9 @@ export class TeamworkEngine {
             resumeSession: true,
           });
 
-          if (!state.cancelled && !state.stoppedMembers.has(targetWorker.name)) {
+          if (fixRes.stopped) {
+            targetWorker.status = "stopped";
+          } else if (!state.cancelled) {
             if (fixRes.ok) {
               targetWorker.status = "done";
               targetWorker.currentActivity = "Fix applied";
@@ -794,6 +944,7 @@ export class TeamworkEngine {
               );
             } else {
               targetWorker.status = "error";
+              targetWorker.summary = fixRes.error || "Fix attempt failed";
               this.postBoard(
                 state,
                 targetWorker.name,
@@ -809,31 +960,25 @@ export class TeamworkEngine {
         continue;
       }
 
-      // Verified!
+      const report = verRes.assistantText.trim();
+      const passed = parseVerdict(report) === "verified";
       verifier.status = "done";
-      verifier.currentActivity = "Verified";
-      const cleanReport = verRes.assistantText.trim() || "[verified] All checks passed.";
-      verifier.summary = cleanReport.slice(0, 600);
-      const formattedVerify = cleanReport.toLowerCase().includes("[verified]")
-        ? cleanReport
-        : `[verified] ${cleanReport}`;
-
-      this.postBoard(state, "verifier", "all", "verify", `@all ${formattedVerify}`);
-      record.run.status = "done";
-      this.saveRuns();
+      verifier.currentActivity = passed ? "Verified" : "Problems found";
+      verifier.summary = (report || "No report").slice(0, 600);
+      state.runProblem = passed ? undefined : describeAuditProblem(report);
+      this.postBoard(
+        state,
+        "verifier",
+        "all",
+        passed ? "verify" : "error",
+        `@all ${report || "The verifier returned no report."}`
+      );
+      this.settleRun(state);
       return;
     }
   }
 
-  private runMemberTurn(opts: {
-    state: InternalRunState;
-    member: TeamMember;
-    prompt: string;
-    allowedTools: string;
-    binaryPath: string;
-    configuredApiKey?: string;
-    resumeSession?: boolean;
-  }): Promise<{ ok: boolean; assistantText: string; error?: string }> {
+  private runMemberTurn(opts: MemberTurnOptions): Promise<MemberTurnResult> {
     const {
       state,
       member,
@@ -999,12 +1144,17 @@ export class TeamworkEngine {
         }
 
         if (type === "result") {
-          const isErr = Boolean(evt.is_error || evt.subtype === "error");
+          const isErr = Boolean(
+            evt.is_error ||
+              (typeof evt.subtype === "string" && evt.subtype.startsWith("error"))
+          );
           const resTxt = typeof evt.result === "string" ? evt.result : "";
           if (isErr) {
             resultError =
               resTxt ||
-              (typeof evt.error === "string" ? evt.error : "Claude execution failed");
+              (typeof evt.error === "string"
+                ? evt.error
+                : `Claude execution failed (${String(evt.subtype ?? "unknown")})`);
           } else if (resTxt && textChunks.length === 0) {
             textChunks.push(resTxt);
             appendOutputLog(`${resTxt}\n`);
@@ -1039,13 +1189,21 @@ export class TeamworkEngine {
         }
       });
 
+      // stopRun() removes the process from activeProcs before killing it, and a new
+      // turn may already have taken the slot, so only release our own entry.
+      const releaseSlot = (): boolean => {
+        const owned = state.activeProcs.get(member.name) === child;
+        if (owned) state.activeProcs.delete(member.name);
+        return owned;
+      };
+
       child.once("error", (err) => {
-        state.activeProcs.delete(member.name);
+        releaseSlot();
         resolve({ ok: false, assistantText: "", error: err.message });
       });
 
       child.once("close", (code) => {
-        state.activeProcs.delete(member.name);
+        const stopped = !releaseSlot();
         if (liveDeltaBuf && textChunks.length === 0) {
           textChunks.push(liveDeltaBuf);
           appendOutputLog(`${liveDeltaBuf}\n`);
@@ -1059,8 +1217,8 @@ export class TeamworkEngine {
         }
 
         const fullText = textChunks.join("\n").trim();
-        if (state.cancelled || state.stoppedMembers.has(member.name)) {
-          resolve({ ok: false, assistantText: fullText, error: "Stopped by user" });
+        if (stopped) {
+          resolve({ ok: false, stopped: true, assistantText: fullText, error: "Stopped by user" });
           return;
         }
 
@@ -1141,11 +1299,13 @@ export class TeamworkEngine {
         "progress",
         `@${cleanMember} stopped by user.`
       );
+      state.inbox.delete(cleanMember);
       this.saveRuns();
       return { ok: true, status: state.record.run.status };
     }
 
     state.cancelled = true;
+    state.inbox.clear();
     for (const [name, proc] of state.activeProcs.entries()) {
       state.stoppedMembers.add(name);
       killProcessTree(proc);
@@ -1181,6 +1341,12 @@ export class TeamworkEngine {
     }
 
     const cleanTarget = target.replace(/^@+/, "").trim().toLowerCase() || "all";
+    if (
+      cleanTarget !== "all" &&
+      !state.record.members.some((m) => m.name.toLowerCase() === cleanTarget)
+    ) {
+      throw new Error(`There is no agent named @${cleanTarget} in this run.`);
+    }
     this.postBoard(
       state,
       "user",
@@ -1211,14 +1377,26 @@ export class TeamworkEngine {
       .map((p) => `#${p.seq} [${p.from} -> @${p.to}] (${p.kind}): ${p.text}`)
       .join("\n");
 
+    const run = state.record.run;
     for (const member of recipients) {
       // Un-stop member if user explicitly messages them
       state.stoppedMembers.delete(member.name);
-      if (state.cancelled) {
-        state.cancelled = false;
-      }
-      if (state.activeProcs.has(member.name)) {
-        // Member is currently working; board note is recorded for subsequent phases
+
+      const busy = state.activeProcs.has(member.name);
+      if (busy || (state.orchestrating && !state.cancelled && member.status === "waiting")) {
+        const queued = state.inbox.get(member.name) ?? [];
+        queued.push(trimmedMsg);
+        state.inbox.set(member.name, queued);
+        this.postBoard(
+          state,
+          member.name,
+          "user",
+          "progress",
+          busy
+            ? "@user Message queued. I will act on it as soon as I finish my current step."
+            : "@user Message queued. I will act on it when I start."
+        );
+        this.saveRuns();
         continue;
       }
 
@@ -1241,14 +1419,13 @@ export class TeamworkEngine {
         `Act on this guidance within your role/owned files and respond concisely for the shared team board.`,
       ].join("\n");
 
-      if (
-        state.record.run.status === "done" ||
-        state.record.run.status === "stopped"
-      ) {
-        state.record.run.status = "executing";
+      const wasStopped = run.status === "stopped";
+      if (!state.orchestrating && ["done", "stopped", "error"].includes(run.status)) {
+        run.status = "executing";
       }
+      if (member.role === "worker") state.userEdits += 1;
 
-      void this.runMemberTurn({
+      const followUp = this.runTurnWithInbox({
         state,
         member,
         prompt: followUpPrompt,
@@ -1257,11 +1434,20 @@ export class TeamworkEngine {
         configuredApiKey,
         resumeSession: true,
       }).then((res) => {
-        if (res.ok) {
+        if (res.stopped) {
+          member.status = "stopped";
+        } else if (res.ok) {
           member.status = "done";
           member.currentActivity = "Responded to user guidance";
           const summary = extractConciseDoneSummary(res.assistantText, member.taskTitle);
           member.summary = summary;
+          if (member.role === "verifier") {
+            const verdict = parseVerdict(res.assistantText);
+            if (verdict) {
+              state.runProblem =
+                verdict === "verified" ? undefined : describeAuditProblem(res.assistantText);
+            }
+          }
           this.postBoard(
             state,
             member.name,
@@ -1269,26 +1455,61 @@ export class TeamworkEngine {
             member.role === "verifier" ? "verify" : "done",
             summary
           );
-        } else if (!state.stoppedMembers.has(member.name)) {
+        } else {
           member.status = "error";
+          member.summary = res.error || "failed";
           this.postBoard(
             state,
             member.name,
             "all",
             "error",
-            `Error responding to message: ${res.error || "failed"}`
+            `Error responding to message: ${member.summary}`
           );
         }
-        const anyWorking = state.record.members.some((m) => m.status === "working");
-        if (!anyWorking && state.record.run.status === "executing") {
-          state.record.run.status = "done";
+        state.followUps.delete(followUp);
+        // During the pipeline, the pipeline itself decides the final status.
+        if (!state.orchestrating && state.followUps.size === 0 && run.status === "executing") {
+          if (wasStopped) run.status = "stopped";
+          else this.settleRun(state);
+          this.reportUndelivered(state);
         }
         this.saveRuns();
       });
+      state.followUps.add(followUp);
     }
 
     return { ok: true };
   }
+}
+
+/** What the user asked for after the goal. The audit must not undo it. */
+function userChanges(record: TeamRunRecord): string[] {
+  const messages = record.board.filter((p) => p.from === "user" && p.kind === "brief").slice(1);
+  if (messages.length === 0) return [];
+  return [
+    ``,
+    `Messages the user sent during this run. They override the goal, the criteria and the briefs wherever they differ:`,
+    toBullets(messages.map((p) => p.text)),
+  ];
+}
+
+function toBullets(messages: string[]): string {
+  return messages.map((m) => `- ${m}`).join("\n");
+}
+
+/** Reads the verifier's verdict from the first tag in its report. */
+function parseVerdict(text: string): "verified" | "failed" | "fix" | null {
+  const tag = text.match(/\[(verified\]|failed\]|(?:fix|issues?)\s*:)/i)?.[1].toLowerCase();
+  if (!tag) return null;
+  if (tag.startsWith("verified")) return "verified";
+  return tag.startsWith("failed") ? "failed" : "fix";
+}
+
+function describeAuditProblem(report: string): string {
+  if (parseVerdict(report) === null) {
+    return "@verifier did not confirm the result.";
+  }
+  return `@verifier found problems: ${report.replace(/^\s*\[[^\]]*\]\s*/, "").slice(0, 300)}`;
 }
 
 function extractConciseDoneSummary(text: string, fallbackTitle: string): string {
@@ -1312,7 +1533,7 @@ function parseVerifierFixTarget(
 ): { worker: TeamMember; feedback: string } | null {
   const trimmed = text.trim();
   if (!trimmed) return null;
-  if (/\[verified\]/i.test(trimmed) && !/\[fix:/i.test(trimmed)) {
+  if (parseVerdict(trimmed) === "verified" || parseVerdict(trimmed) === "failed") {
     return null;
   }
 
