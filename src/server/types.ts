@@ -198,6 +198,9 @@ export interface TeamRunSummary {
   createdAt: string;
   updatedAt: string;
   error?: string;
+  /** Spent by the workers of earlier requests, who are no longer in the team. */
+  pastUsage?: TokenUsage;
+  pastCostUsd?: number;
 }
 
 export interface TeamRunRecord {

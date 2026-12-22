@@ -36,10 +36,10 @@ import {
   type TeamBoardPost,
   type TeamMember,
   type TeamRunSummary,
-  type TeamSubTab,
   normalizePlanLimits,
 } from "./types";
-import { describePlan, describeUsage, sumUsage, usageTooltip } from "./usage-view";
+import { AgentPanel, TeamConversation, teamSpending } from "./team-view";
+import { describePlan, describeUsage, usageTooltip } from "./usage-view";
 
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
   {
@@ -67,6 +67,16 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
     desc: "Same as /resume",
   },
 ];
+
+/** Those that also make sense for a team; the others belong to a chat. */
+const TEAM_SLASH_COMMANDS = SLASH_COMMANDS.filter((c) => c.cmd !== "/teamwork").map((c) =>
+  c.cmd === "/new" ? { ...c, desc: "Start with a new team" } : c
+);
+
+const REVIEW_PROMPT =
+  "Perform a thorough code review of recent changes in this workspace: check correctness, edge cases, security, cross-platform behavior, and suggest concrete fixes.";
+const TEAM_GOAL_PLACEHOLDER = "Describe a goal for the team…";
+const GRAPH_COMPACT_BELOW = 560;
 
 const EFFORTS = [
   { id: "default", label: "Default" },
@@ -149,7 +159,6 @@ class ClaudeTeamworkUI {
   };
 
   private activeTab: ActiveTab = "code";
-  private teamSubTab: TeamSubTab = "roster";
   private modelPopoverOpen = false;
   private setupModalOpen = false;
   private syncingModels = false;
@@ -174,7 +183,7 @@ class ClaudeTeamworkUI {
   private expandedToolOutputKeys = new Set<string>();
 
   // Teamwork runtime state
-  private launcherOpen = true;
+  private startupRunChosen = false;
   private activeRunId: string | null = null;
   private activeRun: TeamRunSummary | null = null;
   private teamMembers: TeamMember[] = [];
@@ -182,8 +191,12 @@ class ClaudeTeamworkUI {
   private teamHighestSeq = 0;
   private teamPollTimer: number | null = null;
   private teamPollInFlight = false;
-  private expandedMemberNames = new Set<string>();
-  private selectedBoardTarget = "@lead";
+  /** Agent whose details are open. */
+  private openAgent: string | null = null;
+  /** Who gets the next message: the whole team, or one agent. */
+  private teamTarget = "team";
+  private graphHidden = false;
+  private graphSignature = "";
   private lastSourcesChecked: string[] = [];
 
   // Persistent DOM references
@@ -205,10 +218,9 @@ class ClaudeTeamworkUI {
   private modelTriggerEffort!: HTMLElement;
   private effortLabelEl!: HTMLElement;
   private effortSlider!: HTMLInputElement;
-  private economyCheckboxes: HTMLInputElement[] = [];
+  private economyCheckbox!: HTMLInputElement;
   private showMoreModels = false;
   private planPillEl!: HTMLElement;
-  private teamUsageEl!: HTMLElement;
   private modelListEl!: HTMLElement;
   private customModelQuickInput!: HTMLInputElement;
   private syncModelsBtnTop!: HTMLButtonElement;
@@ -227,31 +239,25 @@ class ClaudeTeamworkUI {
   private welcomeRecentsEl: HTMLElement | null = null;
 
   // Teamwork View refs
-  private teamRunsSelect!: HTMLSelectElement;
-  private toggleLauncherBtn!: HTMLButtonElement;
-  private launcherCardEl!: HTMLElement;
-  private launcherGoalInput!: HTMLTextAreaElement;
   private leadModelSelect!: HTMLSelectElement;
   private workerModelSelect!: HTMLSelectElement;
   private verifierModelSelect!: HTMLSelectElement;
   private maxWorkersSelect!: HTMLSelectElement;
   private nativeTeamsCheckbox!: HTMLInputElement;
-  private launchTeamBtn!: HTMLButtonElement;
 
-  private teamWorkspaceEl!: HTMLElement;
-  private teamGoalSummaryEl!: HTMLElement;
-  private teamStatusBadgeEl!: HTMLElement;
-  private teamStopGlobalBtn!: HTMLButtonElement;
-  private pipelineWrapEl!: HTMLElement;
-  private subtabRosterBtn!: HTMLButtonElement;
-  private subtabBoardBtn!: HTMLButtonElement;
-  private teamPanesEl!: HTMLElement;
-  private rosterPaneEl!: HTMLElement;
-  private boardFeedEl!: HTMLElement;
-  private boardTargetSelect!: HTMLSelectElement;
-  private boardMsgInput!: HTMLInputElement;
-  private boardSendBtn!: HTMLButtonElement;
-  private boardStopBtn!: HTMLButtonElement;
+  private teamTitleEl!: HTMLElement;
+  private teamHeadEl!: HTMLElement;
+  private teamStatusEl!: HTMLElement;
+  private teamUsageEl!: HTMLElement;
+  private graphEl!: HTMLElement;
+  private teamConversation!: TeamConversation;
+  private agentPanel!: AgentPanel;
+  private teamHistory!: HistoryPanel;
+  private teamDockEl!: HTMLElement;
+  private teamTargetEl!: HTMLElement;
+  private teamComposer!: Composer;
+  private teamOptionsEl!: HTMLElement;
+  private economyTextEl!: HTMLElement;
 
   // Settings View refs
   private settingsScrollEl!: HTMLElement;
@@ -280,7 +286,7 @@ class ClaudeTeamworkUI {
 
     this.renderAllStaticControls();
     this.renderChatStream(true);
-    this.renderTeamWorkspace(true);
+    this.renderTeam(true);
     this.renderSettingsView();
 
     // Connect MCP App bridge (registers handlers BEFORE connect)
@@ -308,9 +314,7 @@ class ClaudeTeamworkUI {
       this.composer.setText(args.prompt);
     }
     if (typeof args.goal === "string" && args.goal.trim()) {
-      this.launcherGoalInput.value = args.goal;
-      this.switchTab("teamwork");
-      this.setLauncherOpen(true);
+      this.openTeamGoal(args.goal);
     }
   }
 
@@ -345,14 +349,11 @@ class ClaudeTeamworkUI {
       this.selectChatSession(chosen.id);
     }
 
-    // Auto-select active teamwork run if one exists
-    if (!this.activeRunId && next.teamRuns.length > 0) {
+    // On startup, reopen the latest team
+    if (!this.startupRunChosen && next.teamRuns.length > 0) {
       const active = next.teamRuns.find((r) => isTeamStatusActive(r.status));
       const chosen = active || next.teamRuns[0];
-      this.activeRunId = chosen.id;
-      this.activeRun = chosen;
-      this.launcherOpen = false;
-      void this.pollTeamRun(true);
+      this.selectTeamRun(chosen.id);
     }
 
     this.renderAllStaticControls();
@@ -360,7 +361,7 @@ class ClaudeTeamworkUI {
     if (!this.activeSessionId) {
       this.renderChatStream(false);
     }
-    this.renderTeamRunsSelector();
+    this.renderTeam(false);
     this.renderSettingsView();
     if (this.setupModalOpen) {
       this.renderSetupModalContent();
@@ -503,6 +504,7 @@ class ClaudeTeamworkUI {
       popHead,
       this.modelListEl,
       this.buildSpendingControls(),
+      this.buildTeamOptions(),
       customBar
     );
     this.modelPickerWrapEl.append(this.modelTriggerBtn, this.modelPopover);
@@ -535,7 +537,7 @@ class ClaudeTeamworkUI {
 
     this.controlBarEl.append(this.modelGroupEl, permGroup);
 
-    // The same setting as one compact button, for the input on the Code tab
+    // The same setting as one compact button, for the inputs
     this.modeCycleBtn = el("button", "cc-mode-cycle") as HTMLButtonElement;
     this.modeCycleBtn.type = "button";
     this.modeCycleBtn.addEventListener("click", () => this.cyclePermissionMode());
@@ -627,11 +629,12 @@ class ClaudeTeamworkUI {
       onStop: () => void this.stopActiveChat(),
       onSlashCommand: (cmd, remainder) => this.runSlashCommand(cmd, remainder),
       onCycleMode: () => this.cyclePermissionMode(),
-      searchFiles: (query) => this.searchWorkspaceFiles(query),
+      searchFiles: (query) =>
+        // A continued chat may belong to another folder than the current workspace
+        this.searchWorkspaceFiles(query, this.activeSession?.workspacePath),
       getWorkspacePath: () => this.chatWorkspacePath(),
       onToast: (message) => this.showToast(message),
     });
-    this.composer.controlsSlot.appendChild(this.modeCycleBtn);
     this.composerDockEl = el("div", "cc-composer-dock");
     this.composerDockEl.appendChild(this.composer.element);
 
@@ -644,238 +647,158 @@ class ClaudeTeamworkUI {
     return view;
   }
 
+  /** Same layout as the Code tab, with the agents above the conversation and their details beside it. */
   private buildTeamworkView(): HTMLElement {
-    const view = el("section", "cc-view is-hidden");
-    const container = el("div", "cc-team-container");
+    const view = el("section", "cc-view cc-team-view is-hidden");
 
-    // Top Runs Switcher Bar
-    const runsBar = el("div", "cc-team-runs-bar");
-    this.teamRunsSelect = el("select", "cc-team-runs-select") as HTMLSelectElement;
-    this.teamRunsSelect.addEventListener("change", () => {
-      const val = this.teamRunsSelect.value;
-      if (!val) {
-        this.setLauncherOpen(true);
-      } else {
-        this.selectTeamRun(val);
-      }
+    const topbar = el("div", "cc-code-topbar");
+    const historyBtn = el("button", "cc-btn-xs cc-history-btn") as HTMLButtonElement;
+    historyBtn.type = "button";
+    historyBtn.title = "Past teams";
+    historyBtn.setAttribute("aria-label", "Past teams");
+    historyBtn.append(createClockSvg(13), el("span", "cc-history-btn-label", "Past teams"));
+    historyBtn.addEventListener("click", () => this.openTeamHistory());
+    this.teamTitleEl = el("span", "cc-session-current-title", "New team");
+    const newBtn = el("button", "cc-btn-xs", "+ New") as HTMLButtonElement;
+    newBtn.type = "button";
+    newBtn.title = "Start with a new team";
+    newBtn.addEventListener("click", () => this.startNewTeam());
+    topbar.append(historyBtn, this.teamTitleEl, newBtn);
+
+    this.teamHistory = new HistoryPanel({
+      loadNative: async () => [],
+      onOpenPanel: (runId) => {
+        this.selectTeamRun(runId);
+        this.teamComposer.focus();
+      },
+      onOpenNative: async () => {},
+      onNew: () => this.startNewTeam(),
     });
 
-    this.toggleLauncherBtn = el(
-      "button",
-      "cc-btn-xs",
-      "+ New Swarm Run"
-    ) as HTMLButtonElement;
-    this.toggleLauncherBtn.type = "button";
-    this.toggleLauncherBtn.addEventListener("click", () => {
-      this.setLauncherOpen(!this.launcherOpen);
+    // Agents
+    this.teamHeadEl = el("div", "cc-team-head is-hidden");
+    const bar = el("div", "cc-team-bar");
+    this.teamStatusEl = el("span", "cc-status-pill");
+    this.teamUsageEl = el("span", "cc-usage-text");
+    const graphBtn = el("button", "cc-btn-xs", "Hide agents") as HTMLButtonElement;
+    graphBtn.type = "button";
+    graphBtn.addEventListener("click", () => {
+      this.graphHidden = !this.graphHidden;
+      this.graphEl.classList.toggle("is-hidden", this.graphHidden);
+      graphBtn.textContent = this.graphHidden ? "Show agents" : "Hide agents";
     });
-    runsBar.append(this.teamRunsSelect, this.toggleLauncherBtn);
+    bar.append(this.teamStatusEl, this.teamUsageEl, graphBtn);
+    this.graphEl = el("div", "cc-team-graph");
+    this.teamHeadEl.append(bar, this.graphEl);
+    if (typeof ResizeObserver === "function") {
+      new ResizeObserver(() => this.renderTeamGraph()).observe(this.teamHeadEl);
+    }
 
-    // Launcher Card
-    this.launcherCardEl = el("div", "cc-launcher-card");
-    const launcherHead = el("div", "cc-launcher-title");
-    launcherHead.appendChild(
-      el("span", "", "Launch Parallel Claude Teamwork Swarm")
-    );
-    const closeLauncherBtn = el("button", "cc-btn-xs", "Hide") as HTMLButtonElement;
-    closeLauncherBtn.type = "button";
-    closeLauncherBtn.addEventListener("click", () => {
-      if (this.activeRunId) this.setLauncherOpen(false);
+    this.teamConversation = new TeamConversation({
+      markdown: () => ({
+        onOpenFile: (p) => void bridge.openFileInSidePane(p, this.teamWorkspacePath()),
+        onOpenUrl: (u) => void bridge.openExternalUrl(u),
+      }),
+      onOpenAgent: (name) => this.showAgent(name),
+      onCopy: async (text) => {
+        if (await copyTextSafe(text)) this.showToast("Copied response");
+      },
+      buildErrorCard: (text) => this.buildErrorCard(text),
     });
-    launcherHead.appendChild(closeLauncherBtn);
 
-    this.launcherGoalInput = el(
-      "textarea",
-      "cc-launcher-textarea"
-    ) as HTMLTextAreaElement;
-    this.launcherGoalInput.placeholder =
-      "Describe the goal for @lead to decompose into non-overlapping files/tasks across parallel @worker-* Claude agents + @verifier audit…";
-
-    const roleGrid = el("div", "cc-launcher-grid");
-
-    const leadField = el("div", "cc-field");
-    leadField.appendChild(el("label", "", "Lead Model (@lead)"));
-    this.leadModelSelect = el("select", "cc-select") as HTMLSelectElement;
-    this.leadModelSelect.addEventListener("change", () => {
-      void this.saveConfigPatch({ leadModel: this.leadModelSelect.value });
+    this.agentPanel = new AgentPanel({
+      onMessage: (name) => {
+        // On a narrow panel the details cover the input
+        if (view.clientWidth < 820) this.showAgent(null);
+        this.setTeamTarget(stripAt(name));
+        this.teamComposer.focus();
+      },
+      onStop: (name) => void this.stopTeamRun(name),
+      onOpenFile: (p) => void bridge.openFileInSidePane(p, this.teamWorkspacePath()),
+      onClose: () => this.showAgent(null),
     });
-    leadField.appendChild(this.leadModelSelect);
 
-    const workerField = el("div", "cc-field");
-    workerField.appendChild(el("label", "", "Worker Model (@worker-*)"));
-    this.workerModelSelect = el("select", "cc-select") as HTMLSelectElement;
-    this.workerModelSelect.addEventListener("change", () => {
-      void this.saveConfigPatch({ workerModel: this.workerModelSelect.value });
+    this.teamComposer = new Composer({
+      placeholder: TEAM_GOAL_PLACEHOLDER,
+      attachments: false,
+      slashCommands: TEAM_SLASH_COMMANDS,
+      onSend: (payload) => this.sendToTeam(payload.text),
+      onStop: () => void this.stopTeamRun(),
+      onSlashCommand: (cmd, remainder) => this.runTeamSlashCommand(cmd, remainder),
+      onCycleMode: () => this.cyclePermissionMode(),
+      searchFiles: (query) => this.searchWorkspaceFiles(query, this.teamWorkspacePath()),
+      getWorkspacePath: () => this.teamWorkspacePath(),
+      onToast: (message) => this.showToast(message),
     });
-    workerField.appendChild(this.workerModelSelect);
+    this.teamTargetEl = el("div", "cc-team-target is-hidden");
+    this.teamDockEl = el("div", "cc-composer-dock");
+    this.teamDockEl.append(this.teamTargetEl, this.teamComposer.element);
 
-    const verifierField = el("div", "cc-field");
-    verifierField.appendChild(el("label", "", "Verifier Model (@verifier)"));
-    this.verifierModelSelect = el("select", "cc-select") as HTMLSelectElement;
-    this.verifierModelSelect.addEventListener("change", () => {
-      void this.saveConfigPatch({ verifierModel: this.verifierModelSelect.value });
-    });
-    verifierField.appendChild(this.verifierModelSelect);
+    const main = el("div", "cc-team-main");
+    main.append(this.teamHeadEl, this.teamConversation.element, this.teamDockEl);
+    const body = el("div", "cc-team-body");
+    body.append(main, this.agentPanel.element);
+    view.append(topbar, body, this.teamHistory.element);
+    return view;
+  }
 
-    const maxWField = el("div", "cc-field");
-    maxWField.appendChild(el("label", "", "Max Parallel Workers"));
+  /** Models by role and number of workers: rarely changed, so folded in the model menu. */
+  private buildTeamOptions(): HTMLElement {
+    const field = (label: string, control: HTMLElement) => {
+      const wrap = el("label", "cc-field");
+      wrap.append(el("span", "", label), control);
+      return wrap;
+    };
+    const modelSelect = (key: "leadModel" | "workerModel" | "verifierModel") => {
+      const select = el("select", "cc-select") as HTMLSelectElement;
+      select.addEventListener("change", () => {
+        void this.saveConfigPatch({ [key]: select.value });
+      });
+      return select;
+    };
+    this.leadModelSelect = modelSelect("leadModel");
+    this.workerModelSelect = modelSelect("workerModel");
+    this.verifierModelSelect = modelSelect("verifierModel");
+
     this.maxWorkersSelect = el("select", "cc-select") as HTMLSelectElement;
     for (let n = 2; n <= 6; n++) {
       const opt = document.createElement("option");
       opt.value = String(n);
-      opt.textContent = `${n} parallel workers`;
+      opt.textContent = `Up to ${n}`;
       this.maxWorkersSelect.appendChild(opt);
     }
     this.maxWorkersSelect.addEventListener("change", () => {
-      const n = Number(this.maxWorkersSelect.value) || 3;
-      void this.saveConfigPatch({ maxWorkers: n });
+      void this.saveConfigPatch({ maxWorkers: Number(this.maxWorkersSelect.value) || 3 });
     });
-    maxWField.appendChild(this.maxWorkersSelect);
 
-    roleGrid.append(leadField, workerField, verifierField, maxWField);
+    const grid = el("div", "cc-team-options-grid");
+    grid.append(
+      field("Lead", this.leadModelSelect),
+      field("Workers", this.workerModelSelect),
+      field("Verifier", this.verifierModelSelect),
+      field("Workers at the same time", this.maxWorkersSelect)
+    );
 
-    const launcherFooter = el("div", "cc-launcher-footer");
     const nativeLabel = el("label", "cc-checkbox-label");
     this.nativeTeamsCheckbox = document.createElement("input");
     this.nativeTeamsCheckbox.type = "checkbox";
     this.nativeTeamsCheckbox.addEventListener("change", () => {
-      void this.saveConfigPatch({
-        useNativeAgentTeams: this.nativeTeamsCheckbox.checked,
-      });
+      void this.saveConfigPatch({ useNativeAgentTeams: this.nativeTeamsCheckbox.checked });
     });
     nativeLabel.append(
       this.nativeTeamsCheckbox,
-      document.createTextNode("Enable Native Agent Teams flag (EXPERIMENTAL)")
+      document.createTextNode("Claude's own agent teams inside each agent (experimental)")
     );
 
-    this.launchTeamBtn = el(
-      "button",
-      "cc-btn-primary",
-      "Launch Teamwork ▸"
-    ) as HTMLButtonElement;
-    this.launchTeamBtn.type = "button";
-    this.launchTeamBtn.addEventListener("click", () => void this.handleStartTeamwork());
-
-    launcherFooter.append(nativeLabel, this.launchTeamBtn);
-    this.launcherCardEl.append(
-      launcherHead,
-      this.launcherGoalInput,
-      this.buildEconomyToggle(
-        "Economy mode: Opus plans, and each task gets the cheapest model that can do it"
-      ),
-      roleGrid,
-      launcherFooter
-    );
-
-    // Live Teamwork Workspace
-    this.teamWorkspaceEl = el("div", "cc-team-workspace is-hidden");
-
-    const statusStrip = el("div", "cc-team-status-strip");
-    this.teamGoalSummaryEl = el("span", "cc-team-goal-summary", "");
-    this.teamStatusBadgeEl = el("span", "cc-status-pill", "IDLE");
-    this.teamStopGlobalBtn = el(
-      "button",
-      "cc-btn-stop",
-      "■ Stop Swarm"
-    ) as HTMLButtonElement;
-    this.teamStopGlobalBtn.type = "button";
-    this.teamStopGlobalBtn.addEventListener("click", () => {
-      void this.stopTeamRun();
+    const details = document.createElement("details");
+    details.className = "cc-team-options";
+    details.append(el("summary", "", "Team options"), grid, nativeLabel);
+    details.addEventListener("toggle", () => {
+      // The menu is short: the options take the place of the model list
+      this.modelPopover.classList.toggle("shows-team-options", details.open);
     });
-    this.teamUsageEl = el("span", "cc-usage-text");
-    statusStrip.append(
-      this.teamGoalSummaryEl,
-      this.teamUsageEl,
-      this.teamStatusBadgeEl,
-      this.teamStopGlobalBtn
-    );
-
-    this.pipelineWrapEl = el("div", "cc-pipeline-wrap");
-
-    // Narrow-view Sub-tabs
-    const subtabs = el("div", "cc-team-subtabs");
-    this.subtabRosterBtn = el(
-      "button",
-      "cc-subtab-btn is-active",
-      "Roster (0)"
-    ) as HTMLButtonElement;
-    this.subtabRosterBtn.type = "button";
-    this.subtabRosterBtn.addEventListener("click", () =>
-      this.setTeamSubTab("roster")
-    );
-
-    this.subtabBoardBtn = el(
-      "button",
-      "cc-subtab-btn",
-      "Shared Board (0)"
-    ) as HTMLButtonElement;
-    this.subtabBoardBtn.type = "button";
-    this.subtabBoardBtn.addEventListener("click", () =>
-      this.setTeamSubTab("board")
-    );
-    subtabs.append(this.subtabRosterBtn, this.subtabBoardBtn);
-
-    // 2-Pane Split Container
-    this.teamPanesEl = el("div", "cc-team-panes");
-    this.teamPanesEl.dataset.subtab = "roster";
-
-    this.rosterPaneEl = el("div", "cc-roster-pane");
-
-    const boardPane = el("div", "cc-board-pane");
-    this.boardFeedEl = el("div", "cc-board-feed");
-
-    const boardComposer = el("div", "cc-board-composer");
-    this.boardTargetSelect = el("select", "cc-select") as HTMLSelectElement;
-    this.boardTargetSelect.addEventListener("change", () => {
-      this.selectedBoardTarget = this.boardTargetSelect.value;
-    });
-
-    this.boardMsgInput = el("input", "cc-input-sm") as HTMLInputElement;
-    this.boardMsgInput.type = "text";
-    this.boardMsgInput.placeholder =
-      "Post live steering instruction or wake an agent…";
-    this.boardMsgInput.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        void this.sendBoardSteeringMessage();
-      }
-    });
-
-    this.boardSendBtn = el(
-      "button",
-      "cc-btn-primary",
-      "Post"
-    ) as HTMLButtonElement;
-    this.boardSendBtn.type = "button";
-    this.boardSendBtn.addEventListener("click", () => {
-      void this.sendBoardSteeringMessage();
-    });
-
-    this.boardStopBtn = el("button", "cc-btn-stop", "■ Stop") as HTMLButtonElement;
-    this.boardStopBtn.type = "button";
-    this.boardStopBtn.title = "Stop entire Teamwork Swarm";
-    this.boardStopBtn.addEventListener("click", () => void this.stopTeamRun());
-
-    boardComposer.append(
-      this.boardTargetSelect,
-      this.boardMsgInput,
-      this.boardSendBtn,
-      this.boardStopBtn
-    );
-
-    boardPane.append(this.boardFeedEl, boardComposer);
-    this.teamPanesEl.append(this.rosterPaneEl, boardPane);
-
-    this.teamWorkspaceEl.append(
-      statusStrip,
-      this.pipelineWrapEl,
-      subtabs,
-      this.teamPanesEl
-    );
-
-    container.append(runsBar, this.launcherCardEl, this.teamWorkspaceEl);
-    view.appendChild(container);
-    return view;
+    this.teamOptionsEl = details;
+    return details;
   }
 
   private buildSettingsView(): HTMLElement {
@@ -905,41 +828,29 @@ class ClaudeTeamworkUI {
 
   /** The model picker sits inside the input on the Code tab and in the control bar elsewhere. */
   private placeModelControls(tab: ActiveTab): void {
-    const inComposer = tab === "code";
+    const composer =
+      tab === "code" ? this.composer : tab === "teamwork" ? this.teamComposer : null;
     this.setModelPopoverOpen(false);
-    this.controlBarEl.classList.toggle("is-hidden", inComposer);
-    this.modelPopover.classList.toggle("is-upward", inComposer);
-    if (inComposer) {
-      this.composer.controlsSlot.prepend(this.modelPickerWrapEl);
+    this.controlBarEl.classList.toggle("is-hidden", composer !== null);
+    this.modelPopover.classList.toggle("is-upward", composer !== null);
+    this.teamOptionsEl.classList.toggle("is-hidden", tab !== "teamwork");
+    this.modelPopover.classList.toggle(
+      "shows-team-options",
+      tab === "teamwork" && (this.teamOptionsEl as HTMLDetailsElement).open
+    );
+    if (composer) {
+      composer.controlsSlot.append(this.modelPickerWrapEl, this.modeCycleBtn);
       // Anchored to the whole input, so it can use the panel's width
-      this.composerDockEl.appendChild(this.modelPopover);
+      this.modelDockEl(tab).appendChild(this.modelPopover);
     } else {
       this.modelGroupEl.prepend(this.modelPickerWrapEl);
       this.modelPickerWrapEl.appendChild(this.modelPopover);
     }
+    this.renderSpendingControls();
   }
 
-  private setTeamSubTab(sub: TeamSubTab): void {
-    this.teamSubTab = sub;
-    this.teamPanesEl.dataset.subtab = sub;
-    this.subtabRosterBtn.classList.toggle("is-active", sub === "roster");
-    this.subtabBoardBtn.classList.toggle("is-active", sub === "board");
-  }
-
-  private setLauncherOpen(open: boolean): void {
-    this.launcherOpen = open;
-    this.launcherCardEl.classList.toggle("is-hidden", !open);
-    this.toggleLauncherBtn.textContent = open
-      ? this.activeRunId
-        ? "Hide Launcher"
-        : "+ New Swarm Run"
-      : "+ New Swarm Run";
-    this.updateTeamWorkspaceVisibility();
-  }
-
-  private updateTeamWorkspaceVisibility(): void {
-    const showWorkspace = Boolean(this.activeRunId);
-    this.teamWorkspaceEl.classList.toggle("is-hidden", !showWorkspace);
+  private modelDockEl(tab: ActiveTab): HTMLElement {
+    return tab === "teamwork" ? this.teamDockEl : this.composerDockEl;
   }
 
   private setModelPopoverOpen(open: boolean): void {
@@ -949,9 +860,9 @@ class ClaudeTeamworkUI {
       this.renderModelPopoverList();
       // Opening upward, it must fit between the top of the view and the input
       this.modelPopover.style.maxHeight =
-        this.activeTab === "code"
-          ? `${Math.max(140, Math.min(410, this.composerDockEl.offsetTop - 8))}px`
-          : "";
+        this.activeTab === "settings"
+          ? ""
+          : `${Math.max(140, Math.min(410, this.modelDockEl(this.activeTab).offsetTop - 8))}px`;
     }
   }
 
@@ -1017,12 +928,12 @@ class ClaudeTeamworkUI {
 
     box.append(
       row,
-      this.buildEconomyToggle("Economy mode: Opus in Plan, Sonnet in Edit and Full")
+      this.buildEconomyToggle()
     );
     return box;
   }
 
-  private buildEconomyToggle(text: string): HTMLElement {
+  private buildEconomyToggle(): HTMLElement {
     const label = el("label", "cc-checkbox-label");
     label.title =
       "Also starts Claude without connectors (MCP) and skills, which cuts most of the fixed tokens of each call.";
@@ -1033,8 +944,9 @@ class ClaudeTeamworkUI {
       this.renderAllStaticControls();
       void this.saveConfigPatch({ economy: checkbox.checked });
     });
-    this.economyCheckboxes.push(checkbox);
-    label.append(checkbox, document.createTextNode(text));
+    this.economyCheckbox = checkbox;
+    this.economyTextEl = el("span");
+    label.append(checkbox, this.economyTextEl);
     return label;
   }
 
@@ -1047,7 +959,12 @@ class ClaudeTeamworkUI {
     this.effortSlider.disabled = economy;
     this.effortSlider.setAttribute("aria-valuetext", name);
     this.effortSlider.title = "Higher effort thinks more and spends more tokens";
-    for (const checkbox of this.economyCheckboxes) checkbox.checked = economy;
+    this.economyCheckbox.checked = economy;
+    const economyText =
+      this.activeTab === "teamwork"
+        ? "Economy mode: Opus plans, and each task gets the cheapest model that can do it"
+        : "Economy mode: Opus in Plan, Sonnet in Edit and Full";
+    this.economyTextEl.textContent = economyText;
     for (const select of [
       this.leadModelSelect,
       this.workerModelSelect,
@@ -1065,7 +982,7 @@ class ClaudeTeamworkUI {
     this.modelTriggerLabel.textContent = economy ? "Economy" : model;
     this.modelTriggerEffort.textContent = effortSuffix;
     this.modelTriggerBtn.title = economy
-      ? "Economy mode: Opus in Plan, Sonnet in Edit and Full"
+      ? economyText
       : `Model: ${model}${effortSuffix}`;
   }
 
@@ -1360,12 +1277,7 @@ class ClaudeTeamworkUI {
       case "/teamwork": {
         // Only the text moves over: pending attachments stay in the input
         this.composer.setText("");
-        this.switchTab("teamwork");
-        this.setLauncherOpen(true);
-        if (remainder.trim()) {
-          this.launcherGoalInput.value = remainder.trim();
-        }
-        this.launcherGoalInput.focus();
+        this.openTeamGoal(remainder.trim());
         return;
       }
       case "/plan": {
@@ -1376,9 +1288,7 @@ class ClaudeTeamworkUI {
       }
       case "/review": {
         if (!remainder.trim()) {
-          this.composer.setText(
-            "Perform a thorough code review of recent changes in this workspace: check correctness, edge cases, security, cross-platform behavior, and suggest concrete fixes."
-          );
+          this.composer.setText(REVIEW_PROMPT);
         }
         this.composer.focus();
         return;
@@ -1475,11 +1385,10 @@ class ClaudeTeamworkUI {
     this.composer.focus();
   }
 
-  private async searchWorkspaceFiles(query: string): Promise<string[]> {
+  private async searchWorkspaceFiles(query: string, workspacePath?: string): Promise<string[]> {
     const res = await bridge.callTool<{ files?: unknown[] }>("app_list_files", {
       query: query || undefined,
-      // A continued chat may belong to another folder than the current workspace
-      workspacePath: this.activeSession?.workspacePath,
+      workspacePath: workspacePath || undefined,
     });
     return (res.files || []).filter((f): f is string => typeof f === "string");
   }
@@ -1973,11 +1882,7 @@ class ClaudeTeamworkUI {
       {
         title: "Launch Parallel Teamwork",
         sub: "@lead + parallel @workers + @verifier",
-        action: () => {
-          this.switchTab("teamwork");
-          this.setLauncherOpen(true);
-          this.launcherGoalInput.focus();
-        },
+        action: () => this.openTeamGoal(""),
       },
       {
         title: "CLI & Models Setup",
@@ -2248,93 +2153,99 @@ class ClaudeTeamworkUI {
   /* ========================================================================
      TEAMWORK TAB — Parallel Claude Swarm Launcher, Graph, Roster & Board
      ======================================================================== */
-  private renderTeamRunsSelector(): void {
-    this.teamRunsSelect.textContent = "";
-    const placeholder = document.createElement("option");
-    placeholder.value = "";
-    placeholder.textContent =
-      this.state.teamRuns.length === 0
-        ? "No Teamwork runs yet — launch one below"
-        : "Select Teamwork Run…";
-    this.teamRunsSelect.appendChild(placeholder);
+  /** Goes to an empty Teamwork tab, with a goal ready to be sent. */
+  private openTeamGoal(goal: string): void {
+    this.switchTab("teamwork");
+    this.startNewTeam();
+    if (goal) this.teamComposer.setText(goal);
+  }
 
-    for (const run of this.state.teamRuns) {
-      const opt = document.createElement("option");
-      opt.value = run.id;
-      const shortGoal =
-        run.goal.length > 48 ? `${run.goal.slice(0, 47)}…` : run.goal;
-      opt.textContent = `[${run.status.toUpperCase()}] ${shortGoal}`;
-      this.teamRunsSelect.appendChild(opt);
-    }
+  private teamWorkspacePath(): string {
+    return this.activeRun?.workspacePath || this.state.config.workspacePath;
+  }
 
-    if (this.activeRunId) {
-      this.teamRunsSelect.value = this.activeRunId;
-    }
+  private showTeamRun(runId: string | null): void {
+    this.startupRunChosen = true;
+    this.stopTeamPollingTimer();
+    this.activeRunId = runId;
+    this.activeRun = this.state.teamRuns.find((r) => r.id === runId) || null;
+    this.teamMembers = [];
+    this.teamBoardBySeq.clear();
+    this.teamHighestSeq = 0;
+    this.openAgent = null;
+    this.graphSignature = "";
+    this.teamConversation.clear();
+    this.setTeamTarget("team");
+    this.renderTeam(true);
+  }
+
+  private startNewTeam(): void {
+    this.showTeamRun(null);
+    this.renderAllStaticControls();
+    this.teamComposer.focus();
   }
 
   private selectTeamRun(runId: string): void {
-    if (this.activeRunId !== runId) {
-      this.stopTeamPollingTimer();
-      this.activeRunId = runId;
-      this.activeRun =
-        this.state.teamRuns.find((r) => r.id === runId) || null;
-      this.teamMembers = [];
-      this.teamBoardBySeq.clear();
-      this.teamHighestSeq = 0;
-    }
-    this.setLauncherOpen(false);
-    this.updateTeamWorkspaceVisibility();
+    if (this.activeRunId !== runId) this.showTeamRun(runId);
     void this.pollTeamRun(true);
   }
 
-  private async handleStartTeamwork(): Promise<void> {
-    const goal = this.launcherGoalInput.value.trim();
-    if (!goal) {
-      this.showToast("Enter a goal for the Teamwork Swarm first.");
-      this.launcherGoalInput.focus();
-      return;
+  private openTeamHistory(): void {
+    this.teamHistory.open();
+    // Teams that kept working while another was shown
+    void bridge
+      .callTool("app_get_state", {})
+      .then((raw) => {
+        const next = normalizeAppState(raw);
+        if (!next) return;
+        this.state.teamRuns = next.teamRuns;
+        this.renderTeam(false);
+      })
+      .catch(() => {});
+  }
+
+  private runTeamSlashCommand(cmd: string, remainder: string): void {
+    switch (cmd) {
+      case "/plan":
+        void this.setPermissionMode("plan");
+        this.showToast("Switched to Plan (Read-Only) mode");
+        break;
+      case "/review":
+        if (!remainder.trim()) this.teamComposer.setText(REVIEW_PROMPT);
+        break;
+      case "/new":
+        this.startNewTeam();
+        return;
+      case "/resume":
+      case "/history":
+        this.openTeamHistory();
+        return;
     }
+    this.teamComposer.focus();
+  }
 
-    this.launchTeamBtn.disabled = true;
-    this.launchTeamBtn.textContent = "Launching Swarm…";
-
-    try {
-      const res = await bridge.callTool<{
-        runId?: string;
-        id?: string;
-        status?: string;
-      }>("app_team_start", {
-        goal,
-        workspacePath: this.state.config.workspacePath || undefined,
-        leadModel: this.leadModelSelect.value || undefined,
-        workerModel: this.workerModelSelect.value || undefined,
-        verifierModel: this.verifierModelSelect.value || undefined,
-        maxWorkers: Number(this.maxWorkersSelect.value) || 3,
-        permissionMode: this.state.config.permissionMode,
-        useNativeAgentTeams: this.nativeTeamsCheckbox.checked,
-      });
-
-      const rid = res.runId || res.id;
-      if (rid) {
-        this.launcherGoalInput.value = "";
-        this.stopTeamPollingTimer();
-        this.activeRunId = rid;
-        this.teamMembers = [];
-        this.teamBoardBySeq.clear();
-        this.teamHighestSeq = 0;
-        this.setLauncherOpen(false);
-        this.updateTeamWorkspaceVisibility();
+  /** The first message starts a team; the next ones go to it, or to the chosen agent. */
+  private async sendToTeam(text: string): Promise<boolean> {
+    if (this.activeRunId) {
+      const runId = this.activeRunId;
+      await bridge.callTool("app_team_message", { runId, target: this.teamTarget, message: text });
+      if (this.activeRunId === runId) {
+        this.setTeamTarget("team");
         await this.pollTeamRun(true);
         this.ensureTeamPolling();
       }
-    } catch (err) {
-      this.showToast(
-        err instanceof Error ? err.message : "Failed to launch Teamwork run."
-      );
-    } finally {
-      this.launchTeamBtn.disabled = false;
-      this.launchTeamBtn.textContent = "Launch Teamwork ▸";
+      return true;
     }
+
+    const res = await bridge.callTool<{ runId?: string }>("app_team_start", {
+      goal: text,
+      workspacePath: this.state.config.workspacePath || undefined,
+      permissionMode: this.state.config.permissionMode,
+    });
+    if (!res.runId) return false;
+    // Another team may have been opened meanwhile
+    if (!this.activeRunId) this.selectTeamRun(res.runId);
+    return true;
   }
 
   private ensureTeamPolling(): void {
@@ -2351,7 +2262,7 @@ class ClaudeTeamworkUI {
     }
   }
 
-  private async pollTeamRun(forceScrollBoard: boolean): Promise<void> {
+  private async pollTeamRun(forceScroll: boolean): Promise<void> {
     if (!this.activeRunId || this.teamPollInFlight) return;
     this.teamPollInFlight = true;
     const requestedRunId = this.activeRunId;
@@ -2402,13 +2313,14 @@ class ClaudeTeamworkUI {
         this.stopTeamPollingTimer();
       }
 
-      this.renderTeamRunsSelector();
-      this.renderTeamWorkspace(forceScrollBoard);
+      this.renderTeam(forceScroll);
       this.renderAllStaticControls();
     } catch {
       this.stopTeamPollingTimer();
     } finally {
       this.teamPollInFlight = false;
+      // Another team was opened while this answer was on its way
+      if (this.activeRunId && this.activeRunId !== requestedRunId) void this.pollTeamRun(true);
     }
   }
 
@@ -2430,7 +2342,7 @@ class ClaudeTeamworkUI {
       }
       await bridge.callTool("app_team_stop", payload);
       this.showToast(
-        memberName ? `Stopped @${stripAt(memberName)}` : "Stopped Teamwork Swarm"
+        memberName ? `Stopped @${stripAt(memberName)}` : "Stopped the team"
       );
       await this.pollTeamRun(false);
     } catch (err) {
@@ -2440,323 +2352,124 @@ class ClaudeTeamworkUI {
     }
   }
 
-  private async sendBoardSteeringMessage(): Promise<void> {
-    if (!this.activeRunId) return;
-    const msg = this.boardMsgInput.value.trim();
-    if (!msg) return;
-
-    const target = this.boardTargetSelect.value || "@lead";
-    this.boardMsgInput.value = "";
-    this.boardSendBtn.disabled = true;
-
-    try {
-      await bridge.callTool("app_team_message", {
-        runId: this.activeRunId,
-        target,
-        message: msg,
+  private setTeamTarget(target: string): void {
+    this.teamTarget = target;
+    this.teamTargetEl.classList.toggle("is-hidden", target === "team");
+    this.teamTargetEl.textContent = "";
+    if (target !== "team") {
+      const clear = el("button", "cc-btn-xs", "✕") as HTMLButtonElement;
+      clear.type = "button";
+      clear.title = "Write to the whole team";
+      clear.setAttribute("aria-label", clear.title);
+      clear.addEventListener("click", () => {
+        this.setTeamTarget("team");
+        this.teamComposer.focus();
       });
-      await this.pollTeamRun(true);
-      this.ensureTeamPolling();
-    } catch (err) {
-      if (!this.boardMsgInput.value) this.boardMsgInput.value = msg;
-      this.showToast(
-        err instanceof Error ? err.message : "Failed to post board message."
-      );
-    } finally {
-      this.boardSendBtn.disabled = false;
+      this.teamTargetEl.append(el("span", "", `To ${formatHandle(target)}`), clear);
     }
   }
 
-  private renderTeamWorkspace(forceScrollBoard: boolean): void {
-    this.updateTeamWorkspaceVisibility();
-    if (!this.activeRunId || !this.activeRun) return;
+  private showAgent(name: string | null): void {
+    this.openAgent = name === null ? null : stripAt(name);
+    this.renderTeamGraph();
+    this.renderAgentPanel();
+  }
 
+  private renderAgentPanel(): void {
+    this.agentPanel.show(this.teamMembers.find((m) => stripAt(m.name) === this.openAgent));
+  }
+
+  private renderTeam(forceScroll: boolean): void {
     const run = this.activeRun;
-    const active = isTeamStatusActive(run.status);
+    const active = run !== null && isTeamStatusActive(run.status);
 
-    const fixSuffix =
-      run.fixRound && run.fixRound > 0 ? ` · Fix Round ${run.fixRound}` : "";
-    this.teamGoalSummaryEl.textContent = run.goal;
-    this.teamGoalSummaryEl.title = run.goal;
-    const runUsage = sumUsage(this.teamMembers.map((m) => m.usage));
-    this.teamUsageEl.textContent = describeUsage(
-      runUsage,
-      this.teamMembers.reduce((sum, m) => sum + (m.costUsd ?? 0), 0)
+    this.teamTitleEl.textContent = run?.goal ?? (this.activeRunId ? "Loading…" : "New team");
+    this.teamTitleEl.title = run ? [run.goal, run.workspacePath].filter(Boolean).join(" · ") : "";
+    this.teamHistory.setPanelSessions(
+      this.state.teamRuns.map((r) => ({
+        id: r.id,
+        title: r.goal,
+        model: "",
+        status: isTeamStatusActive(r.status) ? "running" : r.status,
+        updatedAt: r.updatedAt,
+      }))
     );
-    this.teamUsageEl.title = usageTooltip(runUsage);
+    this.teamHistory.setActive(this.activeRunId);
 
-    const statusState = classifyMemberStatus(run.status);
-    this.teamStatusBadgeEl.className = `cc-status-pill status-${statusState}`;
-    const verifierDone = this.teamMembers.some(
-      (m) => m.role === "verifier" && m.status === "done"
+    this.teamComposer.setRunning(active);
+    this.teamComposer.setPlaceholder(
+      !this.activeRunId
+        ? TEAM_GOAL_PLACEHOLDER
+        : active
+          ? "Tell the team something while it works…"
+          : "Ask the team for a change or a next step…"
     );
-    const phaseLabel =
-      run.status === "done" && !verifierDone
-        ? "Complete · Not verified"
-        : formatPhaseLabel(run.status);
-    this.teamStatusBadgeEl.textContent = `${phaseLabel}${fixSuffix}`;
+    this.teamHeadEl.classList.toggle("is-hidden", !run);
+    this.renderAgentPanel();
 
-    this.teamStopGlobalBtn.style.display = active ? "inline-flex" : "none";
-    this.boardStopBtn.style.display = active ? "inline-flex" : "none";
-
-    // 1. Failure reason + Visual Pipeline SVG Graph
-    this.pipelineWrapEl.textContent = "";
-    if (run.status === "error" && run.error) {
-      const errorCard = el("div", "cc-error-card");
-      errorCard.append(
-        el("div", "cc-error-card-title", "This run did not finish successfully"),
-        el("div", "", run.error)
-      );
-      this.pipelineWrapEl.appendChild(errorCard);
+    if (!run) {
+      if (!this.activeRunId) this.teamConversation.showEmpty(this.buildTeamWelcome());
+      return;
     }
-    this.pipelineWrapEl.appendChild(
-      renderPipelineGraph(this.teamMembers, run.status, (memberName) => {
-        this.focusMemberCard(memberName);
+
+    const phase = describePhase(run, this.teamMembers);
+    this.teamStatusEl.className = `cc-status-pill status-${classifyMemberStatus(run.status)}`;
+    this.teamStatusEl.textContent = phase;
+    this.teamStatusEl.title = run.error || "";
+    const { usage, costUsd } = teamSpending(run, this.teamMembers);
+    this.teamUsageEl.textContent = describeUsage(usage, costUsd);
+    this.teamUsageEl.title = usageTooltip(usage);
+
+    this.renderTeamGraph();
+    this.teamConversation.update(
+      this.teamMembers,
+      this.teamBoardBySeq.values(),
+      active,
+      run.status === "error" ? run.error : undefined,
+      forceScroll
+    );
+  }
+
+  /** Redrawn only when it changes, so a click is never lost to an update. */
+  private renderTeamGraph(): void {
+    const width = this.graphEl.clientWidth;
+    if (!this.activeRun || width === 0) return;
+    const compact = width < GRAPH_COMPACT_BELOW;
+    const signature = JSON.stringify([
+      compact,
+      this.openAgent,
+      this.activeRun.status,
+      this.teamMembers.map((m) => [m.name, m.status, m.taskTitle]),
+    ]);
+    if (signature === this.graphSignature) return;
+    this.graphSignature = signature;
+    this.graphEl.replaceChildren(
+      renderPipelineGraph(this.teamMembers, this.activeRun.status, {
+        compact,
+        selected: this.openAgent,
+        onSelectMember: (name) =>
+          this.showAgent(stripAt(name) === this.openAgent ? null : name),
       })
     );
-
-    // Sub-tab counters
-    const posts = Array.from(this.teamBoardBySeq.values()).sort(
-      (a, b) => a.seq - b.seq
-    );
-    this.subtabRosterBtn.textContent = `Roster (${this.teamMembers.length})`;
-    this.subtabBoardBtn.textContent = `Shared Board (${posts.length})`;
-
-    // 2. Roster Cards
-    const ws = run.workspacePath || this.state.config.workspacePath;
-    this.rosterPaneEl.textContent = "";
-
-    if (this.teamMembers.length === 0) {
-      this.rosterPaneEl.appendChild(
-        el(
-          "div",
-          "cc-member-card",
-          "@lead is inspecting workspace and decomposing tasks…"
-        )
-      );
-    } else {
-      for (const m of this.teamMembers) {
-        this.rosterPaneEl.appendChild(this.buildMemberCard(m, ws));
-      }
-    }
-
-    // 3. Shared Team Board
-    const boardWasNearBottom =
-      forceScrollBoard ||
-      this.boardFeedEl.scrollHeight -
-        this.boardFeedEl.scrollTop -
-        this.boardFeedEl.clientHeight <
-        70;
-
-    this.boardFeedEl.textContent = "";
-    const mdCallbacks = {
-      onOpenFile: (p: string) => void bridge.openFileInSidePane(p, ws),
-      onOpenUrl: (u: string) => void bridge.openExternalUrl(u),
-    };
-
-    if (posts.length === 0) {
-      this.boardFeedEl.appendChild(
-        el(
-          "div",
-          "cc-board-post",
-          "Waiting for @lead's initial task briefs on the shared board…"
-        )
-      );
-    } else {
-      for (const post of posts) {
-        const card = el("div", "cc-board-post");
-        const head = el("div", "cc-board-post-head");
-
-        const route = el("span", "cc-board-route");
-        route.append(
-          el("span", "cc-seq-tag", `#${post.seq}`),
-          document.createTextNode(
-            `${formatHandle(post.from)} → ${formatHandle(post.to)}`
-          )
-        );
-
-        const rightMeta = el("span", "cc-model-badges");
-        const kindLower = (post.kind || "progress").toLowerCase();
-        rightMeta.appendChild(
-          el("span", `cc-kind-badge kind-${kindLower}`, post.kind || "post")
-        );
-        if (post.timestamp) {
-          rightMeta.appendChild(
-            el("span", "cc-ws-label", formatTimeShort(post.timestamp))
-          );
-        }
-
-        head.append(route, rightMeta);
-        card.append(head, renderMarkdown(post.text, mdCallbacks));
-        this.boardFeedEl.appendChild(card);
-      }
-    }
-
-    if (boardWasNearBottom) {
-      this.boardFeedEl.scrollTop = this.boardFeedEl.scrollHeight;
-    }
-
-    // 4. Populate Board Target Dropdown without losing focus/selection
-    if (document.activeElement !== this.boardTargetSelect) {
-      const targets = ["@lead", "@all"];
-      for (const m of this.teamMembers) {
-        const h = formatHandle(m.name);
-        if (!targets.includes(h)) targets.push(h);
-      }
-      this.boardTargetSelect.textContent = "";
-      for (const t of targets) {
-        const opt = document.createElement("option");
-        opt.value = t;
-        opt.textContent = t;
-        this.boardTargetSelect.appendChild(opt);
-      }
-      if (targets.includes(this.selectedBoardTarget)) {
-        this.boardTargetSelect.value = this.selectedBoardTarget;
-      } else {
-        this.selectedBoardTarget = "@lead";
-        this.boardTargetSelect.value = "@lead";
-      }
-    }
   }
 
-  private buildMemberCard(member: TeamMember, workspacePath?: string): HTMLElement {
-    const state = classifyMemberStatus(member.status);
-    const key = stripAt(member.name);
-    const isExpanded = this.expandedMemberNames.has(key);
-
-    const card = el("div", `cc-member-card is-${state}`);
-    card.dataset.member = key;
-
-    const head = el("div", "cc-member-head");
-    const idGroup = el("div", "cc-member-id-group");
-    idGroup.appendChild(el("span", "cc-member-name", formatHandle(member.name)));
-
-    const roleLower = member.role.toLowerCase();
-    idGroup.appendChild(
-      el("span", `cc-role-badge role-${roleLower}`, member.role)
+  private buildTeamWelcome(): HTMLElement {
+    const card = el("div", "cc-welcome");
+    const head = el("div", "cc-welcome-head");
+    const icon = el("div", "cc-welcome-icon");
+    icon.appendChild(createClaudeSparkSvg(20));
+    const titles = el("div");
+    titles.append(
+      el("h2", "", "Teamwork"),
+      el(
+        "p",
+        "",
+        "Write a goal below. One agent plans it, several work at the same time, and another checks the result. For small changes, the Code tab spends less."
+      )
     );
-    const effort = member.effort && member.effort !== "default" ? ` · ${member.effort}` : "";
-    idGroup.appendChild(el("span", "cc-badge", `${member.model}${effort}`));
-
-    const statusPill = el("span", `cc-status-pill status-${state}`);
-    if (state === "working") {
-      statusPill.appendChild(el("span", "cc-status-dot working"));
-    }
-    statusPill.appendChild(document.createTextNode(member.status));
-    head.append(idGroup, statusPill);
+    head.append(icon, titles);
     card.appendChild(head);
-
-    if (member.taskTitle) {
-      card.appendChild(el("div", "cc-member-task", member.taskTitle));
-    }
-
-    if (member.ownedFiles.length > 0) {
-      const filesWrap = el("div", "cc-owned-files");
-      filesWrap.appendChild(el("span", "cc-ws-label", "files:"));
-      for (const f of member.ownedFiles) {
-        filesWrap.appendChild(
-          createFileLinkButton(f, (p) => {
-            void bridge.openFileInSidePane(p, workspacePath);
-          })
-        );
-      }
-      card.appendChild(filesWrap);
-    }
-
-    if (member.currentActivity || member.recentTools.length > 0) {
-      const actText = [
-        member.currentActivity,
-        member.recentTools.length > 0
-          ? `tools: ${member.recentTools.slice(-4).join(" → ")}`
-          : "",
-      ]
-        .filter(Boolean)
-        .join(" · ");
-      card.appendChild(el("div", "cc-member-activity", actText));
-    }
-
-    const usageText = describeUsage(member.usage, member.costUsd);
-    if (usageText) {
-      const usageEl = el("div", "cc-usage-text", usageText);
-      usageEl.title = usageTooltip(member.usage);
-      card.appendChild(usageEl);
-    }
-
-    const actions = el("div", "cc-member-actions");
-    const streamContent = member.outputText || member.summary || "";
-    const expandBtn = el(
-      "button",
-      "cc-btn-xs",
-      isExpanded
-        ? "▾ Hide Live Output"
-        : streamContent
-          ? "▸ Live Output Stream"
-          : "▸ Output (empty)"
-    ) as HTMLButtonElement;
-    expandBtn.type = "button";
-
-    const rightBtns = el("div", "cc-composer-actions");
-    const msgBtn = el(
-      "button",
-      "cc-btn-xs",
-      `Steer ${formatHandle(member.name)}`
-    ) as HTMLButtonElement;
-    msgBtn.type = "button";
-    msgBtn.addEventListener("click", () => {
-      const handle = formatHandle(member.name);
-      this.selectedBoardTarget = handle;
-      this.boardTargetSelect.value = handle;
-      this.setTeamSubTab("board");
-      this.boardMsgInput.focus();
-    });
-    rightBtns.appendChild(msgBtn);
-
-    if (state === "working") {
-      const stopWorkerBtn = el("button", "cc-btn-stop", "■ Stop") as HTMLButtonElement;
-      stopWorkerBtn.type = "button";
-      stopWorkerBtn.style.padding = "2px 7px";
-      stopWorkerBtn.style.fontSize = "11px";
-      stopWorkerBtn.addEventListener("click", () => {
-        void this.stopTeamRun(member.name);
-      });
-      rightBtns.appendChild(stopWorkerBtn);
-    }
-
-    actions.append(expandBtn, rightBtns);
-    card.appendChild(actions);
-
-    const streamBox = el(
-      "div",
-      `cc-member-stream${isExpanded ? "" : " is-hidden"}`,
-      streamContent || "No output captured yet."
-    );
-
-    expandBtn.addEventListener("click", () => {
-      if (this.expandedMemberNames.has(key)) {
-        this.expandedMemberNames.delete(key);
-      } else {
-        this.expandedMemberNames.add(key);
-      }
-      const openNow = this.expandedMemberNames.has(key);
-      streamBox.classList.toggle("is-hidden", !openNow);
-      expandBtn.textContent = openNow
-        ? "▾ Hide Live Output"
-        : "▸ Live Output Stream";
-    });
-
-    card.appendChild(streamBox);
     return card;
-  }
-
-  private focusMemberCard(memberName: string): void {
-    const key = stripAt(memberName);
-    this.expandedMemberNames.add(key);
-    this.setTeamSubTab("roster");
-    this.renderTeamWorkspace(false);
-    const card = this.rosterPaneEl.querySelector(`[data-member="${key}"]`);
-    if (card instanceof HTMLElement) {
-      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
-    }
   }
 
   /* ========================================================================
@@ -3278,26 +2991,28 @@ function isTeamStatusActive(status: string): boolean {
   );
 }
 
-function formatPhaseLabel(status: string): string {
-  switch ((status || "").toLowerCase()) {
+function describePhase(run: TeamRunSummary, members: TeamMember[]): string {
+  const workers = members.filter((m) => m.role === "worker");
+  const finished = workers.filter((m) => m.status === "done").length;
+  switch (run.status.toLowerCase()) {
     case "planning":
-      return "Phase 1 · @lead Planning";
+      return "Planning…";
     case "executing":
-    case "working":
-    case "running":
-      return "Phase 2 · Parallel Workers";
+      return workers.length > 0 ? `Working… ${finished}/${workers.length}` : "Working…";
     case "verifying":
-      return "Phase 3 · @verifier Audit";
+      return "Checking…";
     case "fixing":
-      return "Phase 3 · Auto-Fix Loop";
+      return "Fixing…";
     case "done":
-      return "Verified & Complete ✓";
+      return members.some((m) => m.role === "verifier" && m.status === "done")
+        ? "Done and checked"
+        : "Done, not checked";
     case "stopped":
       return "Stopped";
     case "error":
-      return "Error";
+      return "Finished with problems";
     default:
-      return status.toUpperCase();
+      return run.status;
   }
 }
 

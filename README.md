@@ -23,9 +23,12 @@ Both share the same engine and interface. The extension keeps sessions and runs 
    - Streaming extended-thinking blocks, structured tool cards (`Read`, `Edit` with unified red/green diffs, `Write`, `Bash`, `Glob`, `Grep`), clickable workspace file links that open directly in Antigravity's side pane, permission modes (`Plan`, `Edit`, `Full`), and multi-turn `--resume` session continuity.
 2. **Teamwork Mode (Parallel Multi-Agent Claude Swarm)**
    - **`@lead` Planner** inspects your workspace and decomposes your goal into `2..6` non-overlapping worker assignments (`ownedFiles`, task briefs, and verification criteria).
-   - **Parallel `@worker-*` Agents** execute concurrently via your local `claude` CLI while reporting live tool activity and posting `[done]` updates to a shared `#seq` message board.
+   - **Parallel `@worker-*` Agents** execute concurrently via your local `claude` CLI while the conversation shows what each one is doing.
    - **`@verifier` Auditor** inspects modified files, diffs, and tests against the briefs — automatically triggering a targeted worker fix loop if issues are found before marking `[verified]`.
-   - **Live User Steering**: message `@lead`, `@all`, or `@<worker>` at any point. A busy agent gets the message as soon as it finishes its current step, before its work is audited.
+   - **One conversation**: the tab works like the **Code** tab, with the same input at the bottom. Your goal, the plan, each agent's result and the final check appear as messages.
+   - **Agents at the top**: click one in the graph to see its task, files, tokens and live output, to stop it, or to write only to it.
+   - **Live User Steering**: write while the team works. A busy agent gets the message as soon as it finishes its current step, before its work is audited.
+   - **Follow-ups**: write to a finished team and it plans, works and checks again in the same conversation. If you only ask something, `@lead` answers and nothing is changed.
    - **Honest results**: a run ends as an error, with the reason, if a worker fails or `@verifier` does not confirm the result.
 3. **Automatic Dynamic Discovery of New Claude Models**
    - New Anthropic Claude models appear **automatically** without manual plugin updates through a 5-layer discovery engine:
@@ -99,7 +102,7 @@ From `claude-teamwork-plugin/` (or the portable `release/claude-teamwork/` folde
 Once installed, Antigravity discovers `~/.gemini/config/plugins/claude-teamwork/` automatically:
 
 - **Side Pane (`aux_pane`)**: Click **`+`** in the Antigravity side pane header and select **Claude Code**.
-- **Full-Page View (`global`)**: Click **Claude Code** in the left sidebar for a wide multi-column Teamwork dashboard.
+- **Full-Page View (`global`)**: Click **Claude Code** in the left sidebar for a wide view, with the details of an agent beside the conversation.
 - **Slash Command**: Type `/claude-teamwork` in an Antigravity chat to open or refresh the panel on demand.
 
 ---
@@ -113,7 +116,7 @@ Click **Past conversations** in the **Code** tab, or type `/resume`, to find and
 
 ## The Input Box
 
-Works in the **Code** tab. The Teamwork goal is text only.
+The same in the **Code** and **Teamwork** tabs, except that Teamwork takes only text, without attachments.
 
 - **Attachments**: paste, drop, or attach images, PDFs, and text files. You can also send an image without any text.
 - **`@`** searches the files of the project and adds one to the message.
@@ -136,6 +139,7 @@ Click the model name to open the menu.
 
 - **Effort** sets how much Claude thinks, from Low to Max. Higher effort spends more tokens.
 - **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. Picking a model by hand turns the mode off.
+- **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
 - **Plan limits** (`5h` and `7d`) appear at the top after the first message and show how much of your plan is used.
 

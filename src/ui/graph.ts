@@ -42,10 +42,23 @@ function createSvgEl<K extends keyof SVGElementTagNameMap>(
   return el;
 }
 
+export interface GraphOptions {
+  /** Small nodes with only the name, for a narrow panel. */
+  compact?: boolean;
+  selected?: string | null;
+  onSelectMember?: (memberName: string) => void;
+}
+
+interface NodeSize {
+  w: number;
+  h: number;
+  compact: boolean;
+}
+
 export function renderPipelineGraph(
   members: TeamMember[],
   runStatus: string,
-  onSelectMember?: (memberName: string) => void
+  { compact = false, selected, onSelectMember }: GraphOptions = {}
 ): SVGSVGElement {
   const leadNode: TeamMember =
     members.find(
@@ -109,15 +122,16 @@ export function renderPipelineGraph(
     ];
   }
 
-  const nodeW = 162;
-  const nodeH = 44;
-  const gapY = 10;
-  const padX = 14;
-  const padY = 10;
+  const size: NodeSize = compact ? { w: 104, h: 26, compact } : { w: 194, h: 42, compact };
+  const { w: nodeW, h: nodeH } = size;
+  const gapX = compact ? 20 : 64;
+  const gapY = compact ? 6 : 8;
+  const padX = compact ? 2 : 10;
+  const padY = 6;
 
   const colLeadX = padX;
-  const colWorkerX = 258;
-  const colVerifierX = 502;
+  const colWorkerX = colLeadX + nodeW + gapX;
+  const colVerifierX = colWorkerX + nodeW + gapX;
   const totalWidth = colVerifierX + nodeW + padX;
 
   const workersStackH =
@@ -127,13 +141,26 @@ export function renderPipelineGraph(
   const svg = createSvgEl("svg", {
     class: "cc-pipeline-svg",
     viewBox: `0 0 ${totalWidth} ${totalHeight}`,
-    role: "img",
-    "aria-label": "Teamwork multi-agent execution pipeline",
+    role: "group",
+    "aria-label": "Agents in this team",
   });
+  svg.style.maxWidth = `${Math.round(totalWidth * 1.15)}px`;
+  svg.style.minWidth = `${Math.round(totalWidth * (compact ? 0.8 : 0.7))}px`;
 
   const centerY = totalHeight / 2 - nodeH / 2;
   const leadState = classifyMemberStatus(leadNode.status);
   const verifierState = classifyMemberStatus(verifierNode.status);
+
+  const draw = (member: TeamMember, x: number, y: number) =>
+    drawMemberNode(
+      member,
+      x,
+      y,
+      size,
+      selected != null && stripAt(selected) === stripAt(member.name),
+      // Placeholders have no details to show
+      members.includes(member) ? onSelectMember : undefined
+    );
 
   const edgesGroup = createSvgEl("g");
   const nodesGroup = createSvgEl("g");
@@ -184,118 +211,95 @@ export function renderPipelineGraph(
       })
     );
 
-    nodesGroup.appendChild(
-      drawMemberNode(worker, colWorkerX, wy, nodeW, nodeH, onSelectMember)
-    );
+    nodesGroup.appendChild(draw(worker, colWorkerX, wy));
   });
 
-  nodesGroup.appendChild(
-    drawMemberNode(leadNode, colLeadX, centerY, nodeW, nodeH, onSelectMember)
-  );
-  nodesGroup.appendChild(
-    drawMemberNode(
-      verifierNode,
-      colVerifierX,
-      centerY,
-      nodeW,
-      nodeH,
-      onSelectMember
-    )
-  );
+  nodesGroup.append(draw(leadNode, colLeadX, centerY), draw(verifierNode, colVerifierX, centerY));
 
   svg.append(edgesGroup, nodesGroup);
   return svg;
 }
 
+const STATE_LABELS: Record<NormalizedNodeState, string> = {
+  working: "Working",
+  done: "Done",
+  error: "Error",
+  waiting: "Waiting",
+};
+
+const STATE_COLORS: Record<NormalizedNodeState, string> = {
+  working: "#D97757",
+  done: "#2EA043",
+  error: "#E5534B",
+  waiting: "#78766F",
+};
+
 function drawMemberNode(
   member: TeamMember,
   x: number,
   y: number,
-  w: number,
-  h: number,
+  { w, h, compact }: NodeSize,
+  isSelected: boolean,
   onSelectMember?: (name: string) => void
 ): SVGGElement {
   const state = classifyMemberStatus(member.status);
+  const color = STATE_COLORS[state];
+  const stateLabel = member.status === "stopped" ? "Stopped" : STATE_LABELS[state];
+  const handle = `@${stripAt(member.name)}`;
   const g = createSvgEl("g", {
-    class: `cc-node-group status-${state}`,
+    class: `cc-node-group status-${state}${isSelected ? " is-selected" : ""}`,
     transform: `translate(${x}, ${y})`,
   });
 
-  const rect = createSvgEl("rect", {
-    x: 0,
-    y: 0,
-    width: w,
-    height: h,
-    rx: 8,
-    ry: 8,
-    class: "cc-node-box",
-  });
-  g.appendChild(rect);
+  const tooltip = createSvgEl("title");
+  tooltip.textContent = `${handle} · ${stateLabel}\n${member.taskTitle || member.model}`;
+  g.append(
+    tooltip,
+    createSvgEl("rect", { x: 0, y: 0, width: w, height: h, rx: 8, ry: 8, class: "cc-node-box" })
+  );
 
-  const dotColor =
-    state === "working"
-      ? "#D97757"
-      : state === "done"
-        ? "#2EA043"
-        : state === "error"
-          ? "#E5534B"
-          : "#78766F";
-
+  const dotX = compact ? 10 : 14;
+  const dotY = compact ? h / 2 : 15;
   if (state === "working") {
-    const halo = createSvgEl("circle", {
-      cx: 15,
-      cy: 16,
-      r: 7,
-      fill: "rgba(217, 119, 87, 0.25)",
-    });
-    g.appendChild(halo);
+    g.appendChild(
+      createSvgEl("circle", { cx: dotX, cy: dotY, r: compact ? 5.5 : 7, fill: "rgba(217, 119, 87, 0.25)" })
+    );
   }
+  g.appendChild(createSvgEl("circle", { cx: dotX, cy: dotY, r: compact ? 3 : 4, fill: color }));
 
-  const dot = createSvgEl("circle", {
-    cx: 15,
-    cy: 16,
-    r: 4,
-    fill: dotColor,
-  });
-  g.appendChild(dot);
-
-  const handleLabel = `@${stripAt(member.name)}`;
-  const titleText = createSvgEl("text", {
-    x: 26,
-    y: 19,
+  const name = createSvgEl("text", {
+    x: compact ? 18 : 25,
+    y: dotY + 3.8,
     fill: "currentColor",
-    "font-size": "11.5",
+    "font-size": compact ? "9.5" : "11.5",
     "font-weight": "700",
     "font-family": "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
   });
-  titleText.textContent = truncate(handleLabel, 17);
-  g.appendChild(titleText);
+  name.textContent = truncate(handle, compact ? 14 : 23);
+  g.appendChild(name);
 
-  const statusTag = createSvgEl("text", {
-    x: w - 8,
-    y: 18,
-    fill: dotColor,
-    "font-size": "9.5",
-    "font-weight": "700",
-    "text-anchor": "end",
-  });
-  statusTag.textContent = state.toUpperCase();
-  g.appendChild(statusTag);
-
-  const subText = createSvgEl("text", {
-    x: 12,
-    y: 34,
-    fill: "currentColor",
-    opacity: "0.68",
-    "font-size": "10",
-  });
-  subText.textContent = truncate(member.taskTitle || member.model, 24);
-  g.appendChild(subText);
+  if (!compact) {
+    const detail = createSvgEl("text", { x: 11, y: 33, fill: "currentColor", "font-size": "10" });
+    const status = createSvgEl("tspan", { fill: color, "font-weight": "700" });
+    status.textContent = stateLabel;
+    const task = createSvgEl("tspan", { opacity: "0.68" });
+    task.textContent = `  ${truncate(member.taskTitle || member.model, 24)}`;
+    detail.append(status, task);
+    g.appendChild(detail);
+  }
 
   if (onSelectMember) {
-    g.addEventListener("click", () => {
-      onSelectMember(member.name);
+    const select = () => onSelectMember(member.name);
+    g.setAttribute("role", "button");
+    g.setAttribute("tabindex", "0");
+    g.addEventListener("click", select);
+    g.addEventListener("keydown", (ev) => {
+      if (ev.key !== "Enter" && ev.key !== " ") return;
+      ev.preventDefault();
+      select();
     });
+  } else {
+    g.classList.add("is-placeholder");
   }
 
   return g;

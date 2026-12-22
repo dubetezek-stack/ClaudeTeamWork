@@ -245,6 +245,44 @@ export interface StartTeamInput {
   useNativeAgentTeams?: boolean;
 }
 
+/** Settings a run starts from; the input of one run overrides them. */
+export interface TeamDefaults {
+  workspacePath: string;
+  defaultModel: string;
+  leadModel: string;
+  workerModel: string;
+  verifierModel: string;
+  maxWorkers: number;
+  permissionMode: PermissionMode;
+  effort?: EffortSetting;
+  economy?: boolean;
+  useNativeAgentTeams: boolean;
+  anthropicApiKey?: string;
+}
+
+function resolveTeamSettings(input: Omit<StartTeamInput, "goal">, defaults: TeamDefaults) {
+  const fallbackModel = defaults.defaultModel || "default";
+  const economy = defaults.economy ?? false;
+  const effort = defaults.effort ?? "default";
+  return {
+    run: {
+      leadModel: economy
+        ? PLANNER.model
+        : input.leadModel?.trim() || defaults.leadModel || fallbackModel,
+      workerModel: input.workerModel?.trim() || defaults.workerModel || fallbackModel,
+      verifierModel: economy
+        ? VERIFIER.model
+        : input.verifierModel?.trim() || defaults.verifierModel || fallbackModel,
+      maxWorkers: Math.max(2, Math.min(6, input.maxWorkers ?? defaults.maxWorkers ?? 3)),
+      permissionMode: input.permissionMode || defaults.permissionMode || "edit",
+      useNativeAgentTeams: input.useNativeAgentTeams ?? defaults.useNativeAgentTeams ?? false,
+      economy,
+    },
+    leadEffort: economy ? PLANNER.effort : effort,
+    verifierEffort: economy ? VERIFIER.effort : effort,
+  };
+}
+
 interface InternalRunState {
   record: TeamRunRecord;
   instructionsByMember: Map<string, string>;
@@ -379,19 +417,7 @@ export class TeamworkEngine {
 
   public startRun(
     input: StartTeamInput,
-    defaults: {
-      workspacePath: string;
-      defaultModel: string;
-      leadModel: string;
-      workerModel: string;
-      verifierModel: string;
-      maxWorkers: number;
-      permissionMode: PermissionMode;
-      effort?: EffortSetting;
-      economy?: boolean;
-      useNativeAgentTeams: boolean;
-      anthropicApiKey?: string;
-    }
+    defaults: TeamDefaults
   ): { runId: string; status: TeamRunStatus } {
     const goal = input.goal.trim();
     if (!goal) {
@@ -403,32 +429,15 @@ export class TeamworkEngine {
     const workspacePath = resolveValidWorkingDirectory(
       input.workspacePath || defaults.workspacePath
     );
-    const fallbackModel = defaults.defaultModel || "default";
-    const economy = defaults.economy ?? false;
-    const effort = defaults.effort ?? "default";
-    const leadModel = economy
-      ? PLANNER.model
-      : input.leadModel?.trim() || defaults.leadModel || fallbackModel;
-    const workerModel =
-      input.workerModel?.trim() || defaults.workerModel || fallbackModel;
-    const verifierModel = economy
-      ? VERIFIER.model
-      : input.verifierModel?.trim() || defaults.verifierModel || fallbackModel;
-    const maxWorkers = Math.max(
-      2,
-      Math.min(6, input.maxWorkers ?? defaults.maxWorkers ?? 3)
-    );
-    const permissionMode = input.permissionMode || defaults.permissionMode || "edit";
-    const useNativeAgentTeams =
-      input.useNativeAgentTeams ?? defaults.useNativeAgentTeams ?? false;
+    const settings = resolveTeamSettings(input, defaults);
 
     const leadMember: TeamMember = {
       name: "lead",
       role: "lead",
-      model: leadModel,
-      effort: economy ? PLANNER.effort : effort,
+      model: settings.run.leadModel,
+      effort: settings.leadEffort,
       status: "working",
-      taskTitle: "Inspect workspace & architect parallel plan",
+      taskTitle: "Plan the work",
       ownedFiles: [],
       currentActivity: "Starting @lead workspace inspection...",
       recentTools: [],
@@ -439,10 +448,10 @@ export class TeamworkEngine {
     const verifierMember: TeamMember = {
       name: "verifier",
       role: "verifier",
-      model: verifierModel,
-      effort: economy ? VERIFIER.effort : effort,
+      model: settings.run.verifierModel,
+      effort: settings.verifierEffort,
       status: "waiting",
-      taskTitle: "Audit worker deliverables & run verification",
+      taskTitle: "Check the result",
       ownedFiles: [],
       currentActivity: "Waiting for workers to complete",
       recentTools: [],
@@ -456,13 +465,7 @@ export class TeamworkEngine {
         goal,
         workspacePath,
         status: "planning",
-        leadModel,
-        workerModel,
-        verifierModel,
-        maxWorkers,
-        permissionMode,
-        useNativeAgentTeams,
-        economy,
+        ...settings.run,
         fixRound: 0,
         createdAt: now,
         updatedAt: now,
@@ -501,9 +504,14 @@ export class TeamworkEngine {
   private async orchestrateRun(
     state: InternalRunState,
     binaryPath: string,
-    configuredApiKey?: string
+    configuredApiKey?: string,
+    /** A new request on a finished run; without it, the run's goal is planned. */
+    followUp?: { request: string; previous: Pick<TeamRunSummary, "status" | "error"> }
   ): Promise<void> {
     const { record } = state;
+    const goal = followUp
+      ? `${followUp.request}\n(Follow-up request. What the team was first asked, for context only: ${record.run.goal})`
+      : record.run.goal;
     const lead = record.members.find((m) => m.name === "lead")!;
     const verifier = record.members.find((m) => m.name === "verifier")!;
     state.orchestrating = true;
@@ -514,9 +522,10 @@ export class TeamworkEngine {
         `[TEAMWORK_ROLE: @lead]`,
         `You are @lead, the Team Lead architect for a parallel Claude Code Teamwork swarm.`,
         `Workspace directory: ${record.run.workspacePath}`,
-        `User Goal: ${record.run.goal}`,
+        `User Goal: ${goal}`,
+        ...(followUp ? followUpContext(record) : []),
         ``,
-        `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into ${record.run.economy ? 1 : 2} to ${record.run.maxWorkers} non-overlapping parallel worker tasks.`,
+        `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into ${record.run.economy || followUp ? 1 : 2} to ${record.run.maxWorkers} non-overlapping parallel worker tasks.`,
         ...(record.run.economy ? ECONOMY_PLANNING_RULES : []),
         `CRITICAL RULE: Two workers must NEVER edit the same file. Assign non-overlapping ownedFiles to each worker.`,
         ``,
@@ -571,11 +580,20 @@ export class TeamworkEngine {
         return;
       }
 
-      const plan = parseLeadPlan(
-        leadOut.assistantText,
-        record.run.maxWorkers,
-        record.run.goal
-      );
+      const answer = followUp ? parseLeadAnswer(leadOut.assistantText) : null;
+      if (followUp && answer !== null) {
+        lead.status = "done";
+        lead.currentActivity = "Answered the user";
+        lead.summary = answer.slice(0, 600);
+        this.postBoard(state, "lead", "user", "done", `@user ${answer}`);
+        // Nothing was changed, so the earlier result still stands.
+        record.run.status = followUp.previous.status;
+        record.run.error = followUp.previous.error;
+        this.saveRuns();
+        return;
+      }
+
+      const plan = parseLeadPlan(leadOut.assistantText, record.run.maxWorkers, goal);
       record.run.verificationCriteria = plan.verificationCriteria;
       lead.status = "done";
       lead.currentActivity = `Planned ${plan.workers.length} parallel worker tasks`;
@@ -608,6 +626,17 @@ export class TeamworkEngine {
           claudeSessionId: null,
         };
       });
+
+      // The new workers replace those of the previous request, whose spending still counts.
+      for (const old of record.members.filter((m) => m.role === "worker")) {
+        if (old.usage) record.run.pastUsage = addUsage(record.run.pastUsage, old.usage);
+        record.run.pastCostUsd = (record.run.pastCostUsd ?? 0) + (old.costUsd ?? 0);
+      }
+      if (followUp) {
+        state.runProblem = undefined;
+        verifier.status = "waiting";
+        verifier.currentActivity = "Waiting for workers to complete";
+      }
 
       // Insert workers between @lead and @verifier for clean pipeline visualization
       record.members = [lead, ...workerMembers, verifier];
@@ -658,7 +687,7 @@ export class TeamworkEngine {
           const workerPrompt = [
             `[TEAMWORK_ROLE: @${worker.name}]`,
             `You are worker @${worker.name} in a parallel Claude Code Teamwork swarm.`,
-            `Overall Goal: ${record.run.goal}`,
+            `Overall Goal: ${goal}`,
             `Your Task: ${worker.taskTitle}`,
             `Your Owned Files: ${worker.ownedFiles.length > 0 ? worker.ownedFiles.join(", ") : "(see instructions — stay strictly inside your assigned scope)"}`,
             peerList ? `\nPeer Workers (DO NOT touch their files):\n${peerList}` : "",
@@ -718,6 +747,7 @@ export class TeamworkEngine {
         workerMembers,
         verifier,
         workerAllowedTools,
+        goal,
         binaryPath,
         configuredApiKey
       );
@@ -822,6 +852,7 @@ export class TeamworkEngine {
     workerMembers: TeamMember[],
     verifier: TeamMember,
     workerAllowedTools: string,
+    goal: string,
     binaryPath: string,
     configuredApiKey?: string
   ): Promise<void> {
@@ -866,7 +897,7 @@ export class TeamworkEngine {
         `[TEAMWORK_ROLE: @verifier]`,
         `You are @verifier, the quality & integration verifier for this Claude Teamwork run.`,
         `Workspace: ${record.run.workspacePath}`,
-        `Goal: ${record.run.goal}`,
+        `Goal: ${goal}`,
         `Verification Criteria: ${record.run.verificationCriteria || "Check all modified files and run relevant checks."}`,
         ``,
         `Worker Deliverables:`,
@@ -1343,7 +1374,7 @@ export class TeamworkEngine {
         "user",
         cleanMember,
         "progress",
-        `@${cleanMember} stopped by user.`
+        `@${cleanMember} stopped by you.`
       );
       state.inbox.delete(cleanMember);
       this.saveRuns();
@@ -1365,7 +1396,7 @@ export class TeamworkEngine {
       }
     }
     state.record.run.status = "stopped";
-    this.postBoard(state, "user", "all", "progress", "@all Swarm stopped by user.");
+    this.postBoard(state, "user", "all", "progress", "@all Stopped by you.");
     this.saveRuns();
     return { ok: true, status: "stopped" };
   }
@@ -1374,8 +1405,9 @@ export class TeamworkEngine {
     runId: string,
     target: string,
     message: string,
-    configuredApiKey?: string
+    defaults: TeamDefaults
   ): { ok: boolean } {
+    const configuredApiKey = defaults.anthropicApiKey;
     const state = this.runs.get(runId);
     if (!state) {
       throw new Error(`Teamwork run not found: ${runId}`);
@@ -1387,8 +1419,15 @@ export class TeamworkEngine {
     }
 
     const cleanTarget = target.replace(/^@+/, "").trim().toLowerCase() || "all";
+    if (cleanTarget === "team" && !state.orchestrating && state.followUps.size === 0) {
+      return this.startFollowUpRound(state, trimmedMsg, defaults);
+    }
+    if (cleanTarget === "team" && state.cancelled) {
+      throw new Error("The team is still stopping. Try again in a moment.");
+    }
     if (
       cleanTarget !== "all" &&
+      cleanTarget !== "team" &&
       !state.record.members.some((m) => m.name.toLowerCase() === cleanTarget)
     ) {
       throw new Error(`There is no agent named @${cleanTarget} in this run.`);
@@ -1408,12 +1447,16 @@ export class TeamworkEngine {
     }
 
     // Determine which member(s) to wake for a follow-up turn with board context
-    const recipients: TeamMember[] =
-      cleanTarget === "all"
+    const everyone = cleanTarget === "all" || cleanTarget === "team";
+    // While planning, the workers shown are those of the previous request.
+    const planning = cleanTarget === "team" && state.record.run.status === "planning";
+    const recipients: TeamMember[] = planning
+      ? []
+      : everyone
         ? state.record.members.filter((m) => m.role === "worker")
         : state.record.members.filter((m) => m.name.toLowerCase() === cleanTarget);
 
-    if (recipients.length === 0 && cleanTarget === "all") {
+    if (recipients.length === 0 && everyone) {
       const lead = state.record.members.find((m) => m.name === "lead");
       if (lead) recipients.push(lead);
     }
@@ -1526,6 +1569,72 @@ export class TeamworkEngine {
 
     return { ok: true };
   }
+
+  /** The whole team takes a new request on a finished run: plan, work and check again. */
+  private startFollowUpRound(
+    state: InternalRunState,
+    request: string,
+    defaults: TeamDefaults
+  ): { ok: boolean } {
+    const binaryPath = locateClaudeBinary();
+    if (!binaryPath) {
+      throw new Error("Claude CLI was not found. Open the setup guide to install it.");
+    }
+
+    const { run, members } = state.record;
+    const lead = members.find((m) => m.name === "lead");
+    const verifier = members.find((m) => m.name === "verifier");
+    if (!lead || !verifier) {
+      throw new Error("This run cannot be continued. Start a new one.");
+    }
+
+    // The settings may have changed since the last request
+    const settings = resolveTeamSettings({}, defaults);
+    Object.assign(run, settings.run);
+    Object.assign(lead, { model: run.leadModel, effort: settings.leadEffort });
+    Object.assign(verifier, { model: run.verifierModel, effort: settings.verifierEffort });
+
+    const previous = { status: run.status, error: run.error };
+    state.cancelled = false;
+    state.stoppedMembers.clear();
+    state.inbox.clear();
+    run.status = "planning";
+    run.error = undefined;
+    run.fixRound = 0;
+    lead.status = "working";
+    lead.currentActivity = "Reading the new request...";
+
+    this.postBoard(state, "user", "team", "brief", `@team ${request}`);
+    this.saveRuns();
+    void this.orchestrateRun(state, binaryPath, defaults.anthropicApiKey, { request, previous });
+    return { ok: true };
+  }
+}
+
+/** What the lead needs to plan a new request on work the team already delivered. */
+function followUpContext(record: TeamRunRecord): string[] {
+  const delivered = record.members
+    .filter((m) => m.role !== "lead" && m.summary)
+    .map((m) => `- @${m.name} (${m.status}) ${m.taskTitle}: ${m.summary}`);
+  return [
+    ...(delivered.length > 0 ? [``, `What the team last delivered:`, ...delivered] : []),
+    ``,
+    `If the request only needs an answer and no file changes, output ONLY {"answer": "<your answer, in Markdown>"} and nothing else. Otherwise plan only what is still missing, as follows.`,
+  ];
+}
+
+/** The lead's reply when a follow-up needs no work from the team, or null when it is a plan. */
+function parseLeadAnswer(text: string): string | null {
+  const parsed = extractJsonSubstring(text);
+  if (parsed && typeof parsed === "object") {
+    const { answer } = parsed as Record<string, unknown>;
+    if (typeof answer === "string" && answer.trim()) return answer.trim();
+    const isTaskList = (value: unknown) =>
+      Array.isArray(value) && value.some((item) => item && typeof item === "object");
+    if ([parsed, ...Object.values(parsed)].some(isTaskList)) return null;
+  }
+  // Plain text, which may hold something that merely looks like JSON
+  return text.trim() || null;
 }
 
 /** What the user asked for after the goal. The audit must not undo it. */

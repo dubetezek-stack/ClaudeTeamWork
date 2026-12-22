@@ -764,7 +764,7 @@ async function main(): Promise<void> {
         {
           name: "app_team_message",
           description:
-            "Post user steering instructions to @lead, @all, or @<worker> on the shared Teamwork board.",
+            "Send a user message to the whole team (@team, which also continues a finished run), or to @lead, @verifier, @all workers, or one @<worker>.",
           inputSchema: {
             type: "object",
             properties: {
@@ -914,20 +914,7 @@ async function main(): Promise<void> {
 
         case "app_team_start": {
           const parsed = TeamStartInputSchema.parse(args);
-          const rawCfg = configStore.getRaw();
-          const res = teamworkEngine.startRun(parsed, {
-            workspacePath: rawCfg.workspacePath,
-            defaultModel: rawCfg.defaultModel,
-            leadModel: rawCfg.leadModel,
-            workerModel: rawCfg.workerModel,
-            verifierModel: rawCfg.verifierModel,
-            maxWorkers: rawCfg.maxWorkers,
-            permissionMode: rawCfg.permissionMode,
-            effort: rawCfg.effort,
-            economy: rawCfg.economy,
-            useNativeAgentTeams: rawCfg.useNativeAgentTeams,
-            anthropicApiKey: rawCfg.anthropicApiKey,
-          });
+          const res = teamworkEngine.startRun(parsed, configStore.getRaw());
           return formatAppToolResponse(res);
         }
 
@@ -945,12 +932,11 @@ async function main(): Promise<void> {
 
         case "app_team_message": {
           const parsed = TeamMessageInputSchema.parse(args);
-          const rawCfg = configStore.getRaw();
           const res = teamworkEngine.postUserMessage(
             parsed.runId,
             parsed.target,
             parsed.message,
-            rawCfg.anthropicApiKey
+            configStore.getRaw()
           );
           return formatAppToolResponse(res);
         }

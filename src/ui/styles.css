@@ -1487,177 +1487,75 @@ html[data-host="vscode"] .cc-brand {
 /* ==========================================================================
    5. TEAMWORK TAB — Parallel Claude Swarm Experience
    ========================================================================== */
-.cc-team-container {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
+.cc-team-view {
+  position: relative;
 }
 
-.cc-team-runs-bar {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  background: var(--cc-bg-secondary);
-  border-bottom: 1px solid var(--cc-border-primary);
-  flex-shrink: 0;
-  flex-wrap: wrap;
-}
-
-.cc-team-runs-select {
-  background: var(--cc-bg-primary);
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-sm);
-  padding: 4px 8px;
-  font-size: 12px;
-  max-width: 290px;
-  min-width: 140px;
-  flex: 1;
-}
-
-/* Launcher Card */
-.cc-launcher-card {
-  margin: 10px;
-  padding: 12px;
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-md);
-  background: var(--cc-bg-secondary);
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  overflow-y: auto;
+.cc-team-view .cc-code-topbar .cc-btn-xs {
   flex-shrink: 0;
 }
 
-.cc-launcher-card.is-hidden {
-  display: none;
-}
-
-.cc-launcher-title {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-weight: 650;
-  font-size: 13px;
-}
-
-.cc-launcher-textarea {
-  width: 100%;
-  min-height: 66px;
-  resize: vertical;
-  background: var(--cc-bg-primary);
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-sm);
-  padding: 8px 10px;
-  outline: none;
-}
-
-.cc-launcher-textarea:focus {
-  border-color: var(--cc-accent);
-}
-
-.cc-launcher-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
-  gap: 8px;
-}
-
-.cc-field {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
-}
-
-.cc-field label {
-  font-size: 11px;
-  font-weight: 600;
-  color: var(--cc-text-secondary);
-}
-
-.cc-select {
-  background: var(--cc-bg-primary);
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-xs);
-  padding: 5px 7px;
-  font-size: 11.5px;
-  outline: none;
-}
-
-.cc-select:focus {
-  border-color: var(--cc-accent);
-}
-
-.cc-launcher-footer {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-
-.cc-checkbox-label {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 11.5px;
-  color: var(--cc-text-secondary);
-  cursor: pointer;
-}
-
-/* Live Teamwork Workspace */
-.cc-team-workspace {
+/* Conversation on the left, details of the chosen agent on the right */
+.cc-team-body {
   flex: 1 1 auto;
   min-height: 0;
   display: flex;
-  flex-direction: column;
+  position: relative;
   overflow: hidden;
 }
 
-.cc-team-workspace.is-hidden {
-  display: none;
+.cc-team-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  position: relative;
 }
 
-.cc-team-status-strip {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
+/* Agents */
+.cc-team-head {
+  flex-shrink: 0;
   border-bottom: 1px solid var(--cc-border-secondary);
-  background: var(--cc-bg-primary);
-  flex-shrink: 0;
-  flex-wrap: wrap;
 }
 
-.cc-team-goal-summary {
-  font-size: 12px;
-  font-weight: 600;
+.cc-team-head.is-hidden,
+.cc-team-graph.is-hidden,
+.cc-team-target.is-hidden,
+.cc-team-options.is-hidden {
+  display: none;
+}
+
+.cc-team-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px 2px;
+}
+
+.cc-team-bar .cc-status-pill,
+.cc-team-bar .cc-btn-xs {
+  flex-shrink: 0;
+}
+
+.cc-team-bar .cc-usage-text {
+  flex: 1 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  max-width: 100%;
-  flex: 1;
 }
 
-/* Pipeline SVG Graph */
-.cc-pipeline-wrap {
-  padding: 6px 10px;
-  background: var(--cc-bg-secondary);
-  border-bottom: 1px solid var(--cc-border-primary);
-  flex-shrink: 0;
+.cc-team-graph {
+  padding: 2px 10px 6px;
   overflow-x: auto;
 }
 
 .cc-pipeline-svg {
   display: block;
   width: 100%;
-  min-width: 320px;
-  max-height: 155px;
   height: auto;
+  max-height: min(290px, 36vh);
+  margin: 0 auto;
 }
 
 .cc-edge-base {
@@ -1682,6 +1580,14 @@ html[data-host="vscode"] .cc-brand {
 
 .cc-node-group {
   cursor: pointer;
+}
+
+.cc-node-group:focus {
+  outline: none;
+}
+
+.cc-node-group.is-placeholder {
+  cursor: default;
 }
 
 .cc-node-box {
@@ -1709,146 +1615,276 @@ html[data-host="vscode"] .cc-brand {
   stroke: var(--cc-danger);
 }
 
-/* Sub-tabs for Narrow View + 2-Pane Split for Wide View */
-.cc-team-subtabs {
+.cc-node-group.is-selected .cc-node-box,
+.cc-node-group:focus-visible .cc-node-box {
+  fill: var(--cc-accent-soft);
+  stroke: var(--cc-accent);
+  stroke-width: 2.4;
+}
+
+/* Conversation */
+.cc-team-posts,
+.cc-team-live {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  gap: 10px;
+}
+
+/* Centers the welcome text, as on the Code tab */
+.cc-team-posts:has(> .cc-welcome) {
+  margin: auto 0;
+}
+
+.cc-team-live:empty {
+  display: none;
+}
+
+.cc-team-live {
   gap: 4px;
-  padding: 5px 10px;
-  border-bottom: 1px solid var(--cc-border-primary);
-  background: var(--cc-bg-primary);
-  flex-shrink: 0;
 }
 
-.cc-subtab-btn {
-  border: 1px solid transparent;
-  background: transparent;
-  color: var(--cc-text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
-  padding: 3px 9px;
-  border-radius: var(--cc-radius-xs);
-}
-
-.cc-subtab-btn.is-active {
-  background: var(--cc-accent-soft);
-  color: var(--cc-accent);
-  border-color: var(--cc-accent-border);
-}
-
-.cc-team-panes {
-  flex: 1 1 auto;
-  min-height: 0;
-  display: flex;
-  overflow: hidden;
-}
-
-.cc-roster-pane,
-.cc-board-pane {
-  flex: 1 1 50%;
-  min-width: 0;
-  min-height: 0;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.cc-roster-pane {
-  overflow-y: auto;
-  padding: 10px;
-  gap: 8px;
-}
-
-.cc-board-pane {
-  border-left: 1px solid var(--cc-border-primary);
-}
-
-@media (max-width: 819px) {
-  .cc-board-pane {
-    border-left: none;
-  }
-  .cc-team-panes[data-subtab="roster"] .cc-board-pane {
-    display: none;
-  }
-  .cc-team-panes[data-subtab="board"] .cc-roster-pane {
-    display: none;
-  }
-}
-
-@media (min-width: 820px) {
-  .cc-team-subtabs {
-    display: none;
-  }
-}
-
-/* Roster Member Cards */
-.cc-member-card {
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-md);
-  background: var(--cc-bg-secondary);
-  padding: 9px 11px;
-  display: flex;
-  flex-direction: column;
-  gap: 7px;
-  flex-shrink: 0;
-}
-
-.cc-member-card.is-working {
-  border-color: var(--cc-accent-border);
-  box-shadow: 0 0 0 1px var(--cc-accent-soft);
-}
-
-.cc-member-card.is-done {
+.cc-msg-assistant.is-ok {
   border-color: var(--cc-success-border);
 }
 
-.cc-member-card.is-error {
+.cc-msg-assistant.is-error {
   border-color: var(--cc-danger-border);
 }
 
-.cc-member-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
+.cc-team-role,
+.cc-team-agent {
+  border: none;
+  background: none;
+  padding: 0;
+  font-weight: 650;
+  color: var(--cc-accent);
 }
 
-.cc-member-id-group {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
+.cc-team-role {
+  font-size: 11px;
 }
 
-.cc-member-name {
+.cc-team-agent {
+  flex-shrink: 0;
+  max-width: 45%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--cc-font-mono);
-  font-weight: 700;
-  font-size: 12.5px;
+  font-size: 11.5px;
   color: var(--cc-text-primary);
 }
 
-.cc-role-badge {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--cc-bg-tertiary);
+.cc-team-role:hover,
+.cc-team-agent:hover {
+  text-decoration: underline;
+}
+
+.cc-team-tasks {
+  margin-top: 8px;
+  border-top: 1px solid var(--cc-border-secondary);
+}
+
+.cc-team-tasks .cc-team-section {
+  border-bottom: 1px solid var(--cc-border-secondary);
+}
+
+.cc-team-section > summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 0;
+  font-size: 12px;
+  color: var(--cc-text-secondary);
+  cursor: pointer;
+  list-style: none;
+}
+
+.cc-team-section > summary::-webkit-details-marker {
+  display: none;
+}
+
+.cc-team-section > summary::after {
+  content: "›";
+  margin-left: auto;
+  padding: 0 4px;
+  color: var(--cc-text-tertiary);
+  transition: transform 0.12s ease;
+}
+
+.cc-team-section[open] > summary::after {
+  transform: rotate(90deg);
+}
+
+.cc-team-section > .cc-md {
+  padding: 2px 0 8px;
+  font-size: 12px;
+}
+
+.cc-team-line {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cc-team-event {
+  padding: 0 12px;
+}
+
+/* The full text follows, so its first line would be there twice */
+.cc-team-event[open] .cc-team-line {
+  visibility: hidden;
+}
+
+.cc-team-event > .cc-md {
+  padding-left: 15px;
+}
+
+.cc-team-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--cc-text-tertiary);
+}
+
+.cc-team-event.is-done .cc-team-dot {
+  background: var(--cc-success);
+}
+
+.cc-team-event.is-error .cc-team-dot {
+  background: var(--cc-danger);
+}
+
+.cc-team-event.is-fix .cc-team-dot {
+  background: var(--cc-warning);
+}
+
+.cc-team-now {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 12px;
+  font-size: 12px;
   color: var(--cc-text-secondary);
 }
 
-.cc-role-badge.role-lead {
-  background: var(--cc-accent-soft);
+.cc-team-target {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 4px 5px;
+  font-size: 11.5px;
   color: var(--cc-accent);
 }
-.cc-role-badge.role-worker {
-  background: var(--cc-info-soft);
-  color: var(--cc-info);
+
+/* Agent details */
+.cc-agent-panel {
+  flex: 0 0 min(360px, 40%);
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-left: 1px solid var(--cc-border-primary);
+  background: var(--cc-bg-secondary);
 }
-.cc-role-badge.role-verifier {
-  background: var(--cc-purple-soft);
-  color: var(--cc-purple);
+
+.cc-agent-panel[hidden],
+.cc-agent-panel [hidden] {
+  display: none;
+}
+
+@media (max-width: 819px) {
+  .cc-agent-panel {
+    position: absolute;
+    inset: 0;
+    z-index: 30;
+    border-left: none;
+  }
+}
+
+.cc-agent-head,
+.cc-agent-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.cc-member-name {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--cc-font-mono);
+  font-weight: 700;
+  font-size: 12.5px;
+}
+
+.cc-agent-head .cc-status-pill {
+  flex-shrink: 0;
+}
+
+.cc-agent-head .cc-btn-xs {
+  margin-left: auto;
+}
+
+.cc-agent-actions .cc-btn-stop {
+  padding: 2px 8px;
+  font-size: 11px;
+}
+
+.cc-agent-info {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex-shrink: 0;
+  max-height: 45%;
+  overflow-y: auto;
+}
+
+.cc-member-task {
+  font-size: 12.5px;
+  font-weight: 550;
+}
+
+.cc-agent-row {
+  display: grid;
+  grid-template-columns: 46px minmax(0, 1fr);
+  gap: 8px;
+  font-size: 11.5px;
+  overflow-wrap: anywhere;
+}
+
+.cc-agent-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-agent-output {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: var(--cc-radius-sm);
+  background: var(--cc-bg-code);
+  font-family: var(--cc-font-mono);
+  font-size: 11px;
+  color: var(--cc-text-secondary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cc-owned-files {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
 }
 
 .cc-status-pill {
@@ -1867,144 +1903,78 @@ html[data-host="vscode"] .cc-brand {
   background: var(--cc-accent-soft);
   color: var(--cc-accent);
 }
+
 .cc-status-pill.status-done {
   background: var(--cc-success-soft);
   color: var(--cc-success);
 }
+
 .cc-status-pill.status-error {
   background: var(--cc-danger-soft);
   color: var(--cc-danger);
 }
 
-.cc-member-task {
-  font-size: 12px;
-  font-weight: 550;
-  color: var(--cc-text-primary);
+/* Team options, in the model menu */
+.cc-team-options {
+  flex-shrink: 0;
+  padding: 7px 10px;
+  border-top: 1px solid var(--cc-border-primary);
 }
 
-.cc-member-activity {
-  font-family: var(--cc-font-mono);
-  font-size: 11px;
+.cc-team-options > summary {
+  font-size: 11.5px;
   color: var(--cc-text-secondary);
-  background: var(--cc-bg-code);
-  padding: 4px 7px;
-  border-radius: 4px;
-  overflow-wrap: anywhere;
+  cursor: pointer;
 }
 
-.cc-owned-files {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  flex-wrap: wrap;
+.cc-team-options-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin: 8px 0;
 }
 
-.cc-member-actions {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-
-.cc-member-stream {
-  border-top: 1px solid var(--cc-border-secondary);
-  padding-top: 7px;
-  font-family: var(--cc-font-mono);
-  font-size: 11px;
-  color: var(--cc-text-secondary);
-  white-space: pre-wrap;
-  word-break: break-word;
-  max-height: 230px;
-  overflow-y: auto;
-}
-
-.cc-member-stream.is-hidden {
+.cc-model-popover.shows-team-options .cc-model-list {
   display: none;
 }
 
-/* Shared Team Board */
-.cc-board-feed {
-  flex: 1 1 auto;
-  min-height: 0;
+.cc-model-popover.shows-team-options {
   overflow-y: auto;
-  padding: 10px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
 }
 
-.cc-board-post {
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-sm);
-  background: var(--cc-bg-secondary);
-  padding: 8px 10px;
+.cc-field {
   display: flex;
   flex-direction: column;
-  gap: 5px;
+  gap: 3px;
 }
 
-.cc-board-post-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
-  flex-wrap: wrap;
+.cc-field label,
+.cc-team-options .cc-field > span {
   font-size: 11px;
-}
-
-.cc-board-route {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  font-family: var(--cc-font-mono);
-  font-weight: 650;
-}
-
-.cc-seq-tag {
-  color: var(--cc-accent);
-}
-
-.cc-kind-badge {
-  font-size: 10px;
-  font-weight: 700;
-  text-transform: uppercase;
-  padding: 1px 5px;
-  border-radius: 4px;
-  background: var(--cc-bg-tertiary);
+  font-weight: 600;
   color: var(--cc-text-secondary);
 }
 
-.cc-kind-badge.kind-brief {
-  background: var(--cc-info-soft);
-  color: var(--cc-info);
-}
-.cc-kind-badge.kind-progress {
-  background: var(--cc-accent-soft);
-  color: var(--cc-accent);
-}
-.cc-kind-badge.kind-done {
-  background: var(--cc-success-soft);
-  color: var(--cc-success);
-}
-.cc-kind-badge.kind-verify {
-  background: var(--cc-purple-soft);
-  color: var(--cc-purple);
-}
-.cc-kind-badge.kind-error {
-  background: var(--cc-danger-soft);
-  color: var(--cc-danger);
+.cc-select {
+  background: var(--cc-bg-primary);
+  border: 1px solid var(--cc-border-primary);
+  border-radius: var(--cc-radius-xs);
+  padding: 5px 7px;
+  font-size: 11.5px;
+  outline: none;
 }
 
-.cc-board-composer {
-  border-top: 1px solid var(--cc-border-primary);
-  background: var(--cc-bg-secondary);
-  padding: 7px 9px;
-  display: flex;
+.cc-select:focus {
+  border-color: var(--cc-accent);
+}
+
+.cc-checkbox-label {
+  display: inline-flex;
   align-items: center;
   gap: 6px;
-  flex-wrap: wrap;
-  flex-shrink: 0;
+  font-size: 11.5px;
+  color: var(--cc-text-secondary);
+  cursor: pointer;
 }
 
 /* ==========================================================================

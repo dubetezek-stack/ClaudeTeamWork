@@ -6,7 +6,9 @@ A team of Claude agents inside the editor. A lead plans the work, workers build 
 
 1. Open your project folder.
 2. Click the **Claude Teamwork** icon in the left bar.
-3. Describe the goal and start the run.
+3. In the **Teamwork** tab, write the goal and send it.
+
+The plan, each agent's result and the final check appear as one conversation. Click an agent in the graph to see its details, stop it, or write only to it. Write again when the team finishes, and it continues from there.
 
 ## Past conversations
 
@@ -14,7 +16,7 @@ A team of Claude agents inside the editor. A lead plans the work, workers build 
 
 ## Input box
 
-In the **Code** tab you can paste, drop, or attach images, PDFs, and text files. The limits are 10 files per message: images up to 5 MB, PDFs up to 20 MB, text files up to 512 KB, and 25 MB in total. The Teamwork goal is text only.
+In the **Code** tab you can paste, drop, or attach images, PDFs, and text files. The limits are 10 files per message: images up to 5 MB, PDFs up to 20 MB, text files up to 512 KB, and 25 MB in total. The **Teamwork** tab takes only text.
 
 Type `@` to mention a file and `/` for commands. Press `Shift+Tab` to change the permission mode.
 
@@ -24,6 +26,7 @@ Click the model name to open the menu.
 
 - **Effort** sets how much Claude thinks, from Low to Max. Higher effort spends more tokens.
 - **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. Picking a model by hand turns the mode off.
+- **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
 - **Plan limits** (`5h` and `7d`) appear at the top after the first message and show how much of your plan is used.
 

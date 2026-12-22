@@ -1,0 +1,356 @@
+/**
+ * The two pieces of the Teamwork tab next to its input: the conversation, which
+ * turns the team's board into messages like those of the Code tab, and the
+ * panel with the details of one agent.
+ */
+import { classifyMemberStatus } from "./graph";
+import { createFileLinkButton, renderMarkdown, type MarkdownRenderCallbacks } from "./markdown";
+import type { TeamBoardPost, TeamMember, TeamRunSummary } from "./types";
+import { describeUsage, sumUsage, usageTooltip } from "./usage-view";
+
+export interface TeamConversationOptions {
+  markdown: () => MarkdownRenderCallbacks;
+  onOpenAgent: (name: string) => void;
+  onCopy: (text: string) => void;
+  buildErrorCard: (text: string) => HTMLElement;
+}
+
+const PLAN_POST = /^@all Plan ready \(\d+ workers\): ([^]*)\nVerification criteria: ([^]*)$/;
+const BRIEF_POST = /^@\S+ \[(.*)\]\n(.*)\n\n([^]*)$/;
+const QUEUED_POST = /^@user Message queued\./;
+
+export class TeamConversation {
+  public readonly element = make("div", "cc-chat-stream");
+
+  /** Posts never change, so each is drawn once: open sections and selected text survive updates. */
+  private readonly postsEl = make("div", "cc-team-posts");
+  private readonly liveEl = make("div", "cc-team-live");
+  private lastSeq = 0;
+  private lastKind = "";
+  private liveSignature = "";
+  /** Task list of the latest plan; the briefs that follow it go inside. */
+  private tasksEl: HTMLElement | null = null;
+  private queued: { el: HTMLElement; names: string[] } | null = null;
+
+  constructor(private readonly options: TeamConversationOptions) {
+    this.element.append(this.postsEl, this.liveEl);
+  }
+
+  public clear(): void {
+    this.postsEl.textContent = "";
+    this.liveEl.textContent = "";
+    this.lastSeq = 0;
+    this.liveSignature = "";
+    this.tasksEl = null;
+    this.queued = null;
+  }
+
+  /** Shows something other than a run, such as the welcome text. */
+  public showEmpty(content: HTMLElement): void {
+    this.clear();
+    this.postsEl.appendChild(content);
+  }
+
+  public update(
+    members: TeamMember[],
+    posts: Iterable<TeamBoardPost>,
+    active: boolean,
+    /** Why the finished run is not a success. */
+    problem: string | undefined,
+    forceScroll: boolean
+  ): void {
+    const box = this.element;
+    const follow = forceScroll || box.scrollHeight - box.scrollTop - box.clientHeight < 90;
+
+    const fresh = [...posts].filter((p) => p.seq > this.lastSeq).sort((a, b) => a.seq - b.seq);
+    for (const post of fresh) {
+      this.lastKind = post.kind;
+      if (this.lastSeq === 0) this.postsEl.textContent = "";
+      this.lastSeq = post.seq;
+      this.addPost(post);
+    }
+    this.renderLive(members, active, this.lastKind === "error" ? undefined : problem);
+
+    if (follow) box.scrollTop = box.scrollHeight;
+  }
+
+  private addPost(post: TeamBoardPost): void {
+    const from = bare(post.from);
+    const to = bare(post.to);
+
+    if (QUEUED_POST.test(post.text)) {
+      this.addQueued(from);
+      return;
+    }
+    this.queued = null;
+
+    if (from === "user") {
+      if (post.kind === "brief") this.addUserMessage(post, to);
+      else this.add(make("div", "cc-meta-footer", withoutHandle(post.text)));
+      return;
+    }
+
+    const plan = from === "lead" ? PLAN_POST.exec(post.text) : null;
+    if (plan) {
+      this.addPlan(post, plan[1], plan[2]);
+      return;
+    }
+    const brief = from === "lead" && post.kind === "brief" ? BRIEF_POST.exec(post.text) : null;
+    if (brief && this.tasksEl) {
+      this.addTask(to, brief[1], brief[2], brief[3]);
+      return;
+    }
+
+    const text = withoutHandle(post.text);
+    if (from === "lead") {
+      if (post.kind === "error") this.add(this.options.buildErrorCard(text));
+      else this.addMessage(post, "@lead", text);
+    } else if (from === "verifier" && (to === "all" || to === "user")) {
+      const passed = /^\s*\[verified\]/i.test(text);
+      const label = passed ? "@verifier · Checked ✓" : post.kind === "error" ? "@verifier · Problems found" : "@verifier";
+      this.addMessage(post, label, withoutTag(text), post.kind === "error" ? "is-error" : passed ? "is-ok" : "");
+    } else if (from === "verifier") {
+      this.addEvent("verifier", "is-fix", `asked @${to} for a fix`, withoutTag(text));
+    } else {
+      const state = post.kind === "error" ? "is-error" : post.kind === "done" ? "is-done" : "";
+      const body = withoutTag(text);
+      // Replies to the user and failures are worth reading without a click
+      this.addEvent(from, state, firstLine(body), body, to !== "verifier" || post.kind === "error");
+    }
+  }
+
+  private add(node: HTMLElement): void {
+    this.postsEl.appendChild(node);
+  }
+
+  private addUserMessage(post: TeamBoardPost, to: string): void {
+    const bubble = make("div", "cc-msg-user");
+    if (to !== "team" && post.seq > 1) {
+      bubble.appendChild(make("div", "cc-msg-user-meta", to === "all" ? "To all workers" : `To @${to}`));
+    }
+    const text = post.seq === 1 ? post.text.replace(/^@lead Goal: /, "") : withoutHandle(post.text);
+    bubble.appendChild(document.createTextNode(text));
+    this.add(bubble);
+  }
+
+  private addMessage(post: TeamBoardPost, label: string, text: string, state = ""): HTMLElement {
+    const card = make("div", `cc-msg-assistant ${state}`.trim());
+    const head = make("div", "cc-msg-assistant-head");
+    const role = button("cc-team-role", label, () => this.options.onOpenAgent(bare(post.from)));
+    role.title = "Show this agent";
+    head.append(role, button("cc-btn-xs", "Copy", () => this.options.onCopy(text)));
+    card.append(head, renderMarkdown(text, this.options.markdown()));
+    this.add(card);
+    return card;
+  }
+
+  private addPlan(post: TeamBoardPost, summary: string, criteria: string): void {
+    const card = this.addMessage(post, "@lead · Plan", summary);
+    this.tasksEl = make("div", "cc-team-tasks");
+    const check = this.section("How it will be checked", criteria);
+    check.classList.add("cc-team-check");
+    card.append(this.tasksEl, check);
+  }
+
+  private addTask(name: string, title: string, files: string, instructions: string): void {
+    const task = this.section("", `${files}\n\n${instructions}`);
+    task.querySelector("summary")!.append(this.agentLink(name), make("span", "cc-team-line", title));
+    this.tasksEl!.appendChild(task);
+  }
+
+  private addEvent(name: string, state: string, line: string, body: string, open = false): void {
+    const event = this.section("", body);
+    event.classList.add("cc-team-event");
+    if (state) event.classList.add(state);
+    event.open = open;
+    event
+      .querySelector("summary")!
+      .append(make("span", "cc-team-dot"), this.agentLink(name), make("span", "cc-team-line", line));
+    this.add(event);
+  }
+
+  /** Several agents usually queue the same message, so they share one line. */
+  private addQueued(name: string): void {
+    if (!this.queued) {
+      this.queued = { el: make("div", "cc-meta-footer"), names: [] };
+      this.add(this.queued.el);
+    }
+    this.queued.names.push(`@${name}`);
+    this.queued.el.textContent = `${this.queued.names.join(", ")} will read it after the current step`;
+  }
+
+  private section(title: string, body: string): HTMLDetailsElement {
+    const details = document.createElement("details");
+    details.className = "cc-team-section";
+    const summary = document.createElement("summary");
+    summary.textContent = title;
+    details.append(summary, renderMarkdown(body, this.options.markdown()));
+    return details;
+  }
+
+  private agentLink(name: string): HTMLElement {
+    const link = button("cc-team-agent", `@${name}`, () => this.options.onOpenAgent(name));
+    link.title = "Show this agent";
+    return link;
+  }
+
+  /** What each agent is doing now, or a problem that the last message does not tell. */
+  private renderLive(members: TeamMember[], active: boolean, problem?: string): void {
+    const working = active ? members.filter((m) => classifyMemberStatus(m.status) === "working") : [];
+    const signature = JSON.stringify([active, problem, working.map((m) => [m.name, m.currentActivity])]);
+    if (signature === this.liveSignature) return;
+    this.liveSignature = signature;
+
+    this.liveEl.textContent = "";
+    for (const m of working) {
+      const row = make("div", "cc-team-now");
+      row.append(
+        make("span", "cc-status-dot working"),
+        this.agentLink(bare(m.name)),
+        make("span", "cc-team-line", m.currentActivity || "Working…")
+      );
+      this.liveEl.appendChild(row);
+    }
+    if (!active && problem) {
+      const card = make("div", "cc-error-card");
+      card.append(make("div", "cc-error-card-title", "Not everything worked"), make("div", "", problem));
+      this.liveEl.appendChild(card);
+    }
+    if (active && working.length === 0) {
+      this.liveEl.appendChild(make("div", "cc-meta-footer", "Starting the next agent…"));
+    }
+  }
+}
+
+export interface AgentPanelOptions {
+  onMessage: (name: string) => void;
+  onStop: (name: string) => void;
+  onOpenFile: (path: string) => void;
+  onClose: () => void;
+}
+
+export class AgentPanel {
+  public readonly element = make("aside", "cc-agent-panel");
+
+  private readonly nameEl = make("span", "cc-member-name");
+  private readonly statusEl = make("span", "cc-status-pill");
+  private readonly infoEl = make("div", "cc-agent-info");
+  private readonly outputEl = make("div", "cc-agent-output");
+  private readonly stopBtn: HTMLButtonElement;
+  private current: string | null = null;
+  private signature = "";
+
+  constructor(private readonly options: AgentPanelOptions) {
+    this.element.hidden = true;
+    this.element.setAttribute("aria-label", "Agent details");
+
+    const close = button("cc-btn-xs", "✕", () => this.options.onClose());
+    close.setAttribute("aria-label", "Close agent details");
+    const head = make("div", "cc-agent-head");
+    head.append(this.nameEl, this.statusEl, close);
+
+    const act = (run: (name: string) => void) => () => {
+      if (this.current) run(this.current);
+    };
+    this.stopBtn = button("cc-btn-stop", "■ Stop", act(this.options.onStop));
+    const actions = make("div", "cc-agent-actions");
+    actions.append(button("cc-btn-xs", "Message this agent", act(this.options.onMessage)), this.stopBtn);
+
+    this.element.append(head, actions, this.infoEl, make("div", "cc-agent-label", "Live output"), this.outputEl);
+    this.element.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") this.options.onClose();
+    });
+  }
+
+  /** Shows the agent, or hides the panel when it is not in the team. */
+  public show(member: TeamMember | undefined): void {
+    this.element.hidden = !member;
+    const changed = this.current !== (member?.name ?? null);
+    this.current = member?.name ?? null;
+    if (!member) return;
+
+    const signature = JSON.stringify(member);
+    if (!changed && signature === this.signature) return;
+    this.signature = signature;
+
+    const state = classifyMemberStatus(member.status);
+    this.nameEl.textContent = `@${bare(member.name)}`;
+    this.nameEl.title = this.nameEl.textContent;
+    this.statusEl.className = `cc-status-pill status-${state}`;
+    this.statusEl.textContent = member.status;
+    this.stopBtn.hidden = state !== "working";
+
+    this.infoEl.textContent = "";
+    if (member.taskTitle) this.infoEl.appendChild(make("div", "cc-member-task", member.taskTitle));
+    const effort = member.effort && member.effort !== "default" ? ` · ${member.effort} effort` : "";
+    this.addInfo("Model", make("span", "", `${member.model}${effort}`));
+    if (member.ownedFiles.length > 0) {
+      const files = make("div", "cc-owned-files");
+      files.append(...member.ownedFiles.map((f) => createFileLinkButton(f, this.options.onOpenFile)));
+      this.addInfo("Files", files);
+    }
+    if (member.currentActivity) this.addInfo("Now", make("span", "", member.currentActivity));
+    const spent = describeUsage(member.usage, member.costUsd);
+    if (spent) {
+      const value = make("span", "", spent);
+      value.title = usageTooltip(member.usage);
+      this.addInfo("Spent", value);
+    }
+
+    const out = this.outputEl;
+    const follow = changed || out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+    const text = (member.outputText || member.summary || "").trim() || "Nothing yet.";
+    if (out.textContent !== text) out.textContent = text;
+    if (follow) out.scrollTop = out.scrollHeight;
+  }
+
+  private addInfo(label: string, value: HTMLElement): void {
+    const row = make("div", "cc-agent-row");
+    row.append(make("span", "cc-agent-label", label), value);
+    this.infoEl.appendChild(row);
+  }
+}
+
+/** Everything the run spent, with the workers of earlier requests. */
+export function teamSpending(run: TeamRunSummary, members: TeamMember[]) {
+  return {
+    usage: sumUsage([run.pastUsage, ...members.map((m) => m.usage)]),
+    costUsd: members.reduce((sum, m) => sum + (m.costUsd ?? 0), run.pastCostUsd ?? 0),
+  };
+}
+
+function make(tag: string, className: string, text?: string): HTMLElement {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined) node.textContent = text;
+  return node;
+}
+
+function button(className: string, text: string, onClick: () => void): HTMLButtonElement {
+  const node = make("button", className, text) as HTMLButtonElement;
+  node.type = "button";
+  node.addEventListener("click", (ev) => {
+    // Inside a <summary>, the click must not also open the section
+    ev.preventDefault();
+    onClick();
+  });
+  return node;
+}
+
+function bare(name: string): string {
+  return name.replace(/^@+/, "");
+}
+
+/** Board texts start with the handle of whom they are for. */
+function withoutHandle(text: string): string {
+  return text.replace(/^@[\w-]+\s+/, "");
+}
+
+function withoutTag(text: string): string {
+  return text.replace(/^(?:\s*\[(?:done|verified|failed|fix requested|(?:fix|issues?)\s*:[^\]]*)\])+\s*/i, "");
+}
+
+function firstLine(text: string): string {
+  const line = text.split("\n").find((l) => l.trim()) ?? "Finished";
+  return line.replace(/[`*#]/g, "").trim();
+}

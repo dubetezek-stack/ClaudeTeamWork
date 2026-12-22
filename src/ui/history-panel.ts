@@ -33,7 +33,8 @@ export interface HistoryPanelOptions {
   loadNative: (query: string) => Promise<NativeHistoryEntry[]>;
   onOpenPanel: (sessionId: string) => void;
   onOpenNative: (claudeSessionId: string) => Promise<void>;
-  onDelete: (sessionId: string) => void;
+  /** Without it, the rows cannot be removed. */
+  onDelete?: (sessionId: string) => void;
   onNew: () => void;
   /** Called after every transition from open to closed, whatever caused it */
   onClose?: () => void;
@@ -391,7 +392,7 @@ export class HistoryPanel {
       if (ev.detail === 2) return;
       this.clearConfirm();
       this.render();
-      this.options.onDelete(panel.id);
+      this.options.onDelete?.(panel.id);
       return;
     }
 
@@ -676,10 +677,11 @@ export class HistoryPanel {
     setText(view.branchText, native?.gitBranch ?? "");
     view.branch.hidden = !native?.gitBranch;
 
+    const removable = panel !== null && this.options.onDelete !== undefined;
     const confirming = panel !== null && panel.id === this.confirmId;
-    view.root.classList.toggle("is-removable", panel !== null);
+    view.root.classList.toggle("is-removable", removable);
     view.root.classList.toggle("is-confirming", confirming);
-    view.deleteBtn.hidden = panel === null;
+    view.deleteBtn.hidden = !removable;
     view.deleteIcon.style.display = confirming ? "none" : "";
     view.deleteText.hidden = !confirming;
     setAttr(

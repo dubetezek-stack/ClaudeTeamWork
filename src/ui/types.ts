@@ -5,7 +5,6 @@
 
 export type PermissionMode = "plan" | "edit" | "full";
 export type ActiveTab = "code" | "teamwork" | "settings";
-export type TeamSubTab = "roster" | "board";
 
 export interface CliInstallCommands {
   mac: string;
@@ -141,6 +140,8 @@ export interface TeamRunSummary {
   error?: string;
   createdAt?: string | number;
   updatedAt?: string | number;
+  pastUsage?: TokenUsage;
+  pastCostUsd?: number;
 }
 
 export interface TeamMember {
@@ -311,6 +312,8 @@ export function normalizeTeamRunSummary(raw: unknown): TeamRunSummary {
       typeof r.verificationCriteria === "string" ? r.verificationCriteria : undefined,
     fixRound: typeof r.fixRound === "number" ? r.fixRound : undefined,
     error: typeof r.error === "string" ? r.error : undefined,
+    pastUsage: normalizeUsage(r.pastUsage),
+    pastCostUsd: typeof r.pastCostUsd === "number" ? r.pastCostUsd : undefined,
     createdAt:
       typeof r.createdAt === "string" || typeof r.createdAt === "number"
         ? r.createdAt

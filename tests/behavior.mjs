@@ -81,18 +81,16 @@ function start(name, scenario, options = {}) {
     JSON.stringify({ lead: [{ text: PLAN }], ...scenario })
   );
   const engine = new TeamworkEngine(path.join(ws, "data"));
-  const { runId } = engine.startRun(
-    { goal: "goal", workspacePath: ws, maxWorkers: 2 },
-    {
-      workspacePath: ws, defaultModel: "default", leadModel: "", workerModel: "",
-      verifierModel: "", maxWorkers: 2, permissionMode: "edit", useNativeAgentTeams: false,
-      ...options,
-    }
-  );
+  const defaults = {
+    workspacePath: ws, defaultModel: "default", leadModel: "", workerModel: "",
+    verifierModel: "", maxWorkers: 2, permissionMode: "edit", useNativeAgentTeams: false,
+    ...options,
+  };
+  const { runId } = engine.startRun({ goal: "goal", workspacePath: ws, maxWorkers: 2 }, defaults);
   const run = {
     poll: () => engine.pollRun(runId),
     member: (m) => run.poll().members.find((x) => x.name === m),
-    say: (to, msg) => engine.postUserMessage(runId, to, msg),
+    say: (to, msg, changed) => engine.postUserMessage(runId, to, msg, { ...defaults, ...changed }),
     stop: (m) => engine.stopRun(runId, m),
     calls: (role) => {
       const f = path.join(ws, "calls.jsonl");
@@ -234,6 +232,62 @@ const tests = {
     r.say("w1", "one more change");
     assert.equal((await r.finish()).status, "done");
     assert.equal(r.calls("verifier").length, 2);
+  },
+  async "a message to the team on a finished run starts a new round with the current settings"() {
+    const next = JSON.parse(PLAN);
+    next.workers = [{ ...next.workers[0], name: "w3", taskTitle: "w3" }];
+    const r = start("round", {
+      lead: [{ text: PLAN }, { text: JSON.stringify(next) }],
+      w2: [{ text: "[done] made the red button" }],
+    });
+    await r.finish();
+    r.say("@team", "now make it blue", { defaultModel: "opus", permissionMode: "plan" });
+    assert.equal(r.poll().run.status, "planning");
+    const run = await r.finish();
+    assert.equal(run.status, "done");
+    const [, lead] = r.calls("lead");
+    assert.equal(lead.resume, "s-lead");
+    assert.match(lead.prompt, /now make it blue[^]*made the red button/);
+    assert.deepEqual(r.poll().members.map((m) => m.name), ["lead", "w3", "verifier"]);
+    assert.match(r.calls("w3")[0].prompt, /now make it blue/);
+    assert.equal(flag(r.calls("w3")[0], "--model"), "opus");
+    assert.ok(!flag(r.calls("w3")[0], "--allowedTools").includes("Edit"));
+    assert.match(r.calls("verifier")[1].prompt, /Goal: now make it blue/);
+    // The workers that left still count in the total
+    assert.equal(run.pastCostUsd, 1);
+    assert.equal(run.pastUsage.output, 4);
+  },
+  async "a follow-up that only needs an answer changes nothing else"() {
+    for (const [name, text] of [["json", '{"answer": "It is red."}'], ["prose", "It is red. See [1]."]]) {
+      const r = start(`answer-${name}`, { lead: [{ text: PLAN }, { text }], w1: [{ exit: 1, stderr: "disk full" }] });
+      const before = await r.finish();
+      assert.equal(before.status, "error");
+      r.say("team", "what color is it?");
+      const run = await r.finish();
+      assert.equal(run.status, "error");
+      assert.equal(run.error, before.error);
+      assert.equal(r.poll().members.length, 4);
+      const last = r.poll().board.at(-1);
+      assert.equal(last.from, "lead");
+      assert.match(last.text, /^@user It is red\./);
+      assert.equal(r.calls().length, 5);
+    }
+  },
+  async "a message to the team while it works reaches the workers, and a stopped run can continue"() {
+    const r = start("team", { w1: [{ delay: 400 }, {}, { delay: 3000 }, {}], w2: [{ delay: 400 }, {}] });
+    await r.until(() => r.calls("w1").length + r.calls("w2").length === 2, "workers to start");
+    r.say("team", "hurry");
+    assert.equal((await r.finish()).status, "done");
+    assert.match(r.calls("w1")[1].prompt, /hurry/);
+    assert.equal(r.calls("lead").length, 1);
+
+    r.say("team", "more");
+    await r.until(() => r.calls("w1").length === 3, "the second round");
+    r.stop();
+    assert.throws(() => r.say("team", "again"), /still stopping/);
+    await r.until(() => { try { return r.say("team", "again"); } catch { return false; } }, "the stop");
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.calls("lead").length, 3);
   },
   async "an unknown recipient is rejected"() {
     const r = start("unknown", {});

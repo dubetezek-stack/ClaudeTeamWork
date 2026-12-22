@@ -20,6 +20,8 @@ export interface ComposerPayload {
 
 export interface ComposerOptions {
   placeholder: string;
+  /** False where the receiver only takes text. */
+  attachments?: boolean;
   slashCommands: SlashCommandDef[];
   /** Resolves false (or rejects) when the message was not accepted, so it returns to the box. */
   onSend: (payload: ComposerPayload) => Promise<boolean>;
@@ -133,7 +135,8 @@ export class Composer {
     const slashBtn = iconButton("cc-cmp-tool", "slash", "Commands (/)");
     const mentionBtn = iconButton("cc-cmp-tool", "at", "Mention a file (@)");
     const tools = div("cc-cmp-tools");
-    tools.append(attachBtn, slashBtn, mentionBtn);
+    if (this.takesFiles) tools.append(attachBtn);
+    tools.append(slashBtn, mentionBtn);
 
     this.controlsSlot = div("cc-cmp-controls");
     this.statusEl = div("cc-cmp-status");
@@ -204,6 +207,10 @@ export class Composer {
     this.replaceText(text);
   }
 
+  public setPlaceholder(text: string): void {
+    this.textarea.placeholder = text;
+  }
+
   public focus(): void {
     this.textarea.focus();
   }
@@ -229,6 +236,10 @@ export class Composer {
 
   /** Reads the files and adds them as chips. Problems are reported with onToast. */
   public async addFiles(files: Iterable<File>): Promise<void> {
+    if (!this.takesFiles) {
+      this.options.onToast("The team only takes text. Mention project files with @.");
+      return;
+    }
     const accepted: { chip: Chip; file: File }[] = [];
     for (const file of files) {
       if (this.chips.length >= MAX_ATTACHMENTS) {
@@ -269,6 +280,10 @@ export class Composer {
   /* ------------------------------------------------------------------------
      Sending
      ------------------------------------------------------------------------ */
+
+  private get takesFiles(): boolean {
+    return this.options.attachments !== false;
+  }
 
   private isEmpty(): boolean {
     return this.textarea.value.trim() === "" && this.chips.length === 0;
