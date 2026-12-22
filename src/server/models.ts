@@ -6,7 +6,8 @@ import { locateClaudeBinary, resolveWindowsCmdJsEntrypoint } from "./platform";
 import type { DiscoveredModel, ModelFamily, ModelSource } from "./types";
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
-const BASELINE_CUTOFF_MS = Date.parse("2026-03-15T00:00:00Z");
+const NEW_BADGE_MS = 45 * 24 * 60 * 60 * 1000;
+const VERSIONS_PER_TIER = 3;
 
 export const EVERGREEN_ALIASES: DiscoveredModel[] = [
   {
@@ -95,7 +96,6 @@ export const BASELINE_MODELS: DiscoveredModel[] = [
   },
 ];
 
-const BASELINE_IDS = new Set<string>(BASELINE_MODELS.map((m) => m.id));
 const ALIAS_IDS = new Set<string>(EVERGREEN_ALIASES.map((m) => m.id));
 
 const NON_MODEL_WORDS = new Set<string>([
@@ -202,28 +202,104 @@ function computeVersionScore(modelId: string): number {
   return 0;
 }
 
+interface ModelVersion {
+  tier: string;
+  major: number;
+  minor: number;
+  /** Release date as YYYYMMDD when the ID is a dated snapshot. */
+  snapshot?: string;
+}
+
+function parseModelVersion(modelId: string): ModelVersion | null {
+  const id = modelId.toLowerCase();
+  const modern = id.match(/^claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?:-(\d{8}|latest))?$/);
+  const legacy = id.match(/^claude-(\d{1,2})(?:-(\d{1,2}))?-([a-z]+)(?:-(\d{8}|latest))?$/);
+  if (!modern && !legacy) return null;
+  const [tier, major, minor, suffix] = modern
+    ? [modern[1], modern[2], modern[3], modern[4]]
+    : [legacy![3], legacy![1], legacy![2], legacy![4]];
+  return {
+    tier,
+    major: parseInt(major, 10),
+    minor: minor ? parseInt(minor, 10) : 0,
+    snapshot: suffix && suffix !== "latest" ? suffix : undefined,
+  };
+}
+
+/** Uses the known release date, or the date inside a snapshot ID such as `-20261115`. */
+function releaseTime(modelId: string, createdAt?: string): number | null {
+  const known = createdAt ? Date.parse(createdAt) : NaN;
+  if (!Number.isNaN(known)) return known;
+  const snap = parseModelVersion(modelId)?.snapshot;
+  if (!snap) return null;
+  const ts = Date.parse(`${snap.slice(0, 4)}-${snap.slice(4, 6)}-${snap.slice(6, 8)}T00:00:00Z`);
+  return Number.isNaN(ts) ? null : ts;
+}
+
 /**
- * Determines if a model should show the `NEW` badge (newer than baseline 4.6 or created recently).
+ * Decides the `NEW` badge: released in the last 45 days or, when the release date is
+ * unknown, first seen on this computer in the last 45 days (after the initial sync).
  */
-export function isModelNew(modelId: string, createdAt?: string): boolean {
-  if (ALIAS_IDS.has(modelId) || BASELINE_IDS.has(modelId)) {
-    return false;
-  }
-  if (createdAt) {
-    const ts = Date.parse(createdAt);
-    if (!Number.isNaN(ts)) {
-      const ninetyDaysAgo = Date.now() - 90 * 24 * 60 * 60 * 1000;
-      if (ts > BASELINE_CUTOFF_MS || ts > ninetyDaysAgo) {
-        return true;
-      }
+export function isModelNew(
+  modelId: string,
+  createdAt?: string,
+  firstSeenAt?: string,
+  now = Date.now()
+): boolean {
+  const since = releaseTime(modelId, createdAt) ?? (firstSeenAt ? Date.parse(firstSeenAt) : NaN);
+  return !Number.isNaN(since) && now - since < NEW_BADGE_MS;
+}
+
+/**
+ * Reduces everything discovered to what is worth choosing from: one entry per version,
+ * the latest versions of each tier, and nothing older than the previous generation.
+ * `keepIds` (custom models and models selected in the settings) are always kept.
+ */
+export function selectRelevantModels(
+  models: DiscoveredModel[],
+  keepIds: ReadonlySet<string>
+): DiscoveredModel[] {
+  const byVersion = new Map<string, { version: ModelVersion; model: DiscoveredModel }>();
+  for (const model of models) {
+    const version = parseModelVersion(model.id);
+    if (!version) continue;
+    const key = `${version.tier}-${version.major}-${version.minor}`;
+    const current = byVersion.get(key);
+    if (!current) {
+      byVersion.set(key, { version, model });
+      continue;
     }
+    // Prefer the undated ID, which is the shortest, and keep any release date we know.
+    const [best, other] =
+      model.id.length < current.model.id.length
+        ? [{ version, model }, current]
+        : [current, { version, model }];
+    byVersion.set(key, {
+      version: best.version,
+      model: {
+        ...best.model,
+        createdAt: best.model.createdAt ?? other.model.createdAt,
+        description: best.model.description ?? other.model.description,
+      },
+    });
   }
-  // Version >= 4.7 or >= 5.0 is newer than static 4.6 baseline
-  const score = computeVersionScore(modelId);
-  if (score >= 40700) {
-    return true;
+
+  const versions = [...byVersion.values()].sort(
+    (a, b) => b.version.major - a.version.major || b.version.minor - a.version.minor
+  );
+  const newestMajor = versions[0]?.version.major ?? 0;
+  const perTier = new Map<string, number>();
+  const selected = new Map<string, DiscoveredModel>();
+  for (const { version, model } of versions) {
+    const count = perTier.get(version.tier) ?? 0;
+    if (version.major < newestMajor - 1 || count >= VERSIONS_PER_TIER) continue;
+    perTier.set(version.tier, count + 1);
+    selected.set(model.id, model);
   }
-  return false;
+  for (const model of models) {
+    if (keepIds.has(model.id) && !selected.has(model.id)) selected.set(model.id, model);
+  }
+  return [...selected.values()];
 }
 
 /**
@@ -424,7 +500,6 @@ export function discoverLocalCliModels(): {
     label: formatModelLabel(id),
     family: inferModelFamily(id),
     source: "cli" as const,
-    isNew: isModelNew(id),
   }));
 
   return { models, checked };
@@ -524,7 +599,6 @@ export async function fetchAnthropicApiModels(
       family: inferModelFamily(id),
       source: "api",
       createdAt,
-      isNew: isModelNew(id, createdAt),
     });
   }
   return results;
@@ -572,7 +646,6 @@ export async function fetchPublicCatalogModels(): Promise<DiscoveredModel[]> {
       source: "catalog",
       description,
       createdAt,
-      isNew: isModelNew(canonicalId, createdAt),
     });
   }
 
@@ -583,6 +656,8 @@ interface ModelsCacheFile {
   lastModelsSync: string | null;
   sourcesChecked: string[];
   remoteModels: DiscoveredModel[];
+  /** When each model was first seen here; `null` for models known since the first sync. */
+  firstSeen: Record<string, string | null>;
 }
 
 const SOURCE_PRIORITY: Record<ModelSource, number> = {
@@ -600,6 +675,7 @@ export class ModelDiscoveryEngine {
     lastModelsSync: null,
     sourcesChecked: [],
     remoteModels: [],
+    firstSeen: {},
   };
   private refreshInFlight: Promise<{
     models: DiscoveredModel[];
@@ -625,6 +701,8 @@ export class ModelDiscoveryEngine {
             ? parsed.sourcesChecked.filter((x): x is string => typeof x === "string")
             : [],
           remoteModels: Array.isArray(parsed.remoteModels) ? parsed.remoteModels : [],
+          firstSeen:
+            parsed.firstSeen && typeof parsed.firstSeen === "object" ? parsed.firstSeen : {},
         };
       }
     } catch {
@@ -664,9 +742,17 @@ export class ModelDiscoveryEngine {
    * Combines Evergreen Aliases + Custom Models + Local CLI/Config Introspection +
    * Cached Remote API/Catalog Models + Safe Offline Baseline.
    */
-  public getModels(customModelIds: string[] = []): DiscoveredModel[] {
+  public getModels(
+    customModelIds: string[] = [],
+    selectedModelIds: string[] = []
+  ): DiscoveredModel[] {
     const { models: cliModels } = discoverLocalCliModels();
-    return this.mergeAllModels(customModelIds, cliModels, this.cache.remoteModels);
+    return this.mergeAllModels(
+      customModelIds,
+      selectedModelIds,
+      cliModels,
+      this.cache.remoteModels
+    );
   }
 
   /**
@@ -674,7 +760,8 @@ export class ModelDiscoveryEngine {
    */
   public async refreshModels(
     customModelIds: string[] = [],
-    configuredApiKey?: string
+    configuredApiKey?: string,
+    selectedModelIds: string[] = []
   ): Promise<{
     models: DiscoveredModel[];
     lastModelsSync: string;
@@ -683,7 +770,7 @@ export class ModelDiscoveryEngine {
     if (this.refreshInFlight) {
       const res = await this.refreshInFlight;
       return {
-        models: this.getModels(customModelIds),
+        models: this.getModels(customModelIds, selectedModelIds),
         lastModelsSync: res.lastModelsSync,
         sourcesChecked: res.sourcesChecked,
       };
@@ -733,14 +820,26 @@ export class ModelDiscoveryEngine {
       const effectiveRemote =
         remoteCollected.length > 0 ? remoteCollected : this.cache.remoteModels;
 
+      const firstSync = Object.keys(this.cache.firstSeen).length === 0;
+      const firstSeen = { ...this.cache.firstSeen };
+      for (const m of [...cliModels, ...effectiveRemote]) {
+        if (!(m.id in firstSeen)) firstSeen[m.id] = firstSync ? null : nowIso;
+      }
+
       this.cache = {
         lastModelsSync: nowIso,
         sourcesChecked,
         remoteModels: effectiveRemote,
+        firstSeen,
       };
       this.saveCache();
 
-      const merged = this.mergeAllModels(customModelIds, cliModels, effectiveRemote);
+      const merged = this.mergeAllModels(
+        customModelIds,
+        selectedModelIds,
+        cliModels,
+        effectiveRemote
+      );
       return {
         models: merged,
         lastModelsSync: nowIso,
@@ -757,6 +856,7 @@ export class ModelDiscoveryEngine {
 
   private mergeAllModels(
     customModelIds: string[],
+    selectedModelIds: string[],
     cliModels: DiscoveredModel[],
     remoteModels: DiscoveredModel[]
   ): DiscoveredModel[] {
@@ -780,14 +880,12 @@ export class ModelDiscoveryEngine {
           id: key,
           createdAt: candidate.createdAt || existing.createdAt,
           description: candidate.description || existing.description,
-          isNew: Boolean(candidate.isNew || existing.isNew),
         });
       } else {
         map.set(key, {
           ...existing,
           createdAt: existing.createdAt || candidate.createdAt,
           description: existing.description || candidate.description,
-          isNew: Boolean(existing.isNew || candidate.isNew),
         });
       }
     };
@@ -806,11 +904,16 @@ export class ModelDiscoveryEngine {
         family: fam === "other" ? "custom" : fam,
         source: "custom",
         description: "User-added custom Claude model ID",
-        isNew: true,
       });
     }
 
-    const discovered = Array.from(map.values()).sort((a, b) => {
+    const keepIds = new Set([...customModelIds, ...selectedModelIds].map((id) => id.trim()));
+    const relevant = selectRelevantModels(Array.from(map.values()), keepIds).map((m) => ({
+      ...m,
+      isNew: isModelNew(m.id, m.createdAt, this.cache.firstSeen[m.id] ?? undefined),
+    }));
+
+    const discovered = relevant.sort((a, b) => {
       // Custom models float right to the top of versioned models
       if (a.source === "custom" && b.source !== "custom") return -1;
       if (b.source === "custom" && a.source !== "custom") return 1;

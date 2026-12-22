@@ -384,10 +384,17 @@ async function main(): Promise<void> {
     () => configStore.getRaw().anthropicApiKey
   );
 
+  const selectedModels = (cfg: StoredConfig): string[] => [
+    cfg.defaultModel,
+    cfg.leadModel,
+    cfg.workerModel,
+    cfg.verifierModel,
+  ];
+
   const buildAppState = async (): Promise<AppStatePayload> => {
     const rawCfg = configStore.getRaw();
     const cli = await detectClaudeCli(rawCfg.anthropicApiKey);
-    const models = modelEngine.getModels(rawCfg.customModelIds);
+    const models = modelEngine.getModels(rawCfg.customModelIds, selectedModels(rawCfg));
     return {
       cli,
       config: configStore.getPublic(),
@@ -679,7 +686,7 @@ async function main(): Promise<void> {
           const parsed = SaveConfigInputSchema.parse(args);
           const updatedConfig = configStore.update(parsed);
           const rawCfg = configStore.getRaw();
-          const models = modelEngine.getModels(rawCfg.customModelIds);
+          const models = modelEngine.getModels(rawCfg.customModelIds, selectedModels(rawCfg));
           return formatAppToolResponse({
             config: updatedConfig,
             models,
@@ -691,7 +698,8 @@ async function main(): Promise<void> {
           const rawCfg = configStore.getRaw();
           const refreshed = await modelEngine.refreshModels(
             rawCfg.customModelIds,
-            rawCfg.anthropicApiKey
+            rawCfg.anthropicApiKey,
+            selectedModels(rawCfg)
           );
           return formatAppToolResponse({
             models: refreshed.models,
