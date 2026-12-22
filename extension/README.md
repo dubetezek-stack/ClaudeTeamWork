@@ -14,6 +14,8 @@ The plan, each agent's result and the final check appear as one conversation. Cl
 
 The extension opens on the **Home** page, which lists past chats and teams with their agents. Pick one to continue it.
 
+The version that is running appears on **Home**, in the top bar and in **Settings**.
+
 ## Updating Claude Code
 
 Click the version pill at the top to open the setup window, then start the update there. It runs `claude update`, only when you ask.
@@ -51,6 +53,15 @@ Click the model name to open the menu.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
 - **Plan limits** (`5h` and `7d`) appear at the top after the first message and show how much of your plan is used.
+
+## Shared context of the team
+
+Teamwork agents share what is already known about the project, so they do not each explore it from zero:
+
+- **Project map**: the source files with their main functions, classes and headings, and the line of each. It is built on this computer, without Claude. Files that may hold secrets, such as `.env`, `.pem`, `.key` and `credentials*`, are left out.
+- **Notes**: short facts the agents write down for each other, also for later requests and runs. A note is marked as outdated when its file changes, and removed when its file is deleted.
+
+It is kept on this computer, separately for each project. Only the parts useful to an agent are sent to Claude, in that agent's prompt. To see or clear it, open the **Shared context** window in the **Teamwork** tab. Clearing removes the notes; the map is built again when the team needs it.
 
 ## Tips
 

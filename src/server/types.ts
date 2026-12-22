@@ -216,6 +216,22 @@ export interface TeamRunRecord {
   files?: Array<{ name: string; path: string }>;
 }
 
+/** Something an agent learned that is useful to the others. */
+export interface SharedNote {
+  /** Relative to the workspace; null for the whole project. */
+  file: string | null;
+  text: string;
+  from: string;
+  updatedAt: string;
+  /** The file changed after the note was written. */
+  outdated: boolean;
+}
+
+export interface TeamContextPayload {
+  notes: SharedNote[];
+  mappedFiles: number;
+}
+
 export interface AppStatePayload {
   cli: CliInfo;
   config: PublicConfig;

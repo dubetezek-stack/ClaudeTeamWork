@@ -2288,3 +2288,190 @@ html[data-host="vscode"] .cc-brand {
   flex-shrink: 0;
   white-space: nowrap;
 }
+
+/* ==========================================================================
+   Running version (app-version.ts) and Shared context (context-view.ts)
+   ========================================================================== */
+.cc-app-version {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-family: var(--cc-font-mono);
+  color: var(--cc-text-tertiary);
+  white-space: nowrap;
+}
+
+/* Home and Settings still show it */
+@media (max-width: 699px) {
+  .cc-header-top .cc-app-version {
+    display: none;
+  }
+}
+
+/* Without the brand, the editor's top bar has room for it for longer */
+@media (min-width: 520px) and (max-width: 699px) {
+  html[data-host="vscode"] .cc-header-top .cc-app-version {
+    display: inline;
+  }
+}
+
+.cc-context-btn svg {
+  flex-shrink: 0;
+}
+
+@media (max-width: 479px) {
+  .cc-context-btn-label {
+    display: none;
+  }
+}
+
+.cc-ctx-panel {
+  position: absolute;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--cc-bg-primary);
+  color: var(--cc-text-primary);
+}
+
+/* Several elements below set display, which would otherwise beat [hidden] */
+.cc-ctx-panel[hidden],
+.cc-ctx-panel [hidden] {
+  display: none;
+}
+
+.cc-ctx-panel:focus {
+  outline: none;
+}
+
+.cc-ctx-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+  padding: 8px 8px 4px 12px;
+}
+
+.cc-ctx-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 650;
+}
+
+.cc-ctx-clear.is-confirming {
+  background: var(--cc-danger-soft);
+  color: var(--cc-danger);
+}
+
+.cc-ctx-intro,
+.cc-ctx-counts {
+  flex-shrink: 0;
+  margin: 0;
+  padding: 0 12px 4px;
+  font-size: 12px;
+  color: var(--cc-text-secondary);
+}
+
+.cc-ctx-counts {
+  font-size: 11px;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-ctx-error {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  flex-shrink: 0;
+  margin: 4px 10px;
+  padding: 7px 9px;
+  border-radius: var(--cc-radius-sm);
+  background: var(--cc-danger-soft);
+  font-size: 12px;
+}
+
+.cc-ctx-error-text {
+  flex: 1 1 150px;
+  min-width: 0;
+  max-height: 96px;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+}
+
+.cc-ctx-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  padding: 4px 12px 12px;
+}
+
+.cc-ctx-empty {
+  padding: 12px 0;
+  text-align: center;
+  font-size: 12px;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-ctx-group-title {
+  margin: 10px 0 5px;
+  font-size: 12px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.cc-ctx-file {
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: var(--cc-accent);
+  font-family: var(--cc-font-mono);
+  font-size: 11.5px;
+  text-align: left;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.cc-ctx-file:hover {
+  text-decoration: underline;
+}
+
+.cc-ctx-note {
+  margin-bottom: 6px;
+  padding: 7px 9px;
+  border: 1px solid var(--cc-border-primary);
+  border-radius: var(--cc-radius-sm);
+  background: var(--cc-bg-secondary);
+}
+
+.cc-ctx-note-text {
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cc-ctx-note-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  margin-top: 4px;
+  font-size: 11px;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-ctx-note-from {
+  font-family: var(--cc-font-mono);
+}
+
+.cc-ctx-outdated {
+  background: var(--cc-warning-soft);
+  color: var(--cc-text-primary);
+  border: 1px solid var(--cc-warning-border);
+}

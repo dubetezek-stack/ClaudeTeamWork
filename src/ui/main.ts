@@ -7,6 +7,8 @@ import { formatBytes, type OutgoingAttachment } from "./attachments";
 import { bridge, copyTextSafe } from "./bridge";
 import { Composer, type VoiceAction, type VoiceStatus } from "./composer";
 import { classifyMemberStatus, renderPipelineGraph, updateGraphUsage } from "./graph";
+import { APP_VERSION, APP_VERSION_LABEL, APP_VERSION_TOOLTIP } from "./app-version";
+import { ContextView, createContextIcon } from "./context-view";
 import { HistoryPanel, type NativeHistoryEntry } from "./history-panel";
 import type { OpenTarget } from "../shared/webview-protocol";
 import { HomeView } from "./home-view";
@@ -265,6 +267,7 @@ class ClaudeTeamworkUI {
   private teamConversation!: TeamConversation;
   private agentPanel!: AgentPanel;
   private teamHistory!: HistoryPanel;
+  private contextView!: ContextView;
   private teamDockEl!: HTMLElement;
   private teamTargetEl!: HTMLElement;
   private teamComposer!: Composer;
@@ -601,7 +604,11 @@ class ClaudeTeamworkUI {
     this.cliPillBtn.type = "button";
     this.cliPillBtn.addEventListener("click", () => this.openSetupModal());
 
-    headerTop.append(brand, modeTabs, this.cliPillBtn);
+    // Outside the brand, which the editor hides
+    const appVersion = el("span", "cc-app-version", APP_VERSION_LABEL);
+    appVersion.title = APP_VERSION_TOOLTIP;
+
+    headerTop.append(brand, appVersion, modeTabs, this.cliPillBtn);
 
     // Sub-header Workspace Path Bar
     const headerSub = el("div", "cc-header-sub");
@@ -857,7 +864,22 @@ class ClaudeTeamworkUI {
     newBtn.type = "button";
     newBtn.title = "Start with a new team";
     newBtn.addEventListener("click", () => this.startNewTeam());
-    topbar.append(historyBtn, this.teamTitleEl, newBtn);
+    const contextBtn = el("button", "cc-btn-xs cc-context-btn") as HTMLButtonElement;
+    contextBtn.type = "button";
+    contextBtn.title = "Shared context";
+    contextBtn.setAttribute("aria-label", "Shared context");
+    contextBtn.append(createContextIcon(13), el("span", "cc-context-btn-label", "Shared context"));
+    contextBtn.addEventListener("click", () => this.contextView.open(contextBtn));
+    topbar.append(historyBtn, this.teamTitleEl, contextBtn, newBtn);
+
+    this.contextView = new ContextView({
+      load: (workspacePath) => this.callTeamContext("get", workspacePath),
+      clear: (workspacePath) => this.callTeamContext("clear", workspacePath),
+      openFile: (file, workspacePath) => void bridge.openFileInSidePane(file, workspacePath),
+      getWorkspacePath: () => this.teamWorkspacePath(),
+      isTeamActive: () => this.activeRun !== null && isTeamStatusActive(this.activeRun.status),
+      formatTime: formatRelativeTime,
+    });
 
     this.teamHistory = new HistoryPanel({
       loadNative: async () => [],
@@ -934,7 +956,7 @@ class ClaudeTeamworkUI {
     main.append(this.teamHeadEl, this.teamConversation.element, this.teamDockEl);
     const body = el("div", "cc-team-body");
     body.append(main, this.agentPanel.element);
-    view.append(topbar, body, this.teamHistory.element);
+    view.append(topbar, body, this.teamHistory.element, this.contextView.element);
     return view;
   }
 
@@ -1099,6 +1121,7 @@ class ClaudeTeamworkUI {
       this.renderChatStream(false);
     }
     if (this.activeTab === "home") void this.loadHomeHistory();
+    this.contextView.refresh();
     this.showToast(
       nextPath ? `Workspace set to ${nextPath}` : "Cleared workspace path override"
     );
@@ -1424,8 +1447,8 @@ class ClaudeTeamworkUI {
     if (cli.installed && cli.authenticated) {
       this.cliPillBtn.className = "cc-cli-pill is-ok";
       dot.classList.add("ok");
-      const ver = cli.version ? ` (${formatVersionShort(cli.version)})` : "";
-      labelText = `Claude Connected${ver}`;
+      const ver = cli.version ? ` ${formatVersionShort(cli.version)}` : " connected";
+      labelText = `Claude CLI${ver}`;
     } else if (cli.installed) {
       this.cliPillBtn.className = "cc-cli-pill is-warn";
       dot.classList.add("warn");
@@ -2472,6 +2495,13 @@ class ClaudeTeamworkUI {
     void this.pollTeamRun(true);
   }
 
+  private callTeamContext(action: "get" | "clear", workspacePath: string): Promise<unknown> {
+    return bridge.callTool("app_team_context", {
+      action,
+      ...(workspacePath ? { workspacePath } : {}),
+    });
+  }
+
   private openTeamHistory(): void {
     this.teamHistory.open();
     // Teams that kept working while another was shown
@@ -2996,6 +3026,7 @@ class ClaudeTeamworkUI {
     const rows: Array<[string, string]> = [
       ["Platform", formatPlatformName(cli.platform)],
       ["CLI Installed", cli.installed ? "Yes ✓" : "Not detected"],
+      ["Extension Version", APP_VERSION],
       ["CLI Version", cli.version || "—"],
       ["Binary Path", cli.binaryPath || "Not found on PATH"],
       [

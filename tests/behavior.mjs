@@ -73,9 +73,10 @@ const PLAN = JSON.stringify({
   verificationCriteria: "check",
 });
 
-function start(name, scenario, options = {}, parallelWorkers = 2, input = {}) {
+function start(name, scenario, options = {}, parallelWorkers = 2, input = {}, files = {}) {
   const ws = path.join(tmp, name.replace(/\W+/g, "-"));
   fs.mkdirSync(ws);
+  for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(ws, file), text);
   fs.writeFileSync(
     path.join(ws, "scenario.json"),
     JSON.stringify({ lead: [{ text: PLAN }], ...scenario })
@@ -96,6 +97,7 @@ function start(name, scenario, options = {}, parallelWorkers = 2, input = {}) {
     say: (to, msg, changed, files) =>
       engine.postUserMessage(runId, to, msg, { ...defaults, ...changed }, files),
     stop: (m) => engine.stopRun(runId, m),
+    context: () => engine.sharedContext.get(ws),
     calls: (role) => {
       const f = path.join(ws, "calls.jsonl");
       const all = fs.existsSync(f)
@@ -362,6 +364,94 @@ const tests = {
     await r.until(() => { try { return r.say("team", "again"); } catch { return false; } }, "the stop");
     assert.equal((await r.finish()).status, "done");
     assert.equal(r.calls("lead").length, 3);
+  },
+  async "the notes of the lead and the project map reach the agents"() {
+    const plan = JSON.parse(PLAN);
+    plan.workers[0].ownedFiles = ["a.ts"];
+    plan.sharedContext = [
+      { file: "a.ts", note: "alpha is called by the server" },
+      { file: null, note: "dates are always UTC" },
+      { file: "../outside.ts", note: "not allowed" },
+      { note: 5 },
+      null,
+    ];
+    const r = start("leadnotes", { lead: [{ text: JSON.stringify(plan) }] }, {}, 2, {}, {
+      "a.ts": "\nexport function alpha() {}\n",
+    });
+    assert.equal((await r.finish()).status, "done");
+    assert.match(r.calls("lead")[0].prompt, /^\[TEAMWORK_ROLE: @lead\][^]*a\.ts \(2 lines\): alpha:2/);
+    assert.match(r.calls("w1")[0].prompt, /alpha is called by the server/);
+    assert.match(r.calls("w1")[0].prompt, /dates are always UTC[^]*alpha:2/);
+    assert.match(r.calls("w2")[0].prompt, /dates are always UTC/);
+    assert.doesNotMatch(r.calls("w2")[0].prompt, /alpha is called/);
+    assert.match(r.calls("verifier")[0].prompt, /alpha is called[^]*alpha:2/);
+    assert.equal((await r.context()).notes.length, 2);
+  },
+  async "a note reaches the workers that start later, and is not shown as part of the answer"() {
+    const block = (fact) => `<context>\n- general: ${fact}\n</context>`;
+    const r = start(
+      "laternotes",
+      {
+        w1: [{ text: `I did it.\n${block("the port is 4100")}\n[done] made the server` }, { text: `[done] fixed it\n${block("the port may change")}` }],
+        verifier: [{ text: `[fix:@w1] typo\n${block("tests need a build")}` }, { text: `[verified] all good\n${block("lint is slow")}` }],
+      },
+      {},
+      1
+    );
+    assert.equal((await r.finish()).status, "done");
+    assert.doesNotMatch(r.calls("w1")[0].prompt, /4100/);
+    assert.match(r.calls("w2")[0].prompt, /the port is 4100 \(@w1\)/);
+    assert.equal(r.member("w1").summary, "[done] fixed it");
+    assert.equal(r.member("verifier").summary, "[verified] all good");
+    const shown = JSON.stringify([r.poll().board, r.poll().members.map((m) => m.summary)]);
+    assert.doesNotMatch(shown, /context>|4100|need a build|lint is slow/);
+    const { notes } = await r.context();
+    assert.deepEqual(notes.map((n) => [n.text, n.from]), [
+      ["lint is slow", "verifier"],
+      ["the port may change", "w1"],
+      ["tests need a build", "verifier"],
+      ["the port is 4100", "w1"],
+    ]);
+
+    r.say("w1", "one more thing");
+    await r.finish();
+    assert.equal(r.poll().board.at(-1).text, "[done] fixed it");
+  },
+  async "a new round in economy mode starts a new lead conversation that knows the earlier requests"() {
+    const r = start("ecoround", {}, { economy: true });
+    await r.finish();
+    r.say("team", "now make it blue");
+    await r.finish();
+    r.say("team", "and bigger");
+    await r.finish();
+    const leads = r.calls("lead");
+    assert.deepEqual(leads.map((c) => c.resume), [null, null, null]);
+    assert.match(leads[2].prompt, /and bigger[^]*first asked[^]*goal[^]*Earlier requests[^]*now make it blue[^]*last plan or answer: plan/);
+    assert.equal(leads[2].prompt.match(/and bigger/g).length, 1);
+  },
+  async "a new round outside economy mode resumes the lead without repeating the requests"() {
+    const r = start("resumeround", {});
+    await r.finish();
+    r.say("team", "now make it blue");
+    await r.finish();
+    r.say("team", "and bigger");
+    await r.finish();
+    const last = r.calls("lead")[2];
+    assert.equal(last.resume, "s-lead");
+    assert.doesNotMatch(last.prompt, /Earlier requests/);
+  },
+  async "messages and stops that arrive before the first process starts are not lost"() {
+    const r = start("early", {});
+    r.say("lead", "keep it small");
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.calls("lead").length, 1);
+    assert.match(r.calls("lead")[0].prompt, /keep it small/);
+
+    const stopped = start("earlystop", {});
+    stopped.stop();
+    await sleep(200);
+    assert.equal(stopped.poll().run.status, "stopped");
+    assert.equal(stopped.calls().length, 0);
   },
   async "an unknown recipient is rejected"() {
     const r = start("unknown", {});

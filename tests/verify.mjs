@@ -6,7 +6,7 @@
  * 1. Plugin manifest / config validation
  * 2. Cross-platform Windows (`win32`) portability & `release/claude-teamwork/` check
  * 3. Standalone bundle check (`dist/server.cjs` running in `os.tmpdir()` with ZERO `node_modules`)
- * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 15 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
+ * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 17 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
  * 5. Dynamic Model Discovery check (evergreen aliases, versioned models, custom future model add/remove, mock CLI binary model extraction)
  * 6. End-to-End Single-Agent Chat (`--resume`, thinking, Edit tool diff) & Multi-Agent Teamwork Engine (`@lead` -> parallel workers -> `@verifier`)
  *    and past conversations (`app_history_list` -> `app_history_open` -> `app_chat_poll`) from a temp CLAUDE_CONFIG_DIR
@@ -48,6 +48,7 @@ const REQUIRED_APP_TOOLS = [
   "app_team_poll",
   "app_team_stop",
   "app_team_message",
+  "app_team_context",
   "app_history_list",
   "app_history_open",
   "app_list_files",
@@ -1386,8 +1387,18 @@ async function verifyStandaloneMcpAndE2E() {
     }
     recordPass(
       "MCP tools/list metadata",
-      "open_claude_teamwork (aux_pane + global) and all 16 app_* tools (visibility: ['app']) verified"
+      "open_claude_teamwork (aux_pane + global) and all 17 app_* tools (visibility: ['app']) verified"
     );
+
+    for (const action of ["get", "clear"]) {
+      const context = await client.callTool("app_team_context", { action, workspacePath: tmpDataDir });
+      assert(
+        Array.isArray(context.data?.notes) && typeof context.data?.mappedFiles === "number",
+        "@backend",
+        `app_team_context ${action}`,
+        `Unexpected answer: ${JSON.stringify(context.data)}`
+      );
+    }
 
     // Only polls: a test must never start a recording
     const voice = await client.callTool("app_voice", { action: "poll" });

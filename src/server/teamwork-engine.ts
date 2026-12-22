@@ -27,6 +27,7 @@ import {
   resolveValidWorkingDirectory,
   spawnClaudeProcess,
 } from "./platform";
+import { extractNotes, SharedContext, type NewNote } from "./shared-context";
 import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
@@ -55,6 +56,8 @@ export interface ParsedLeadPlan {
   workers: PlannedWorkerSpec[];
   verificationCriteria: string;
   leadNotes?: string;
+  /** What the lead learned and the workers should know. */
+  sharedNotes: NewNote[];
 }
 
 /** The lead decides the team's size; this only stops a runaway plan. */
@@ -98,6 +101,16 @@ const ECONOMY_PLANNING_RULES = [
   `- Rate each task's difficulty. It decides the model: "simple" for mechanical, fully specified edits; "normal" for ordinary coding; "hard" only for subtle logic, architecture or tricky bugs.`,
   `- Put what you learned into the instructions (paths, function names, decisions), so that workers do not explore the project again.`,
 ];
+
+/** How agents write what they learned; read by extractNotes. */
+const NOTES_FORMAT = [
+  `<context>`,
+  `- path/to/file.ts: one short fact, with line numbers`,
+  `- general: one short fact about the whole project`,
+  `</context>`,
+];
+
+const MAX_EARLIER_REQUESTS_CHARS = 3_000;
 
 const RESERVED_NAMES = new Set(["lead", "verifier", "all", "user", "coordinator"]);
 
@@ -188,6 +201,7 @@ export function parseLeadPlan(
   let verificationCriteria =
     "Verify all worker deliverables match their briefs, owned file boundaries are respected, and there are no syntax or runtime errors.";
   let leadNotes: string | undefined;
+  let sharedNotes: NewNote[] = [];
 
   if (Array.isArray(parsed)) {
     rawWorkers = parsed;
@@ -209,6 +223,7 @@ export function parseLeadPlan(
     if (typeof obj.summary === "string" && obj.summary.trim()) {
       leadNotes = obj.summary.trim();
     }
+    if (Array.isArray(obj.sharedContext)) sharedNotes = obj.sharedContext.flatMap(readLeadNote);
   }
 
   const workers: PlannedWorkerSpec[] = [];
@@ -279,7 +294,14 @@ export function parseLeadPlan(
     );
   }
 
-  return { workers, verificationCriteria, leadNotes };
+  return { workers, verificationCriteria, leadNotes, sharedNotes };
+}
+
+function readLeadNote(value: unknown): NewNote[] {
+  const { file, note } = (value ?? {}) as Record<string, unknown>;
+  if (typeof note !== "string" || !note.trim()) return [];
+  const name = typeof file === "string" ? file.trim() : "";
+  return [{ file: /^(?:general|null)?$/i.test(name) ? null : name, text: note }];
 }
 
 export interface StartTeamInput {
@@ -336,6 +358,8 @@ interface InternalRunState {
   record: TeamRunRecord;
   instructionsByMember: Map<string, string>;
   activeProcs: Map<string, ChildProcess>;
+  /** Members whose prompt is being built, just before their process starts. */
+  preparing: Set<string>;
   stoppedMembers: Set<string>;
   cancelled: boolean;
   /** True while the lead -> workers -> verifier pipeline is running. */
@@ -360,6 +384,11 @@ interface MemberTurnOptions {
   resumeSession?: boolean;
 }
 
+/** The first prompt of a turn may need the shared context, which takes a moment to read. */
+type TurnWithInboxOptions = Omit<MemberTurnOptions, "prompt"> & {
+  prompt: string | (() => Promise<string>);
+};
+
 interface MemberTurnResult {
   ok: boolean;
   assistantText: string;
@@ -373,6 +402,7 @@ function newRunState(record: TeamRunRecord): InternalRunState {
     record,
     instructionsByMember: new Map(),
     activeProcs: new Map(),
+    preparing: new Set(),
     stoppedMembers: new Set(),
     cancelled: false,
     orchestrating: false,
@@ -385,12 +415,14 @@ function newRunState(record: TeamRunRecord): InternalRunState {
 export class TeamworkEngine {
   private readonly runsFilePath: string;
   private readonly attachmentsDir: string;
+  public readonly sharedContext: SharedContext;
   private runs = new Map<string, InternalRunState>();
 
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.runsFilePath = path.join(dataDir, "team-runs.json");
     this.attachmentsDir = path.resolve(dataDir, "team-attachments");
+    this.sharedContext = new SharedContext(dataDir);
     this.loadRuns();
     this.removeOldAttachments();
   }
@@ -610,13 +642,16 @@ export class TeamworkEngine {
 
     try {
       // ================= PHASE 1: @lead PLANNING =================
-      const leadPrompt = [
+      // Resuming sends the whole old conversation again, so economy mode starts a new one.
+      const resumeLead = !(followUp && record.run.economy);
+      const leadPrompt = async () => [
         `[TEAMWORK_ROLE: @lead]`,
         `You are @lead, the Team Lead architect for a parallel Claude Code Teamwork swarm.`,
         `Workspace directory: ${record.run.workspacePath}`,
         `User Goal: ${goal}`,
         ...filesSection(record.files),
-        ...(followUp ? followUpContext(record) : []),
+        ...(followUp ? followUpContext(record, !resumeLead) : []),
+        ...(await this.contextSection(record, lead, followUp?.request ?? goal)),
         ``,
         `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into non-overlapping parallel worker tasks.`,
         ...TEAM_SIZE_RULES,
@@ -635,8 +670,10 @@ export class TeamworkEngine {
         `      "instructions": "Detailed self-contained instructions for what this worker owns, must implement, and must not touch."`,
         `    }`,
         `  ],`,
-        `  "verificationCriteria": "Concrete checks @verifier should run to confirm correctness"`,
+        `  "verificationCriteria": "Concrete checks @verifier should run to confirm correctness",`,
+        `  "sharedContext": [{"file": "relative/path.ts or null", "note": "Fact useful to other agents, with line numbers"}]`,
         `}`,
+        `"sharedContext" is optional, with at most 8 notes: only facts that took effort to discover and are not already in the instructions.`,
       ].join("\n");
 
       const leadOut = await this.runTurnWithInbox({
@@ -646,6 +683,7 @@ export class TeamworkEngine {
         allowedTools: "Read,Glob,Grep",
         binaryPath,
         configuredApiKey,
+        resumeSession: resumeLead,
       });
 
       if (state.cancelled) return;
@@ -688,6 +726,7 @@ export class TeamworkEngine {
       }
 
       const plan = parseLeadPlan(leadOut.assistantText, goal);
+      this.sharedContext.saveNotes(record.run.workspacePath, lead.name, plan.sharedNotes);
       record.run.verificationCriteria = plan.verificationCriteria;
       lead.status = "done";
       lead.currentActivity = `Planned ${plan.workers.length} parallel worker tasks`;
@@ -778,7 +817,8 @@ export class TeamworkEngine {
             )
             .join("\n");
 
-          const workerPrompt = [
+          // Built when the worker starts, so it has the notes of those that already finished
+          const workerPrompt = async () => [
             `[TEAMWORK_ROLE: @${worker.name}]`,
             `You are worker @${worker.name} in a parallel Claude Code Teamwork swarm.`,
             `Overall Goal: ${goal}`,
@@ -787,6 +827,9 @@ export class TeamworkEngine {
             peerList ? `\nPeer Workers (DO NOT touch their files):\n${peerList}` : "",
             `\nYour Assignment:\n${instructions}`,
             ...filesSection(record.files),
+            ...(await this.contextSection(record, worker, instructions)),
+            `\nIf you learned something lasting and not obvious that other agents need (a decision, a contract, a trap), put this block before your final "[done]". Otherwise leave it out. Do not list your changes in it.`,
+            ...NOTES_FORMAT,
             `\nExecute your assignment thoroughly. End your final response with "[done] <concise summary of what you implemented or found>".`,
           ].join("\n");
 
@@ -907,19 +950,33 @@ export class TeamworkEngine {
    * Runs a member's turn and then hands over the user messages that arrived
    * meanwhile, resuming the same Claude session until the inbox is empty.
    */
-  private async runTurnWithInbox(opts: MemberTurnOptions): Promise<MemberTurnResult> {
+  private async runTurnWithInbox(opts: TurnWithInboxOptions): Promise<MemberTurnResult> {
     const { state, member } = opts;
+    let prompt: string;
+    if (typeof opts.prompt === "string") {
+      prompt = opts.prompt;
+    } else {
+      state.preparing.add(member.name);
+      member.status = "working";
+      member.currentActivity = "Reading the shared context...";
+      prompt = await opts.prompt();
+      state.preparing.delete(member.name);
+      if (state.cancelled || state.stoppedMembers.has(member.name)) {
+        return { ok: false, stopped: true, assistantText: "", error: "Stopped by user" };
+      }
+    }
+
     const early = this.takeInbox(state, member.name);
-    let result = await this.runMemberTurn(
+    let result = await this.runTurnKeepingNotes(
       early.length > 0
-        ? { ...opts, prompt: `${opts.prompt}\n\nMessages from the user (follow them):\n${toBullets(early)}` }
-        : opts
+        ? { ...opts, prompt: `${prompt}\n\nMessages from the user (follow them):\n${toBullets(early)}` }
+        : { ...opts, prompt }
     );
 
     while (result.ok) {
       const messages = this.takeInbox(state, member.name);
       if (messages.length === 0) break;
-      const next = await this.runMemberTurn({
+      const next = await this.runTurnKeepingNotes({
         ...opts,
         resumeSession: true,
         prompt: [
@@ -941,6 +998,29 @@ export class TeamworkEngine {
       if (usable) result = next;
     }
     return result;
+  }
+
+  /** Saves the notes of an answer and takes them out of the text that people see. */
+  private async runTurnKeepingNotes(opts: MemberTurnOptions): Promise<MemberTurnResult> {
+    const result = await this.runMemberTurn(opts);
+    // The lead's notes are part of its JSON plan
+    if (!result.ok || opts.member.role === "lead") return result;
+    const { text, notes } = extractNotes(result.assistantText);
+    this.sharedContext.saveNotes(opts.state.record.run.workspacePath, opts.member.name, notes);
+    return { ...result, assistantText: text };
+  }
+
+  private async contextSection(
+    record: TeamRunRecord,
+    { role, ownedFiles }: Pick<TeamMember, "role" | "ownedFiles">,
+    text: string
+  ): Promise<string[]> {
+    const section = await this.sharedContext.promptSection(record.run.workspacePath, {
+      role,
+      ownedFiles,
+      text,
+    });
+    return section ? ["", section] : [];
   }
 
   private async runVerificationLoop(
@@ -989,7 +1069,7 @@ export class TeamworkEngine {
         )
         .join("\n\n");
 
-      const verifierPrompt = [
+      const verifierPrompt = async () => [
         `[TEAMWORK_ROLE: @verifier]`,
         `You are @verifier, the quality & integration verifier for this Claude Teamwork run.`,
         `Workspace: ${record.run.workspacePath}`,
@@ -1000,6 +1080,11 @@ export class TeamworkEngine {
         workerReports,
         ...userChanges(record),
         ...filesSection(record.files),
+        ...(await this.contextSection(
+          record,
+          { role: "verifier", ownedFiles: workerMembers.flatMap((w) => w.ownedFiles) },
+          record.run.verificationCriteria ?? ""
+        )),
         ``,
         `Inspect the modified files/diffs and run read-only or test checks as needed (do NOT edit code yourself).`,
         `- If everything satisfies the goal and briefs, start your response with "[verified]" followed by a concise verification report.`,
@@ -1007,6 +1092,8 @@ export class TeamworkEngine {
           ? `- If a specific worker introduced a concrete bug or missed a requirement, start your response with "[fix:@<worker-name>]" followed by exact actionable feedback for that worker.`
           : `- This is the final pass. If a problem remains, start your response with "[failed]" followed by what is still wrong.`,
         `- Your response must start with one of these tags. Never report [verified] if a worker's deliverable is missing or broken.`,
+        `- Only if you learned something lasting and not obvious that other agents need, add this block at the very end of your response:`,
+        ...NOTES_FORMAT,
       ].join("\n");
 
       const editsBefore = state.userEdits;
@@ -1494,6 +1581,7 @@ export class TeamworkEngine {
       killProcessTree(proc);
     }
     state.activeProcs.clear();
+    state.preparing.clear();
 
     for (const m of state.record.members) {
       if (m.status === "working" || m.status === "waiting") {
@@ -1582,7 +1670,7 @@ export class TeamworkEngine {
       // Un-stop member if user explicitly messages them
       state.stoppedMembers.delete(member.name);
 
-      const busy = state.activeProcs.has(member.name);
+      const busy = state.activeProcs.has(member.name) || state.preparing.has(member.name);
       if (busy || (state.orchestrating && !state.cancelled && member.status === "waiting")) {
         const queued = state.inbox.get(member.name) ?? [];
         queued.push(agentText);
@@ -1730,14 +1818,36 @@ export class TeamworkEngine {
 }
 
 /** What the lead needs to plan a new request on work the team already delivered. */
-function followUpContext(record: TeamRunRecord): string[] {
+function followUpContext(record: TeamRunRecord, newConversation: boolean): string[] {
   const delivered = record.members
     .filter((m) => m.role !== "lead" && m.summary)
     .map((m) => `- @${m.name} (${m.status}) ${m.taskTitle}: ${m.summary}`);
   return [
+    ...(newConversation ? earlierConversation(record) : []),
     ...(delivered.length > 0 ? [``, `What the team last delivered:`, ...delivered] : []),
     ``,
     `If the request only needs an answer and no file changes, output ONLY {"answer": "<your answer, in Markdown>"} and nothing else. Otherwise plan only what is still missing, as follows.`,
+  ];
+}
+
+/** What a lead that does not resume its conversation has to know about it. */
+function earlierConversation(record: TeamRunRecord): string[] {
+  // Without the goal and the new request, which the prompt already has
+  const requests = record.board
+    .filter((p) => p.from === "user" && p.kind === "brief")
+    .slice(1, -1)
+    .map((p) => (p.text.length > 600 ? `${p.text.slice(0, 600)}...` : p.text));
+  const kept: string[] = [];
+  let room = MAX_EARLIER_REQUESTS_CHARS;
+  for (const text of requests.reverse()) {
+    room -= text.length + 3;
+    if (room < 0) break;
+    kept.unshift(text);
+  }
+  const lead = record.members.find((m) => m.name === "lead");
+  return [
+    ...(kept.length > 0 ? [``, `Earlier requests of the user, oldest first:`, toBullets(kept)] : []),
+    ...(lead?.summary ? [``, `Your last plan or answer: ${lead.summary}`] : []),
   ];
 }
 

@@ -210,3 +210,18 @@ html[data-view="list"] .cc-home-head {
 html[data-view="list"] .cc-home-top {
   padding-top: 10px;
 }
+
+.cc-home-head .cc-app-version {
+  align-self: flex-end;
+  padding-bottom: 2px;
+}
+
+/* The list has no title of its own, so the version goes under the search */
+.cc-home-list-version {
+  display: none;
+  align-self: flex-end;
+}
+
+html[data-view="list"] .cc-home-list-version {
+  display: block;
+}

@@ -8,6 +8,7 @@
  * swallow the click.
  */
 
+import { APP_VERSION_LABEL, APP_VERSION_TOOLTIP } from "./app-version";
 import { classifyMemberStatus } from "./graph";
 import type { NativeHistoryEntry } from "./history-panel";
 import type { ChatSessionSummary, TeamMemberBrief, TeamRunSummary } from "./types";
@@ -66,7 +67,7 @@ export class HomeView {
     const head = make("div", "cc-home-head");
     const icon = make("span", "cc-home-icon");
     icon.appendChild(options.icon);
-    head.append(icon, make("h2", "cc-home-title", "Claude Code + Teamwork"));
+    head.append(icon, make("h2", "cc-home-title", "Claude Code + Teamwork"), makeVersion());
 
     const actions = make("div", "cc-home-actions");
     const newChat = makeButton("cc-btn-primary", "New chat");
@@ -100,7 +101,7 @@ export class HomeView {
     scroll.append(this.errorEl, this.listEl, this.emptyEl);
 
     const top = make("div", "cc-home-top");
-    top.append(head, actions, this.searchInput);
+    top.append(head, actions, this.searchInput, makeVersion("cc-home-list-version"));
     this.element.append(top, scroll);
   }
 
@@ -272,6 +273,12 @@ export class HomeView {
     li.appendChild(button);
     return li;
   }
+}
+
+function makeVersion(className = ""): HTMLElement {
+  const version = make("span", `cc-app-version ${className}`.trim(), APP_VERSION_LABEL);
+  version.title = APP_VERSION_TOOLTIP;
+  return version;
 }
 
 function memberDotClass(status: string): string {

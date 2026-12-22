@@ -28,6 +28,12 @@ function assertExists(filePath, ownerHint) {
   }
 }
 
+/** The one place the version is written; the interface shows this one. */
+function readExtensionVersion() {
+  const manifest = path.join(rootDir, "extension", "package.json");
+  return JSON.parse(fs.readFileSync(manifest, "utf8")).version;
+}
+
 const VOICE_APP = "ClaudeTeamworkVoice.app";
 const VOICE_TARGETS = ["arm64-apple-macos12.0", "x86_64-apple-macos12.0"];
 const VOICE_FLAGS = ["-O", "-swift-version", "5"];
@@ -152,6 +158,7 @@ async function main() {
   console.log("[build] Bundling src/ui/main.ts -> dist/app.html...");
   const uiBuild = await esbuild.build({
     entryPoints: [uiEntry],
+    define: { __APP_VERSION__: JSON.stringify(readExtensionVersion()) },
     bundle: true,
     platform: "browser",
     format: "iife",

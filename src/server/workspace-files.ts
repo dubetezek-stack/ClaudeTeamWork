@@ -12,7 +12,7 @@ const MAX_WALK_FILES = 20_000;
 const BROAD_FOLDER_DEPTH = 3;
 const GIT_TIMEOUT_MS = 5_000;
 const GIT_MAX_BUFFER = 32 * 1024 * 1024;
-const SKIPPED_NAMES = new Set([
+export const SKIPPED_NAMES = new Set([
   "node_modules",
   ".git",
   "dist",
@@ -89,13 +89,16 @@ async function walkFolder(root: string, maxDepth: number): Promise<string[]> {
   return files;
 }
 
+/** The home folder or a whole disk, which is too much to read in full. */
+export function isBroadFolder(root: string): boolean {
+  return path.parse(root).root === root || path.relative(os.homedir(), root) === "";
+}
+
 async function readFileList(root: string): Promise<string[]> {
   const fromGit = await listWithGit(root);
   // Git succeeds with no output when a parent repository ignores this folder.
   if (fromGit && fromGit.length > 0) return fromGit;
-  const isBroadFolder =
-    path.parse(root).root === root || path.relative(os.homedir(), root) === "";
-  return walkFolder(root, isBroadFolder ? BROAD_FOLDER_DEPTH : Number.POSITIVE_INFINITY);
+  return walkFolder(root, isBroadFolder(root) ? BROAD_FOLDER_DEPTH : Number.POSITIVE_INFINITY);
 }
 
 function cachedFileList(root: string): Promise<string[]> {
@@ -113,6 +116,11 @@ function cachedFileList(root: string): Promise<string[]> {
   if (listCache.size >= MAX_CACHED_WORKSPACES) listCache.clear();
   listCache.set(root, entry);
   return entry.files;
+}
+
+/** Every file of a workspace, relative and with "/" separators. */
+export async function listAllWorkspaceFiles(workspacePath: string): Promise<string[]> {
+  return [...(await cachedFileList(path.resolve(workspacePath)))];
 }
 
 function isSubsequence(needle: string, haystack: string): boolean {

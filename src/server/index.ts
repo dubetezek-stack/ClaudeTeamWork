@@ -449,6 +449,11 @@ const TeamStopInputSchema = z.object({
   memberName: z.string().optional(),
 });
 
+const TeamContextInputSchema = z.object({
+  action: z.enum(["get", "clear"]),
+  workspacePath: z.string().optional(),
+});
+
 const TeamMessageInputSchema = z.object({
   runId: z.string().min(1),
   target: z.string().min(1),
@@ -856,6 +861,20 @@ async function main(): Promise<void> {
           _meta: APP_ONLY_META,
         },
         {
+          name: "app_team_context",
+          description:
+            "Show or clear what the agents share about a workspace: their notes and the map of its files.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              action: { type: "string", enum: ["get", "clear"] },
+              workspacePath: { type: "string" },
+            },
+            required: ["action"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
           name: "app_voice",
           description: "Dictate a message with the microphone (macOS): start, poll, stop or cancel.",
           inputSchema: {
@@ -1043,6 +1062,12 @@ async function main(): Promise<void> {
             parsed.attachments
           );
           return formatAppToolResponse(res);
+        }
+
+        case "app_team_context": {
+          const { action, workspacePath } = TeamContextInputSchema.parse(args);
+          const res = await teamworkEngine.sharedContext[action](workspaceOrDefault(workspacePath));
+          return formatAppToolResponse({ ...res });
         }
 
         case "app_voice": {
