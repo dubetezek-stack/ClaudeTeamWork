@@ -902,6 +902,7 @@ class ClaudeTeamworkUI {
      ======================================================================== */
   private switchTab(tab: ActiveTab): void {
     this.activeTab = tab;
+    bridge.rememberTab(tab);
     for (const [k, btn] of this.tabButtons.entries()) {
       btn.classList.toggle("is-active", k === tab);
     }

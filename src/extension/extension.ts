@@ -1,0 +1,143 @@
+import fs from "node:fs";
+import path from "node:path";
+import { randomBytes } from "node:crypto";
+import * as vscode from "vscode";
+import { ServerClient } from "./server-client";
+import type { FromHost, FromWebview } from "../shared/webview-protocol";
+
+const VIEW_ID = "claudeTeamwork.panel";
+
+let server: ServerClient | undefined;
+
+export function activate(context: vscode.ExtensionContext): void {
+  const log = vscode.window.createOutputChannel("Claude Teamwork");
+  const sharedDir = context.globalStorageUri.fsPath;
+
+  server = new ServerClient({
+    serverPath: context.asAbsolutePath(path.join("dist", "server.cjs")),
+    // Sessions and runs belong to the open project; settings are shared by all windows.
+    dataDir: context.storageUri?.fsPath ?? path.join(sharedDir, "no-folder"),
+    configDir: sharedDir,
+    workspacePath: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+    log: (line) => log.appendLine(line),
+  });
+
+  const connect = (webview: vscode.Webview) => connectWebview(webview, context.extensionUri);
+
+  context.subscriptions.push(
+    log,
+    vscode.window.registerWebviewViewProvider(
+      VIEW_ID,
+      {
+        resolveWebviewView: (view) => {
+          const connection = connect(view.webview);
+          view.onDidDispose(() => connection.dispose());
+        },
+      },
+      { webviewOptions: { retainContextWhenHidden: true } }
+    ),
+    vscode.commands.registerCommand("claudeTeamwork.open", () =>
+      vscode.commands.executeCommand(`${VIEW_ID}.focus`)
+    ),
+    vscode.commands.registerCommand("claudeTeamwork.openInEditor", () => {
+      const panel = vscode.window.createWebviewPanel(
+        "claudeTeamwork.editor",
+        "Claude Teamwork",
+        vscode.ViewColumn.Active,
+        { retainContextWhenHidden: true }
+      );
+      panel.iconPath = vscode.Uri.joinPath(context.extensionUri, "media", "icon.png");
+      const connection = connect(panel.webview);
+      panel.onDidDispose(() => connection.dispose());
+    })
+  );
+}
+
+export async function deactivate(): Promise<void> {
+  await server?.dispose();
+}
+
+function connectWebview(webview: vscode.Webview, extensionUri: vscode.Uri): vscode.Disposable {
+  const dist = vscode.Uri.joinPath(extensionUri, "dist");
+  webview.options = { enableScripts: true, localResourceRoots: [dist] };
+
+  const subscription = webview.onDidReceiveMessage(async (message: FromWebview) => {
+    switch (message.type) {
+      case "callTool": {
+        let reply: FromHost;
+        try {
+          const result = await server!.callTool(message.name, message.args);
+          reply = { type: "toolResult", id: message.id, result };
+        } catch (err) {
+          reply = { type: "toolError", id: message.id, error: errorText(err) };
+        }
+        void webview.postMessage(reply);
+        return;
+      }
+      case "openFile":
+        return openFile(message.path, message.cwd);
+      case "openUrl":
+        if (/^https?:\/\//i.test(message.url)) {
+          await vscode.env.openExternal(vscode.Uri.parse(message.url));
+        }
+        return;
+    }
+  });
+
+  webview.html = renderHtml(webview, dist);
+  return subscription;
+}
+
+/** Opens `path`, `path:line` or `path:line:col`, relative to the panel's folder. */
+async function openFile(rawPath: string, cwd: string | undefined): Promise<void> {
+  const match = /^(.{2,}?):(\d+)(?::(\d+))?$/.exec(rawPath);
+  const filePath = match ? match[1] : rawPath;
+  const base = cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "";
+  const absolute = path.resolve(base, filePath);
+
+  if (!fs.existsSync(absolute)) {
+    void vscode.window.showWarningMessage(`File not found: ${absolute}`);
+    return;
+  }
+
+  const options: vscode.TextDocumentShowOptions = { preview: true };
+  if (match) {
+    const position = new vscode.Position(
+      Math.max(0, Number(match[2]) - 1),
+      Math.max(0, Number(match[3] ?? 1) - 1)
+    );
+    options.selection = new vscode.Range(position, position);
+  }
+  await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(absolute), options);
+}
+
+function renderHtml(webview: vscode.Webview, dist: vscode.Uri): string {
+  const nonce = randomBytes(16).toString("base64");
+  const script = webview.asWebviewUri(vscode.Uri.joinPath(dist, "app.js"));
+  const style = webview.asWebviewUri(vscode.Uri.joinPath(dist, "app.css"));
+  const csp = [
+    "default-src 'none'",
+    `style-src ${webview.cspSource} 'unsafe-inline'`,
+    `script-src 'nonce-${nonce}'`,
+    `img-src ${webview.cspSource} data:`,
+  ].join("; ");
+
+  return `<!DOCTYPE html>
+<html lang="en" data-host="vscode" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta http-equiv="Content-Security-Policy" content="${csp}" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Claude Teamwork</title>
+  <link rel="stylesheet" href="${style}" />
+</head>
+<body>
+  <div id="app" class="cc-root" aria-live="polite"></div>
+  <script nonce="${nonce}" src="${script}"></script>
+</body>
+</html>`;
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}

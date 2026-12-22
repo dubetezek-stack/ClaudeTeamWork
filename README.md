@@ -4,6 +4,19 @@
 
 ---
 
+## Two ways to use it
+
+| | Where it runs | How to install |
+|---|---|---|
+| **Editor extension** (recommended for Antigravity IDE) | Own icon in the left bar, next to your code. Does not use Gemini, and does not need Node.js installed. | `npm install && npm run build && npm run install:extension` |
+| **Antigravity plugin** | Panel inside the Antigravity app | See [Installation & Setup](#installation--setup) |
+
+Both share the same engine and interface. The extension keeps sessions and runs per project, and shares settings between windows.
+
+**Extension on another computer (macOS or Windows):** copy `release/claude-teamwork.vsix`, then run **Extensions: Install from VSIX...** in the command palette. Claude Code must be installed and signed in there.
+
+---
+
 ## Key Features
 
 1. **Claude Code Panel (Single-Agent Mode)**

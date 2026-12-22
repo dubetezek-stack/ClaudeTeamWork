@@ -48,6 +48,11 @@ const OPEN_PANEL_META = {
   },
 } as const;
 
+function parseConfigDirArg(argv: string[]): string | null {
+  const index = argv.indexOf("--config-dir");
+  return index >= 0 && argv[index + 1] ? path.resolve(argv[index + 1]) : null;
+}
+
 function parseDataDirArg(argv: string[]): string {
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -123,10 +128,15 @@ class ConfigStore {
   private readonly configPath: string;
   private config: StoredConfig;
 
-  constructor(dataDir: string) {
+  /**
+   * `shared` is set when several editor windows use the same settings file. Each
+   * window then keeps its own folder and picks up what the others saved.
+   */
+  constructor(dataDir: string, private readonly shared: boolean) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.configPath = path.join(dataDir, "config.json");
     this.config = this.load();
+    if (shared) this.config.workspacePath = resolveDefaultWorkspace();
   }
 
   private load(): StoredConfig {
@@ -243,6 +253,9 @@ class ConfigStore {
     customModelId?: string;
     removeCustomModelId?: string;
   }): PublicConfig {
+    if (this.shared) {
+      this.config = { ...this.load(), workspacePath: this.config.workspacePath };
+    }
     if (typeof patch.workspacePath === "string" && patch.workspacePath.trim()) {
       this.config.workspacePath = patch.workspacePath.trim();
     }
@@ -370,11 +383,16 @@ function formatAppToolResponse<T extends Record<string, unknown>>(res: T) {
 }
 
 async function main(): Promise<void> {
+  // Set by the editor extension for this process only; the Claude CLI must not inherit it.
+  delete process.env.ELECTRON_RUN_AS_NODE;
+
   const dataDir = parseDataDirArg(process.argv.slice(2));
+  const sharedConfigDir = parseConfigDirArg(process.argv.slice(2));
+  const configDir = sharedConfigDir ?? dataDir;
   fs.mkdirSync(dataDir, { recursive: true });
 
-  const configStore = new ConfigStore(dataDir);
-  const modelEngine = new ModelDiscoveryEngine(dataDir);
+  const configStore = new ConfigStore(configDir, sharedConfigDir !== null);
+  const modelEngine = new ModelDiscoveryEngine(configDir);
   const chatManager = new ChatSessionManager(dataDir);
   const teamworkEngine = new TeamworkEngine(dataDir);
 
@@ -794,6 +812,10 @@ async function main(): Promise<void> {
       };
     }
   });
+
+  // The host closes stdin when it goes away; exiting also stops every running agent.
+  process.stdin.once("end", () => process.exit(0));
+  process.stdin.once("close", () => process.exit(0));
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

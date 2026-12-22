@@ -11,6 +11,7 @@ import {
   type McpUiHostContext,
 } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod";
+import { VsCodeHost } from "./vscode-host";
 
 const ToggleAuxPaneResultSchema = z
   .object({
@@ -28,6 +29,7 @@ class HostBridge {
   public readonly app: App;
   private connected = false;
   private handlers: BridgeHandlers = {};
+  private readonly vscode = VsCodeHost.detect();
 
   constructor() {
     this.app = new App(
@@ -44,6 +46,16 @@ class HostBridge {
    */
   public async init(handlers: BridgeHandlers): Promise<boolean> {
     this.handlers = handlers;
+
+    if (this.vscode) {
+      this.vscode.watchTheme((theme) => {
+        applyDocumentTheme(theme);
+        document.documentElement.setAttribute("data-theme", theme);
+      });
+      this.connected = true;
+      handlers.onToolInput?.({ mode: this.vscode.tab });
+      return true;
+    }
 
     // 1. Register all lifecycle handlers BEFORE await app.connect()
     this.app.ontoolinput = (params) => {
@@ -88,7 +100,7 @@ class HostBridge {
   }
 
   public getCapabilities(): McpUiHostCapabilities | undefined {
-    if (!this.connected) return undefined;
+    if (!this.connected || this.vscode) return undefined;
     return this.app.getHostCapabilities();
   }
 
@@ -98,6 +110,11 @@ class HostBridge {
 
   public canOpenExternalLinks(): boolean {
     return Boolean(this.getCapabilities()?.openLinks);
+  }
+
+  /** Keeps the current tab when the editor reloads the panel. */
+  public rememberTab(tab: string): void {
+    if (this.vscode && this.connected) this.vscode.tab = tab;
   }
 
   private applyHostThemeAndStyles(ctx: McpUiHostContext): void {
@@ -131,12 +148,11 @@ class HostBridge {
     if (!this.connected) {
       throw new Error("MCP App host bridge is not connected yet.");
     }
-    const result = await this.app.callServerTool({
-      name,
-      arguments: args,
-    });
+    const result = this.vscode
+      ? await this.vscode.callTool(name, args)
+      : await this.app.callServerTool({ name, arguments: args });
 
-    if (result.isError) {
+    if ((result as { isError?: boolean }).isError) {
       const errMsg = extractErrorText(result) || `Server tool ${name} failed.`;
       throw new Error(errMsg);
     }
@@ -157,6 +173,12 @@ class HostBridge {
     rawPath: string,
     workspacePath?: string
   ): Promise<void> {
+    if (this.vscode) {
+      const target = rawPath.trim().replace(/^[`"']+|[`"']+$/g, "");
+      if (target) this.vscode.openFile(target, workspacePath);
+      return;
+    }
+
     const cleaned = cleanFilePathDisplay(rawPath);
     if (!cleaned) return;
 
@@ -210,6 +232,10 @@ class HostBridge {
    */
   public async openExternalUrl(url: string): Promise<void> {
     if (!/^https?:\/\//i.test(url)) return;
+    if (this.vscode) {
+      this.vscode.openUrl(url);
+      return;
+    }
     if (this.connected && this.canOpenExternalLinks()) {
       try {
         const res = await this.app.openLink({ url });

@@ -87,6 +87,18 @@ html[data-theme="light"] {
   --cc-shadow-pop: 0 10px 28px rgba(0, 0, 0, 0.14);
 }
 
+/* Inside the editor extension: follow the editor's own theme */
+html[data-host="vscode"] {
+  --color-background-primary: var(--vscode-sideBar-background);
+  --color-background-secondary: var(--vscode-editor-background);
+  --color-background-tertiary: var(--vscode-input-background);
+  --color-text-primary: var(--vscode-foreground);
+  --color-text-secondary: var(--vscode-descriptionForeground);
+  --font-sans: var(--vscode-font-family);
+  --cc-bg-elevated: var(--vscode-editorWidget-background);
+  --cc-font-mono: var(--vscode-editor-font-family, ui-monospace, Menlo, Consolas, monospace);
+}
+
 *,
 *::before,
 *::after {
@@ -205,6 +217,11 @@ button {
   color: var(--cc-accent);
   border: 1px solid var(--cc-accent-border);
   white-space: nowrap;
+}
+
+/* The editor already shows the panel's name above it */
+html[data-host="vscode"] .cc-brand {
+  display: none;
 }
 
 /* Segmented Mode Switcher */
@@ -594,6 +611,7 @@ button {
 /* Permission Pills */
 .cc-perm-pills {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: center;
   background: var(--cc-bg-secondary);
   border: 1px solid var(--cc-border-primary);
@@ -1830,6 +1848,7 @@ button {
   background: var(--cc-bg-code);
   padding: 4px 7px;
   border-radius: 4px;
+  overflow-wrap: anywhere;
 }
 
 .cc-owned-files {

@@ -1,0 +1,56 @@
+{
+  "name": "claude-teamwork",
+  "displayName": "Claude Teamwork",
+  "description": "A team of Claude agents working on your project: a lead plans, workers build in parallel, a verifier checks. Runs on your own Claude Code account.",
+  "version": "1.0.0",
+  "publisher": "local",
+  "private": true,
+  "icon": "media/icon.png",
+  "engines": { "vscode": "^1.94.0" },
+  "categories": ["AI", "Chat"],
+  "main": "./dist/extension.js",
+  "activationEvents": [],
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "virtualWorkspaces": false,
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "Claude agents can edit files and run commands in this folder."
+    }
+  },
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        { "id": "claudeTeamwork", "title": "Claude Teamwork", "icon": "media/activity.svg" }
+      ]
+    },
+    "views": {
+      "claudeTeamwork": [
+        {
+          "type": "webview",
+          "id": "claudeTeamwork.panel",
+          "name": "Claude Teamwork",
+          "icon": "media/activity.svg"
+        }
+      ]
+    },
+    "commands": [
+      { "command": "claudeTeamwork.open", "title": "Open", "category": "Claude Teamwork" },
+      {
+        "command": "claudeTeamwork.openInEditor",
+        "title": "Open in Editor Tab",
+        "category": "Claude Teamwork",
+        "icon": "$(link-external)"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "claudeTeamwork.openInEditor",
+          "when": "view == claudeTeamwork.panel",
+          "group": "navigation"
+        }
+      ]
+    }
+  }
+}

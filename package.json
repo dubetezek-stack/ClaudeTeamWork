@@ -8,6 +8,8 @@
     "typecheck": "tsc --noEmit",
     "install:plugin": "node install.mjs",
     "export:portable": "node scripts/export-portable.mjs",
+    "package:extension": "node scripts/package-extension.mjs",
+    "install:extension": "node scripts/package-extension.mjs --install",
     "test": "node tests/behavior.mjs && node tests/verify.mjs"
   },
   "dependencies": {
@@ -17,6 +19,8 @@
   },
   "devDependencies": {
     "@types/node": "^22.13.0",
+    "@types/vscode": "^1.94.0",
+    "@vscode/vsce": "^4.1.1",
     "esbuild": "^0.25.0",
     "typescript": "^5.8.2"
   }

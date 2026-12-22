@@ -119,6 +119,25 @@ async function main() {
   const appOutfile = path.join(distDir, "app.html");
   fs.writeFileSync(appOutfile, appHtml, "utf8");
 
+  // 4. Editor extension -> extension/dist (same server and UI, hosted in a webview)
+  console.log("[build] Bundling the editor extension -> extension/dist...");
+  const extensionDist = path.join(rootDir, "extension", "dist");
+  fs.rmSync(extensionDist, { recursive: true, force: true });
+  await esbuild.build({
+    entryPoints: [path.join(rootDir, "src", "extension", "extension.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    target: "node18",
+    external: ["vscode"],
+    outfile: path.join(extensionDist, "extension.js"),
+    legalComments: "none",
+    logLevel: "info",
+  });
+  fs.copyFileSync(serverOutfile, path.join(extensionDist, "server.cjs"));
+  fs.writeFileSync(path.join(extensionDist, "app.js"), rawJs, "utf8");
+  fs.copyFileSync(uiCssPath, path.join(extensionDist, "app.css"));
+
   const serverBytes = fs.statSync(serverOutfile).size;
   const appBytes = fs.statSync(appOutfile).size;
   if (appBytes >= MAX_APP_HTML_BYTES) {

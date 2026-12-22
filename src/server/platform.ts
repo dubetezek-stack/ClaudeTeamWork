@@ -321,13 +321,18 @@ export function spawnClaudeProcess(
   let finalArgs = args;
   let windowsVerbatimArguments = false;
 
+  // Inside the editor extension, process.execPath is Electron: it needs this flag to act as Node.
+  const nodeFlag = process.versions.electron ? { ELECTRON_RUN_AS_NODE: "1" } : {};
+
   if (isNodeScriptFile(binaryPath)) {
     command = process.execPath;
+    Object.assign(env, nodeFlag);
     finalArgs = [binaryPath, ...args];
   } else if (win && (lowerBin.endsWith(".cmd") || lowerBin.endsWith(".bat"))) {
     const jsEntry = resolveWindowsCmdJsEntrypoint(binaryPath);
     if (jsEntry) {
       command = process.execPath;
+      Object.assign(env, nodeFlag);
       finalArgs = [jsEntry, ...args];
     } else {
       command = process.env.ComSpec || "cmd.exe";
