@@ -1,0 +1,435 @@
+/* ==========================================================================
+   Claude Code + Teamwork — Shared Frontend Types & Normalizers
+   Matches @backend's exact 11 app_* tool schemas with defensive fallbacks.
+   ========================================================================== */
+
+export type PermissionMode = "plan" | "edit" | "full";
+export type ActiveTab = "code" | "teamwork" | "settings";
+export type TeamSubTab = "roster" | "board";
+
+export interface CliInstallCommands {
+  mac: string;
+  windows: string;
+  windowsNpm?: string;
+}
+
+export interface CliStatus {
+  installed: boolean;
+  binaryPath: string | null;
+  version: string | null;
+  authenticated: boolean;
+  authHint: string;
+  platform: string;
+  installCommands: CliInstallCommands;
+}
+
+export interface AppConfig {
+  workspacePath: string;
+  defaultModel: string;
+  leadModel: string;
+  workerModel: string;
+  verifierModel: string;
+  permissionMode: PermissionMode;
+  maxWorkers: number;
+  useNativeAgentTeams: boolean;
+  hasApiKey: boolean;
+  customModelIds?: string[];
+}
+
+export interface ClaudeModelInfo {
+  id: string;
+  label: string;
+  family?: string;
+  source: string;
+  description?: string;
+  createdAt?: string | number;
+  isNew?: boolean;
+}
+
+export interface ChatSessionSummary {
+  id: string;
+  title: string;
+  model: string;
+  permissionMode: PermissionMode;
+  workspacePath?: string;
+  status: string;
+  createdAt?: string | number;
+  updatedAt?: string | number;
+  costUsd?: number;
+  durationMs?: number;
+  lastError?: string;
+}
+
+export type ChatItemKind =
+  | "text"
+  | "thinking"
+  | "tool_use"
+  | "tool_result"
+  | "error"
+  | "meta";
+
+export interface ChatStreamItem {
+  seq: number;
+  timestamp?: string | number;
+  role: string;
+  kind: ChatItemKind;
+  text?: string;
+  toolName?: string;
+  toolInput?: Record<string, unknown> | string;
+  filePath?: string;
+  diff?: string;
+  output?: string;
+  isError?: boolean;
+  costUsd?: number;
+  durationMs?: number;
+  lastError?: string;
+}
+
+export interface ChatPollResponse {
+  session: ChatSessionSummary;
+  items: ChatStreamItem[];
+  liveText?: string;
+  liveThinking?: string;
+  nextSeq: number;
+}
+
+export interface TeamRunSummary {
+  id: string;
+  goal: string;
+  workspacePath?: string;
+  status: string;
+  leadModel?: string;
+  workerModel?: string;
+  verifierModel?: string;
+  maxWorkers?: number;
+  useNativeAgentTeams?: boolean;
+  verificationCriteria?: string;
+  fixRound?: number;
+  error?: string;
+  createdAt?: string | number;
+  updatedAt?: string | number;
+}
+
+export interface TeamMember {
+  name: string;
+  role: string;
+  model: string;
+  status: string;
+  taskTitle: string;
+  ownedFiles: string[];
+  currentActivity?: string;
+  summary?: string;
+  recentTools: string[];
+  outputText?: string;
+}
+
+export interface TeamBoardPost {
+  seq: number;
+  timestamp?: string | number;
+  from: string;
+  to: string;
+  kind: string;
+  text: string;
+}
+
+export interface TeamPollResponse {
+  run: TeamRunSummary;
+  members: TeamMember[];
+  board: TeamBoardPost[];
+  nextSeq: number;
+}
+
+export interface BackendAppState {
+  cli: CliStatus;
+  config: AppConfig;
+  models: ClaudeModelInfo[];
+  lastModelsSync: string | number | null;
+  sessions: ChatSessionSummary[];
+  teamRuns: TeamRunSummary[];
+}
+
+export interface SaveConfigPayload {
+  workspacePath?: string;
+  defaultModel?: string;
+  leadModel?: string;
+  workerModel?: string;
+  verifierModel?: string;
+  permissionMode?: PermissionMode;
+  maxWorkers?: number;
+  useNativeAgentTeams?: boolean;
+  anthropicApiKey?: string;
+  customModelId?: string;
+  removeCustomModelId?: string;
+}
+
+const DEFAULT_MAC_INSTALL = "curl -fsSL https://claude.ai/install.sh | bash";
+const DEFAULT_WIN_INSTALL = "irm https://claude.ai/install.ps1 | iex";
+const DEFAULT_WIN_NPM = "npm install -g @anthropic-ai/claude-code";
+
+export const EVERGREEN_ALIAS_IDS = new Set([
+  "default",
+  "sonnet",
+  "opus",
+  "haiku",
+  "opusplan",
+]);
+
+function asRecord(val: unknown): Record<string, unknown> {
+  return val && typeof val === "object" ? (val as Record<string, unknown>) : {};
+}
+
+function asString(val: unknown, fallback = ""): string {
+  return typeof val === "string" ? val : fallback;
+}
+
+function asBool(val: unknown, fallback = false): boolean {
+  return typeof val === "boolean" ? val : fallback;
+}
+
+function asNumber(val: unknown, fallback = 0): number {
+  return typeof val === "number" && Number.isFinite(val) ? val : fallback;
+}
+
+export function normalizePermissionMode(val: unknown): PermissionMode {
+  if (val === "plan" || val === "edit" || val === "full") {
+    return val;
+  }
+  return "edit";
+}
+
+export function normalizeSessionSummary(raw: unknown): ChatSessionSummary {
+  const r = asRecord(raw);
+  const id = asString(r.id) || asString(r.sessionId) || "session";
+  return {
+    id,
+    title: asString(r.title) || asString(r.preview) || "Claude Session",
+    model: asString(r.model, "default"),
+    permissionMode: normalizePermissionMode(r.permissionMode),
+    workspacePath: typeof r.workspacePath === "string" ? r.workspacePath : undefined,
+    status: asString(r.status, "idle"),
+    createdAt:
+      typeof r.createdAt === "string" || typeof r.createdAt === "number"
+        ? r.createdAt
+        : undefined,
+    updatedAt:
+      typeof r.updatedAt === "string" || typeof r.updatedAt === "number"
+        ? r.updatedAt
+        : undefined,
+    costUsd:
+      typeof r.costUsd === "number"
+        ? r.costUsd
+        : typeof r.totalCostUsd === "number"
+          ? r.totalCostUsd
+          : undefined,
+    durationMs: typeof r.durationMs === "number" ? r.durationMs : undefined,
+    lastError: typeof r.lastError === "string" ? r.lastError : undefined,
+  };
+}
+
+export function normalizeTeamRunSummary(raw: unknown): TeamRunSummary {
+  const r = asRecord(raw);
+  const id = asString(r.id) || asString(r.runId) || "run";
+  return {
+    id,
+    goal: asString(r.goal, "Teamwork Run"),
+    workspacePath: typeof r.workspacePath === "string" ? r.workspacePath : undefined,
+    status: asString(r.status, "planning"),
+    leadModel: typeof r.leadModel === "string" ? r.leadModel : undefined,
+    workerModel: typeof r.workerModel === "string" ? r.workerModel : undefined,
+    verifierModel: typeof r.verifierModel === "string" ? r.verifierModel : undefined,
+    maxWorkers: typeof r.maxWorkers === "number" ? r.maxWorkers : undefined,
+    useNativeAgentTeams:
+      typeof r.useNativeAgentTeams === "boolean" ? r.useNativeAgentTeams : undefined,
+    verificationCriteria:
+      typeof r.verificationCriteria === "string" ? r.verificationCriteria : undefined,
+    fixRound: typeof r.fixRound === "number" ? r.fixRound : undefined,
+    error: typeof r.error === "string" ? r.error : undefined,
+    createdAt:
+      typeof r.createdAt === "string" || typeof r.createdAt === "number"
+        ? r.createdAt
+        : undefined,
+    updatedAt:
+      typeof r.updatedAt === "string" || typeof r.updatedAt === "number"
+        ? r.updatedAt
+        : undefined,
+  };
+}
+
+export function normalizeModel(raw: unknown): ClaudeModelInfo | null {
+  const r = asRecord(raw);
+  const id = asString(r.id).trim();
+  if (!id) return null;
+  return {
+    id,
+    label: asString(r.label) || id,
+    family: typeof r.family === "string" ? r.family : undefined,
+    source: asString(r.source, EVERGREEN_ALIAS_IDS.has(id) ? "alias" : "catalog"),
+    description: typeof r.description === "string" ? r.description : undefined,
+    createdAt:
+      typeof r.createdAt === "string" || typeof r.createdAt === "number"
+        ? r.createdAt
+        : undefined,
+    isNew: asBool(r.isNew, false),
+  };
+}
+
+export function normalizeConfig(raw: unknown): AppConfig {
+  const r = asRecord(raw);
+  const customArr = Array.isArray(r.customModelIds)
+    ? r.customModelIds.filter((x): x is string => typeof x === "string")
+    : Array.isArray(r.customModels)
+      ? r.customModels.filter((x): x is string => typeof x === "string")
+      : undefined;
+
+  return {
+    workspacePath: asString(r.workspacePath, ""),
+    defaultModel: asString(r.defaultModel, "default"),
+    leadModel: asString(r.leadModel, ""),
+    workerModel: asString(r.workerModel, ""),
+    verifierModel: asString(r.verifierModel, ""),
+    permissionMode: normalizePermissionMode(r.permissionMode),
+    maxWorkers: Math.min(6, Math.max(2, asNumber(r.maxWorkers, 3))),
+    useNativeAgentTeams: asBool(r.useNativeAgentTeams, false),
+    hasApiKey: asBool(r.hasApiKey, false),
+    customModelIds: customArr,
+  };
+}
+
+export function normalizeAppState(raw: unknown): BackendAppState | null {
+  const r = asRecord(raw);
+  if (!r.cli && !r.config && !r.models) {
+    return null;
+  }
+  const cliRaw = asRecord(r.cli);
+  const cmdsRaw = asRecord(cliRaw.installCommands);
+
+  const modelsRaw = Array.isArray(r.models) ? r.models : [];
+  const models: ClaudeModelInfo[] = [];
+  for (const m of modelsRaw) {
+    const nm = normalizeModel(m);
+    if (nm) models.push(nm);
+  }
+  if (models.length === 0) {
+    models.push(
+      { id: "default", label: "Auto — Latest Claude Default", source: "alias" },
+      { id: "sonnet", label: "Claude Sonnet — Latest", source: "alias" },
+      { id: "opus", label: "Claude Opus — Latest", source: "alias" },
+      { id: "haiku", label: "Claude Haiku — Latest", source: "alias" },
+      { id: "opusplan", label: "Opus Plan + Sonnet Execute", source: "alias" }
+    );
+  }
+
+  const sessions = Array.isArray(r.sessions)
+    ? r.sessions.map(normalizeSessionSummary)
+    : [];
+  const teamRuns = Array.isArray(r.teamRuns)
+    ? r.teamRuns.map(normalizeTeamRunSummary)
+    : [];
+
+  return {
+    cli: {
+      installed: asBool(cliRaw.installed, false),
+      binaryPath: typeof cliRaw.binaryPath === "string" ? cliRaw.binaryPath : null,
+      version: typeof cliRaw.version === "string" ? cliRaw.version : null,
+      authenticated: asBool(cliRaw.authenticated, asBool(cliRaw.installed, false)),
+      authHint: asString(
+        cliRaw.authHint,
+        "Run `claude` once in your terminal to complete browser sign-in."
+      ),
+      platform: asString(cliRaw.platform, "unknown"),
+      installCommands: {
+        mac: asString(cmdsRaw.mac, DEFAULT_MAC_INSTALL),
+        windows: asString(cmdsRaw.windows, DEFAULT_WIN_INSTALL),
+        windowsNpm: asString(cmdsRaw.windowsNpm || cmdsRaw.npm, DEFAULT_WIN_NPM),
+      },
+    },
+    config: normalizeConfig(r.config),
+    models,
+    lastModelsSync:
+      typeof r.lastModelsSync === "string" || typeof r.lastModelsSync === "number"
+        ? r.lastModelsSync
+        : null,
+    sessions,
+    teamRuns,
+  };
+}
+
+export function normalizeChatItem(raw: unknown, fallbackSeq: number): ChatStreamItem {
+  const r = asRecord(raw);
+  const rawKind = asString(r.kind, "text");
+  const validKinds: Set<string> = new Set([
+    "text",
+    "thinking",
+    "tool_use",
+    "tool_result",
+    "error",
+    "meta",
+  ]);
+  const kind = (validKinds.has(rawKind) ? rawKind : "text") as ChatItemKind;
+
+  return {
+    seq: asNumber(r.seq, fallbackSeq),
+    timestamp:
+      typeof r.timestamp === "string" || typeof r.timestamp === "number"
+        ? r.timestamp
+        : undefined,
+    role: asString(r.role, "assistant"),
+    kind,
+    text: typeof r.text === "string" ? r.text : undefined,
+    toolName: typeof r.toolName === "string" ? r.toolName : undefined,
+    toolInput:
+      r.toolInput && typeof r.toolInput === "object"
+        ? (r.toolInput as Record<string, unknown>)
+        : typeof r.toolInput === "string"
+          ? r.toolInput
+          : undefined,
+    filePath: typeof r.filePath === "string" ? r.filePath : undefined,
+    diff: typeof r.diff === "string" ? r.diff : undefined,
+    output: typeof r.output === "string" ? r.output : undefined,
+    isError: asBool(r.isError, false),
+    costUsd:
+      typeof r.costUsd === "number"
+        ? r.costUsd
+        : typeof r.totalCostUsd === "number"
+          ? r.totalCostUsd
+          : undefined,
+    durationMs: typeof r.durationMs === "number" ? r.durationMs : undefined,
+    lastError: typeof r.lastError === "string" ? r.lastError : undefined,
+  };
+}
+
+export function normalizeTeamMember(raw: unknown): TeamMember {
+  const r = asRecord(raw);
+  return {
+    name: asString(r.name, "worker"),
+    role: asString(r.role, "worker"),
+    model: asString(r.model, "default"),
+    status: asString(r.status, "waiting"),
+    taskTitle: asString(r.taskTitle, "Assigned task"),
+    ownedFiles: Array.isArray(r.ownedFiles)
+      ? r.ownedFiles.filter((f): f is string => typeof f === "string")
+      : [],
+    currentActivity:
+      typeof r.currentActivity === "string" ? r.currentActivity : undefined,
+    summary: typeof r.summary === "string" ? r.summary : undefined,
+    recentTools: Array.isArray(r.recentTools)
+      ? r.recentTools.filter((t): t is string => typeof t === "string")
+      : [],
+    outputText: typeof r.outputText === "string" ? r.outputText : undefined,
+  };
+}
+
+export function normalizeBoardPost(raw: unknown, fallbackSeq: number): TeamBoardPost {
+  const r = asRecord(raw);
+  return {
+    seq: asNumber(r.seq, fallbackSeq),
+    timestamp:
+      typeof r.timestamp === "string" || typeof r.timestamp === "number"
+        ? r.timestamp
+        : undefined,
+    from: asString(r.from, "system"),
+    to: asString(r.to, "all"),
+    kind: asString(r.kind, "progress"),
+    text: asString(r.text, ""),
+  };
+}

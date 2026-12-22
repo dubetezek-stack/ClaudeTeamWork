@@ -1,0 +1,689 @@
+import { ChildProcess, spawn } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import type { CliInfo, InstallCommands } from "./types";
+
+export const INSTALL_COMMANDS: InstallCommands = {
+  mac: "curl -fsSL https://claude.ai/install.sh | bash",
+  windows: "irm https://claude.ai/install.ps1 | iex",
+  windowsNpm: "npm install -g @anthropic-ai/claude-code",
+  linux: "curl -fsSL https://claude.ai/install.sh | bash",
+};
+
+const activeChildren = new Set<ChildProcess>();
+
+function registerCleanupHandlers(): void {
+  const cleanupAll = () => {
+    for (const child of activeChildren) {
+      try {
+        killProcessTree(child);
+      } catch {
+        // ignore cleanup errors on shutdown
+      }
+    }
+    activeChildren.clear();
+  };
+  process.once("exit", cleanupAll);
+  process.once("SIGINT", () => {
+    cleanupAll();
+    process.exit(0);
+  });
+  process.once("SIGTERM", () => {
+    cleanupAll();
+    process.exit(0);
+  });
+}
+
+registerCleanupHandlers();
+
+export function isWindows(platform: NodeJS.Platform = process.platform): boolean {
+  return platform === "win32";
+}
+
+/**
+ * Returns cross-platform candidate directories where Claude CLI and Node
+ * binaries are commonly installed on macOS (darwin), Windows (win32), and Linux.
+ */
+export function getCandidateBinDirs(platform: NodeJS.Platform = process.platform): string[] {
+  const home = os.homedir();
+  if (isWindows(platform)) {
+    const userProfile = process.env.USERPROFILE || home;
+    const appData = process.env.APPDATA || path.join(userProfile, "AppData", "Roaming");
+    const localAppData = process.env.LOCALAPPDATA || path.join(userProfile, "AppData", "Local");
+    return [
+      path.join(userProfile, ".local", "bin"),
+      path.join(appData, "npm"),
+      path.join(localAppData, "Programs", "claude"),
+      path.join(localAppData, "Programs", "Claude"),
+      path.join(localAppData, "AnthropicClaude"),
+      path.join(userProfile, ".claude", "local"),
+      path.join(userProfile, ".claude", "bin"),
+    ];
+  }
+
+  return [
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    path.join(home, ".local", "bin"),
+    path.join(home, ".claude", "local"),
+    path.join(home, ".claude", "bin"),
+    path.join(home, ".npm-global", "bin"),
+  ];
+}
+
+/**
+ * Builds a child process environment with cross-platform PATH enrichment,
+ * handling case-insensitive Path/PATH keys properly on Windows (win32).
+ */
+export function buildEnrichedEnv(
+  extraEnv?: Record<string, string | undefined>
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  if (extraEnv) {
+    for (const [k, v] of Object.entries(extraEnv)) {
+      if (v === undefined) {
+        delete env[k];
+      } else {
+        env[k] = v;
+      }
+    }
+  }
+
+  const win = isWindows();
+  const existingPathKeys = Object.keys(env).filter((k) => k.toLowerCase() === "path");
+  const currentPathValue =
+    existingPathKeys
+      .map((k) => env[k])
+      .find((v): v is string => typeof v === "string" && v.length > 0) || "";
+
+  const existingEntries = currentPathValue
+    .split(path.delimiter)
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  const seenNorm = new Set<string>(
+    existingEntries.map((p) => (win ? p.toLowerCase() : p))
+  );
+
+  const additions: string[] = [];
+  // Ensure directory containing current node binary is also reachable
+  const nodeDir = path.dirname(process.execPath);
+  const candidateDirs = [nodeDir, ...getCandidateBinDirs()];
+
+  for (const dir of candidateDirs) {
+    if (!dir) continue;
+    const norm = win ? dir.toLowerCase() : dir;
+    if (!seenNorm.has(norm)) {
+      seenNorm.add(norm);
+      additions.push(dir);
+    }
+  }
+
+  const mergedPath = [...additions, ...existingEntries].join(path.delimiter);
+
+  for (const key of existingPathKeys) {
+    delete env[key];
+  }
+  if (win) {
+    env.Path = mergedPath;
+    env.PATH = mergedPath;
+  } else {
+    env.PATH = mergedPath;
+  }
+
+  env.NO_COLOR = "1";
+  env.FORCE_COLOR = "0";
+
+  return env;
+}
+
+function isFile(filePath: string): boolean {
+  try {
+    return fs.statSync(filePath).isFile();
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Locates the Claude CLI executable across macOS, Windows, and Linux,
+ * honoring CLAUDE_TEAMWORK_MOCK_BIN when set for deterministic verification.
+ */
+export function locateClaudeBinary(): string | null {
+  const mockBin = process.env.CLAUDE_TEAMWORK_MOCK_BIN?.trim();
+  if (mockBin) {
+    const resolvedMock = path.resolve(mockBin);
+    return isFile(resolvedMock) ? resolvedMock : null;
+  }
+
+  const win = isWindows();
+  const env = buildEnrichedEnv();
+  const pathStr = env.PATH || env.Path || "";
+  const searchDirs = [
+    ...pathStr.split(path.delimiter).map((d) => d.trim()).filter(Boolean),
+    ...getCandidateBinDirs(),
+  ];
+
+  const binaryNames = win
+    ? ["claude.exe", "claude.cmd", "claude.bat", "claude"]
+    : ["claude"];
+
+  const seenDirs = new Set<string>();
+  for (const dir of searchDirs) {
+    const key = win ? dir.toLowerCase() : dir;
+    if (seenDirs.has(key)) continue;
+    seenDirs.add(key);
+
+    for (const binName of binaryNames) {
+      const candidate = path.join(dir, binName);
+      if (isFile(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  // Additional npm global node_modules direct JS check on Windows
+  if (win) {
+    const userProfile = process.env.USERPROFILE || os.homedir();
+    const appData = process.env.APPDATA || path.join(userProfile, "AppData", "Roaming");
+    const directNpmCli = path.join(
+      appData,
+      "npm",
+      "node_modules",
+      "@anthropic-ai",
+      "claude-code",
+      "cli.js"
+    );
+    if (isFile(directNpmCli)) {
+      return directNpmCli;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Checks if a file is a Node.js script (by extension or shebang) so it can be
+ * executed directly via process.execPath across Windows and macOS without relying on chmod/cmd.exe.
+ */
+function isNodeScriptFile(filePath: string): boolean {
+  const lower = filePath.toLowerCase();
+  if (lower.endsWith(".js") || lower.endsWith(".mjs") || lower.endsWith(".cjs")) {
+    return true;
+  }
+  try {
+    const fd = fs.openSync(filePath, "r");
+    try {
+      const buf = Buffer.alloc(64);
+      const bytes = fs.readSync(fd, buf, 0, 64, 0);
+      const head = buf.toString("utf8", 0, bytes);
+      return head.startsWith("#!") && /\bnode\b/i.test(head.split(/\r?\n/, 1)[0] || "");
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * On Windows, npm global wrappers (`claude.cmd`) delegate to a JS entrypoint
+ * (`"%~dp0\node_modules\@anthropic-ai\claude-code\cli.js" %*`).
+ * Resolving the JS entrypoint lets us invoke `node.exe` directly with `shell: false`,
+ * completely avoiding cmd.exe quoting pitfalls and 8191-char command line limits.
+ */
+export function resolveWindowsCmdJsEntrypoint(cmdFilePath: string): string | null {
+  try {
+    const content = fs.readFileSync(cmdFilePath, "utf8");
+    const cmdDir = path.dirname(cmdFilePath);
+    const regex = /%~dp0[\\/]?([^"\r\n]+?\.(?:m|c)?js)\b/gi;
+    let match: RegExpExecArray | null;
+    while ((match = regex.exec(content)) !== null) {
+      const rel = match[1].replace(/[\\/]+/g, path.sep);
+      const candidate = path.resolve(cmdDir, rel);
+      if (isFile(candidate)) {
+        return candidate;
+      }
+    }
+  } catch {
+    // ignore read errors and fall back to safe cmd.exe wrapper
+  }
+  return null;
+}
+
+/**
+ * Safely quotes arguments for `cmd.exe /d /s /c ""cmdPath" "arg1" ..."` on Windows
+ * when running a non-JS `.cmd` or `.bat` batch file without shell injection.
+ */
+export function buildSafeWindowsCmdInvocation(cmdPath: string, args: string[]): string {
+  const quoteForCmd = (val: string): string => {
+    // Replace newlines responsibly and escape internal double quotes and % expansion
+    const cleaned = val.replace(/\r?\n/g, " ").replace(/%/g, "%%").replace(/"/g, '""');
+    // Escape cmd meta-characters outside/inside quotes defensively
+    return `"${cleaned}"`;
+  };
+  const parts = [quoteForCmd(cmdPath), ...args.map(quoteForCmd)];
+  return `"${parts.join(" ")}"`;
+}
+
+export interface SpawnClaudeOptions {
+  cwd?: string;
+  env?: Record<string, string | undefined>;
+  binaryPath?: string;
+}
+
+export function resolveValidWorkingDirectory(requestedCwd?: string): string {
+  if (requestedCwd && requestedCwd.trim()) {
+    const resolved = path.resolve(requestedCwd.trim());
+    try {
+      if (fs.statSync(resolved).isDirectory()) {
+        return resolved;
+      }
+    } catch {
+      // fall through
+    }
+  }
+  try {
+    const procCwd = process.cwd();
+    if (fs.statSync(procCwd).isDirectory()) {
+      return procCwd;
+    }
+  } catch {
+    // fall through
+  }
+  return os.homedir();
+}
+
+/**
+ * Spawns the Claude CLI cleanly on macOS, Windows, and Linux:
+ * - Closes stdin (`"ignore"`) so `claude -p` never hangs waiting for TTY input
+ * - Sets `windowsHide: true` so no console window flashes on Windows
+ * - Safely handles `.js`/`.mjs` scripts, `.exe` binaries, and Windows `.cmd` wrappers
+ */
+export function spawnClaudeProcess(
+  args: string[],
+  options: SpawnClaudeOptions = {}
+): ChildProcess {
+  const binaryPath = options.binaryPath || locateClaudeBinary();
+  if (!binaryPath) {
+    throw new Error(
+      "Claude CLI binary not found. Please install Claude Code (`curl -fsSL https://claude.ai/install.sh | bash` on macOS or `irm https://claude.ai/install.ps1 | iex` on Windows)."
+    );
+  }
+
+  const cwd = resolveValidWorkingDirectory(options.cwd);
+  const env = buildEnrichedEnv(options.env);
+  const win = isWindows();
+  const lowerBin = binaryPath.toLowerCase();
+
+  let command = binaryPath;
+  let finalArgs = args;
+  let windowsVerbatimArguments = false;
+
+  if (isNodeScriptFile(binaryPath)) {
+    command = process.execPath;
+    finalArgs = [binaryPath, ...args];
+  } else if (win && (lowerBin.endsWith(".cmd") || lowerBin.endsWith(".bat"))) {
+    const jsEntry = resolveWindowsCmdJsEntrypoint(binaryPath);
+    if (jsEntry) {
+      command = process.execPath;
+      finalArgs = [jsEntry, ...args];
+    } else {
+      command = process.env.ComSpec || "cmd.exe";
+      finalArgs = ["/d", "/s", "/c", buildSafeWindowsCmdInvocation(binaryPath, args)];
+      windowsVerbatimArguments = true;
+    }
+  }
+
+  const child = spawn(command, finalArgs, {
+    cwd,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+    windowsHide: true,
+    shell: false,
+    windowsVerbatimArguments,
+    detached: !win,
+  });
+
+  activeChildren.add(child);
+  child.once("close", () => {
+    activeChildren.delete(child);
+  });
+  child.once("error", () => {
+    activeChildren.delete(child);
+  });
+
+  return child;
+}
+
+/**
+ * Terminates an entire spawned Claude process tree across Windows (`taskkill /T /F`)
+ * and POSIX (`SIGTERM` process group -> `SIGKILL` escalation).
+ */
+export function killProcessTree(child: ChildProcess | null | undefined): void {
+  if (!child || child.pid === undefined) return;
+  const pid = child.pid;
+  activeChildren.delete(child);
+
+  if (isWindows()) {
+    try {
+      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        windowsHide: true,
+        stdio: "ignore",
+        shell: false,
+      });
+      killer.once("error", () => {
+        try {
+          child.kill();
+        } catch {
+          // ignore
+        }
+      });
+    } catch {
+      try {
+        child.kill();
+      } catch {
+        // ignore
+      }
+    }
+    return;
+  }
+
+  // POSIX: signal entire detached process group (-pid), falling back to direct child.kill
+  try {
+    process.kill(-pid, "SIGTERM");
+  } catch {
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      // already exited
+    }
+  }
+
+  const timer = setTimeout(() => {
+    try {
+      process.kill(-pid, "SIGKILL");
+    } catch {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // already exited
+      }
+    }
+  }, 1500);
+  timer.unref();
+}
+
+interface ExecResult {
+  code: number | null;
+  stdout: string;
+  stderr: string;
+  timedOut: boolean;
+}
+
+export function runClaudeQuickCommand(
+  args: string[],
+  binaryPath: string,
+  timeoutMs = 4000,
+  extraEnv?: Record<string, string | undefined>
+): Promise<ExecResult> {
+  return new Promise((resolve) => {
+    let child: ChildProcess;
+    try {
+      child = spawnClaudeProcess(args, { binaryPath, env: extraEnv });
+    } catch (err) {
+      resolve({
+        code: -1,
+        stdout: "",
+        stderr: err instanceof Error ? err.message : String(err),
+        timedOut: false,
+      });
+      return;
+    }
+
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+    let settled = false;
+
+    const finish = (code: number | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ code, stdout, stderr, timedOut });
+    };
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killProcessTree(child);
+      finish(null);
+    }, timeoutMs);
+    timer.unref();
+
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      if (stdout.length < 65536) {
+        stdout += chunk.toString();
+      }
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (stderr.length < 65536) {
+        stderr += chunk.toString();
+      }
+    });
+    child.once("error", (err) => {
+      stderr += err.message;
+      finish(-1);
+    });
+    child.once("close", (code) => {
+      finish(code);
+    });
+  });
+}
+
+function readJsonFileSafe(filePath: string): Record<string, unknown> | null {
+  try {
+    if (!isFile(filePath)) return null;
+    const stat = fs.statSync(filePath);
+    if (stat.size > 5 * 1024 * 1024) return null;
+    const raw = fs.readFileSync(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? (parsed as Record<string, unknown>) : null;
+  } catch {
+    return null;
+  }
+}
+
+function checkLocalConfigAuth(configuredApiKey?: string): {
+  authenticated: boolean;
+  hint: string;
+} {
+  if (configuredApiKey && configuredApiKey.trim()) {
+    return {
+      authenticated: true,
+      hint: "Authenticated via plugin Anthropic API key",
+    };
+  }
+  if (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim()) {
+    return {
+      authenticated: true,
+      hint: "Authenticated via ANTHROPIC_API_KEY environment variable",
+    };
+  }
+
+  const home = os.homedir();
+  const claudeJson = readJsonFileSafe(path.join(home, ".claude.json"));
+  if (claudeJson) {
+    if (
+      claudeJson.oauthAccount ||
+      claudeJson.primaryApiKey ||
+      claudeJson.claudeAiOauth ||
+      claudeJson.storedClaudeAiLogin === true
+    ) {
+      return {
+        authenticated: true,
+        hint: "Logged in via local Claude Code profile (~/.claude.json)",
+      };
+    }
+  }
+
+  const credentialsJson = readJsonFileSafe(
+    path.join(home, ".claude", ".credentials.json")
+  );
+  if (credentialsJson && Object.keys(credentialsJson).length > 0) {
+    return {
+      authenticated: true,
+      hint: "Authenticated via Claude Code credentials store",
+    };
+  }
+
+  const settingsJson = readJsonFileSafe(path.join(home, ".claude", "settings.json"));
+  if (settingsJson) {
+    const envBlock =
+      settingsJson.env && typeof settingsJson.env === "object"
+        ? (settingsJson.env as Record<string, unknown>)
+        : null;
+    if (
+      settingsJson.apiKeyHelper ||
+      (envBlock &&
+        (envBlock.ANTHROPIC_API_KEY ||
+          envBlock.CLAUDE_CODE_USE_BEDROCK ||
+          envBlock.CLAUDE_CODE_USE_VERTEX))
+    ) {
+      return {
+        authenticated: true,
+        hint: "Authenticated via ~/.claude/settings.json provider configuration",
+      };
+    }
+  }
+
+  return {
+    authenticated: false,
+    hint: "Run `claude` in your terminal once to sign in with your Claude Pro/Max/Team account (or configure an optional Anthropic API key in Settings).",
+  };
+}
+
+let cachedCliDetection: {
+  key: string;
+  expiresAt: number;
+  info: CliInfo;
+} | null = null;
+
+export function invalidateCliCache(): void {
+  cachedCliDetection = null;
+}
+
+/**
+ * Detects whether Claude CLI is installed, resolves its version safely,
+ * checks authentication state, and returns cross-platform install guidance.
+ */
+export async function detectClaudeCli(
+  configuredApiKey?: string,
+  forceRefresh = false
+): Promise<CliInfo> {
+  const mockBin = process.env.CLAUDE_TEAMWORK_MOCK_BIN?.trim() || "";
+  const hasKey = Boolean(
+    (configuredApiKey && configuredApiKey.trim()) ||
+      (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim())
+  );
+  const cacheKey = `${mockBin}|${hasKey}`;
+
+  if (
+    !forceRefresh &&
+    cachedCliDetection &&
+    cachedCliDetection.key === cacheKey &&
+    Date.now() < cachedCliDetection.expiresAt
+  ) {
+    return cachedCliDetection.info;
+  }
+
+  const binaryPath = locateClaudeBinary();
+  if (!binaryPath) {
+    const missingInfo: CliInfo = {
+      installed: false,
+      binaryPath: null,
+      version: null,
+      authenticated: false,
+      authHint: isWindows()
+        ? `Claude CLI not detected. Run \`${INSTALL_COMMANDS.windows}\` in PowerShell (or \`${INSTALL_COMMANDS.windowsNpm}\`), then run \`claude\` to sign in.`
+        : `Claude CLI not detected. Run \`${INSTALL_COMMANDS.mac}\` in Terminal, then run \`claude\` to sign in.`,
+      platform: process.platform,
+      installCommands: INSTALL_COMMANDS,
+    };
+    cachedCliDetection = {
+      key: cacheKey,
+      expiresAt: Date.now() + 5000,
+      info: missingInfo,
+    };
+    return missingInfo;
+  }
+
+  const verRes = await runClaudeQuickCommand(["--version"], binaryPath, 4500);
+  const combinedOut = `${verRes.stdout}\n${verRes.stderr}`.trim();
+  const versionMatch = combinedOut.match(/\b(\d+\.\d+\.\d+(?:-[a-z0-9.]+)?)\b/i);
+  const version =
+    versionMatch?.[1] ||
+    (combinedOut.split(/\r?\n/)[0]?.trim().slice(0, 64) || null);
+  const installed = verRes.code === 0 || Boolean(version);
+
+  let authenticated = false;
+  let authHint = "";
+
+  if (mockBin && installed) {
+    authenticated = true;
+    authHint = "Connected via mock Claude CLI (CLAUDE_TEAMWORK_MOCK_BIN)";
+  } else if (installed) {
+    const localAuth = checkLocalConfigAuth(configuredApiKey);
+    if (localAuth.authenticated) {
+      authenticated = true;
+      authHint = localAuth.hint;
+    } else {
+      // Query `claude auth status` (supported in Claude Code 2.x, outputs JSON)
+      const authRes = await runClaudeQuickCommand(["auth", "status"], binaryPath, 3000);
+      const trimmed = authRes.stdout.trim();
+      if (trimmed.startsWith("{")) {
+        try {
+          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+          if (parsed.loggedIn === true) {
+            authenticated = true;
+            const method =
+              typeof parsed.authMethod === "string" ? parsed.authMethod : "Claude CLI";
+            const tier =
+              typeof parsed.subscriptionType === "string"
+                ? ` (${parsed.subscriptionType})`
+                : "";
+            authHint = `Signed in via ${method}${tier}`;
+          } else {
+            authenticated = false;
+            authHint = localAuth.hint;
+          }
+        } catch {
+          authenticated = localAuth.authenticated;
+          authHint = localAuth.hint;
+        }
+      } else {
+        authenticated = localAuth.authenticated;
+        authHint = localAuth.hint;
+      }
+    }
+  } else {
+    authHint = `Found binary at ${binaryPath}, but \`claude --version\` failed (${combinedOut || "exit " + verRes.code}).`;
+  }
+
+  const info: CliInfo = {
+    installed,
+    binaryPath,
+    version,
+    authenticated,
+    authHint,
+    platform: process.platform,
+    installCommands: INSTALL_COMMANDS,
+  };
+
+  cachedCliDetection = {
+    key: cacheKey,
+    expiresAt: Date.now() + 10000,
+    info,
+  };
+  return info;
+}

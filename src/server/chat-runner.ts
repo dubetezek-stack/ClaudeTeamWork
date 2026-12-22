@@ -1,0 +1,892 @@
+import { ChildProcess } from "node:child_process";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import readline from "node:readline";
+import {
+  INSTALL_COMMANDS,
+  isWindows,
+  killProcessTree,
+  locateClaudeBinary,
+  resolveValidWorkingDirectory,
+  spawnClaudeProcess,
+} from "./platform";
+import {
+  allowedToolsForMode,
+  type ChatItem,
+  type ChatSessionRecord,
+  type ChatSessionSummary,
+  type PermissionMode,
+} from "./types";
+
+/**
+ * Generates a clean unified diff preview (`--- a/...`, `+++ b/...`, `-` / `+` lines)
+ * for Edit, MultiEdit, and Write tool_use cards.
+ */
+export function buildToolDiffPreview(
+  toolName: string,
+  toolInput: Record<string, unknown>,
+  workspacePath: string
+): { filePath?: string; diff?: string } {
+  const rawPath =
+    (typeof toolInput.file_path === "string" && toolInput.file_path) ||
+    (typeof toolInput.filePath === "string" && toolInput.filePath) ||
+    (typeof toolInput.path === "string" && toolInput.path) ||
+    (typeof toolInput.notebook_path === "string" && toolInput.notebook_path) ||
+    undefined;
+
+  const absPath = rawPath
+    ? path.isAbsolute(rawPath)
+      ? rawPath
+      : path.resolve(workspacePath, rawPath)
+    : undefined;
+
+  const displayRel = absPath
+    ? path.relative(workspacePath, absPath).startsWith("..")
+      ? absPath
+      : path.relative(workspacePath, absPath) || path.basename(absPath)
+    : rawPath || "file";
+
+  const normLabel = displayRel.replace(/\\/g, "/");
+  const lowerTool = toolName.toLowerCase();
+
+  if (lowerTool === "edit" || lowerTool === "str_replace_editor") {
+    const oldStr =
+      typeof toolInput.old_string === "string"
+        ? toolInput.old_string
+        : typeof toolInput.oldString === "string"
+          ? toolInput.oldString
+          : typeof toolInput.old_str === "string"
+            ? toolInput.old_str
+            : null;
+    const newStr =
+      typeof toolInput.new_string === "string"
+        ? toolInput.new_string
+        : typeof toolInput.newString === "string"
+          ? toolInput.newString
+          : typeof toolInput.new_str === "string"
+            ? toolInput.new_str
+            : null;
+
+    if (oldStr !== null || newStr !== null) {
+      const diff = formatUnifiedHunk(normLabel, oldStr ?? "", newStr ?? "");
+      return { filePath: absPath, diff };
+    }
+  }
+
+  if (lowerTool === "multiedit" && Array.isArray(toolInput.edits)) {
+    const hunks: string[] = [`--- a/${normLabel}`, `+++ b/${normLabel}`];
+    for (const edit of toolInput.edits) {
+      if (edit && typeof edit === "object") {
+        const e = edit as Record<string, unknown>;
+        const o = typeof e.old_string === "string" ? e.old_string : "";
+        const n = typeof e.new_string === "string" ? e.new_string : "";
+        hunks.push(...formatHunkBody(o, n));
+      }
+    }
+    return { filePath: absPath, diff: hunks.join("\n") };
+  }
+
+  if (lowerTool === "write" || lowerTool === "create_file") {
+    const content =
+      typeof toolInput.content === "string"
+        ? toolInput.content
+        : typeof toolInput.file_text === "string"
+          ? toolInput.file_text
+          : null;
+    if (content !== null) {
+      let existing = "";
+      let existed = false;
+      if (absPath) {
+        try {
+          if (fs.existsSync(absPath) && fs.statSync(absPath).size <= 120_000) {
+            existing = fs.readFileSync(absPath, "utf8");
+            existed = true;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      const newLines = content.split(/\r?\n/);
+      const maxPreviewLines = 80;
+      const slicedNew = newLines.slice(0, maxPreviewLines);
+      if (!existed) {
+        const lines = [
+          "--- /dev/null",
+          `+++ b/${normLabel}`,
+          `@@ -0,0 +1,${slicedNew.length} @@`,
+          ...slicedNew.map((l) => `+${l}`),
+        ];
+        if (newLines.length > maxPreviewLines) {
+          lines.push(`+... (${newLines.length - maxPreviewLines} more lines)`);
+        }
+        return { filePath: absPath, diff: lines.join("\n") };
+      }
+      return {
+        filePath: absPath,
+        diff: formatUnifiedHunk(normLabel, existing, content, maxPreviewLines),
+      };
+    }
+  }
+
+  return { filePath: absPath };
+}
+
+function formatHunkBody(
+  oldStr: string,
+  newStr: string,
+  maxLines = 80
+): string[] {
+  const oldLines = oldStr ? oldStr.split(/\r?\n/) : [];
+  const newLines = newStr ? newStr.split(/\r?\n/) : [];
+  const shownOld = oldLines.slice(0, maxLines);
+  const shownNew = newLines.slice(0, maxLines);
+  const body: string[] = [
+    `@@ -1,${shownOld.length} +1,${shownNew.length} @@`,
+    ...shownOld.map((l) => `-${l}`),
+    ...shownNew.map((l) => `+${l}`),
+  ];
+  if (oldLines.length > maxLines || newLines.length > maxLines) {
+    body.push(" ... (diff truncated for preview)");
+  }
+  return body;
+}
+
+function formatUnifiedHunk(
+  label: string,
+  oldStr: string,
+  newStr: string,
+  maxLines = 80
+): string {
+  return [`--- a/${label}`, `+++ b/${label}`, ...formatHunkBody(oldStr, newStr, maxLines)].join(
+    "\n"
+  );
+}
+
+export function extractToolResultOutput(content: unknown): string {
+  if (typeof content === "string") {
+    return content;
+  }
+  if (Array.isArray(content)) {
+    return content
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object") {
+          const obj = part as Record<string, unknown>;
+          if (typeof obj.text === "string") return obj.text;
+          if (typeof obj.content === "string") return obj.content;
+        }
+        return JSON.stringify(part);
+      })
+      .join("\n");
+  }
+  if (content && typeof content === "object") {
+    const obj = content as Record<string, unknown>;
+    if (typeof obj.text === "string") return obj.text;
+    if (typeof obj.stdout === "string") {
+      return obj.stderr ? `${obj.stdout}\n${String(obj.stderr)}` : obj.stdout;
+    }
+    return JSON.stringify(content, null, 2);
+  }
+  return content === undefined || content === null ? "" : String(content);
+}
+
+export function summarizeToolCall(
+  toolName: string,
+  toolInput: Record<string, unknown>
+): string {
+  const file =
+    toolInput.file_path ?? toolInput.filePath ?? toolInput.path ?? toolInput.pattern;
+  if (typeof toolInput.command === "string") {
+    return `${toolName}: ${toolInput.command.slice(0, 120)}`;
+  }
+  if (typeof file === "string") {
+    return `${toolName}: ${file}`;
+  }
+  return toolName;
+}
+
+export function toSessionSummary(rec: ChatSessionRecord): ChatSessionSummary {
+  return {
+    id: rec.id,
+    title: rec.title,
+    claudeSessionId: rec.claudeSessionId ?? null,
+    model: rec.model,
+    permissionMode: rec.permissionMode,
+    workspacePath: rec.workspacePath,
+    status: rec.status,
+    createdAt: rec.createdAt,
+    updatedAt: rec.updatedAt,
+    totalCostUsd: rec.totalCostUsd,
+    lastError: rec.lastError,
+    itemCount: rec.items.length,
+  };
+}
+
+export interface SendChatInput {
+  sessionId?: string;
+  prompt: string;
+  model?: string;
+  permissionMode?: PermissionMode;
+  workspacePath?: string;
+}
+
+export class ChatSessionManager {
+  private readonly sessionsFilePath: string;
+  private sessions = new Map<string, ChatSessionRecord>();
+  private activeProcs = new Map<string, ChildProcess>();
+
+  constructor(dataDir: string) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    this.sessionsFilePath = path.join(dataDir, "sessions.json");
+    this.loadSessions();
+  }
+
+  private loadSessions(): void {
+    try {
+      if (!fs.existsSync(this.sessionsFilePath)) return;
+      const raw = fs.readFileSync(this.sessionsFilePath, "utf8");
+      const parsed = JSON.parse(raw) as ChatSessionRecord[];
+      if (!Array.isArray(parsed)) return;
+      for (const rec of parsed) {
+        if (!rec || typeof rec.id !== "string") continue;
+        // Reset stale "running" status from previous server lifecycle
+        if (rec.status === "running") {
+          rec.status = "stopped";
+        }
+        rec.liveText = undefined;
+        rec.liveThinking = undefined;
+        if (!Array.isArray(rec.items)) rec.items = [];
+        this.sessions.set(rec.id, rec);
+      }
+    } catch {
+      // start fresh if corrupted
+    }
+  }
+
+  private saveSessions(): void {
+    try {
+      const list = Array.from(this.sessions.values())
+        .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+        .slice(0, 60)
+        .map((s) => ({
+          ...s,
+          liveText: undefined,
+          liveThinking: undefined,
+        }));
+      fs.writeFileSync(this.sessionsFilePath, JSON.stringify(list, null, 2), "utf8");
+    } catch {
+      // ignore persistence errors
+    }
+  }
+
+  public listSummaries(): ChatSessionSummary[] {
+    return Array.from(this.sessions.values())
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .map(toSessionSummary);
+  }
+
+  private nextItemSeq(session: ChatSessionRecord): number {
+    const last = session.items[session.items.length - 1];
+    return last ? last.seq + 1 : 1;
+  }
+
+  private appendItem(
+    session: ChatSessionRecord,
+    partial: Omit<ChatItem, "seq" | "timestamp">
+  ): ChatItem {
+    const item: ChatItem = {
+      ...partial,
+      seq: this.nextItemSeq(session),
+      timestamp: new Date().toISOString(),
+    };
+    session.items.push(item);
+    session.updatedAt = item.timestamp;
+    return item;
+  }
+
+  public sendMessage(
+    input: SendChatInput,
+    defaults: {
+      model: string;
+      permissionMode: PermissionMode;
+      workspacePath: string;
+      anthropicApiKey?: string;
+    }
+  ): { sessionId: string; status: ChatSessionRecord["status"] } {
+    const prompt = input.prompt.trim();
+    if (!prompt) {
+      throw new Error("Prompt cannot be empty.");
+    }
+
+    let session = input.sessionId ? this.sessions.get(input.sessionId) : undefined;
+    if (session && this.activeProcs.has(session.id)) {
+      this.stopSession(session.id);
+    }
+
+    const now = new Date().toISOString();
+    const model = (input.model?.trim() || session?.model || defaults.model || "default");
+    const permissionMode =
+      input.permissionMode || session?.permissionMode || defaults.permissionMode || "edit";
+    const workspacePath = resolveValidWorkingDirectory(
+      input.workspacePath || session?.workspacePath || defaults.workspacePath
+    );
+
+    if (!session) {
+      const id =
+        input.sessionId?.trim() || `chat_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`;
+      const cleanTitle = prompt.replace(/\s+/g, " ").slice(0, 64);
+      session = {
+        id,
+        title: cleanTitle || "New Claude Session",
+        claudeSessionId: null,
+        model,
+        permissionMode,
+        workspacePath,
+        status: "running",
+        createdAt: now,
+        updatedAt: now,
+        totalCostUsd: 0,
+        items: [],
+      };
+      this.sessions.set(id, session);
+    } else {
+      session.model = model;
+      session.permissionMode = permissionMode;
+      session.workspacePath = workspacePath;
+      session.status = "running";
+      session.lastError = undefined;
+      session.updatedAt = now;
+    }
+
+    session.liveText = undefined;
+    session.liveThinking = undefined;
+
+    this.appendItem(session, {
+      role: "user",
+      kind: "text",
+      text: prompt,
+    });
+
+    const binaryPath = locateClaudeBinary();
+    if (!binaryPath) {
+      const setupHelp = isWindows()
+        ? `Claude Code CLI was not found on this Windows PC.\n\nInstall it in PowerShell:\n  ${INSTALL_COMMANDS.windows}\nOr via npm:\n  ${INSTALL_COMMANDS.windowsNpm}\n\nThen run \`claude\` once in your terminal to sign in with your Claude account.`
+        : `Claude Code CLI was not found on this Mac.\n\nInstall it in Terminal:\n  ${INSTALL_COMMANDS.mac}\n\nThen run \`claude\` once in your terminal to sign in with your Claude account.`;
+      session.status = "error";
+      session.lastError = "Claude CLI not installed";
+      this.appendItem(session, {
+        role: "system",
+        kind: "error",
+        text: setupHelp,
+        isError: true,
+      });
+      this.saveSessions();
+      return { sessionId: session.id, status: session.status };
+    }
+
+    this.saveSessions();
+    this.spawnTurn(session, prompt, binaryPath, defaults.anthropicApiKey);
+    return { sessionId: session.id, status: session.status };
+  }
+
+  private spawnTurn(
+    session: ChatSessionRecord,
+    prompt: string,
+    binaryPath: string,
+    configuredApiKey?: string
+  ): void {
+    const args: string[] = [
+      "-p",
+      prompt,
+      "--output-format",
+      "stream-json",
+      "--verbose",
+    ];
+
+    if (session.claudeSessionId) {
+      args.push("--resume", session.claudeSessionId);
+    }
+    if (session.model && session.model !== "default") {
+      args.push("--model", session.model);
+    }
+    args.push("--allowedTools", allowedToolsForMode(session.permissionMode));
+
+    const extraEnv: Record<string, string | undefined> = {};
+    if (configuredApiKey && configuredApiKey.trim()) {
+      extraEnv.ANTHROPIC_API_KEY = configuredApiKey.trim();
+    }
+
+    const turnStartedAt = Date.now();
+    let child: ChildProcess;
+    try {
+      child = spawnClaudeProcess(args, {
+        cwd: session.workspacePath,
+        env: extraEnv,
+        binaryPath,
+      });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      session.status = "error";
+      session.lastError = msg;
+      this.appendItem(session, {
+        role: "system",
+        kind: "error",
+        text: msg,
+        isError: true,
+      });
+      this.saveSessions();
+      return;
+    }
+
+    this.activeProcs.set(session.id, child);
+
+    let stderrBuf = "";
+    const plainStdoutLines: string[] = [];
+    let emittedAssistantText = false;
+    let emittedResultEvent = false;
+    const toolNameById = new Map<string, string>();
+
+    const handleBlock = (block: Record<string, unknown>) => {
+      const bType = typeof block.type === "string" ? block.type : "";
+      if (bType === "thinking") {
+        const thought =
+          typeof block.thinking === "string"
+            ? block.thinking
+            : typeof block.text === "string"
+              ? block.text
+              : "";
+        session.liveThinking = undefined;
+        if (thought.trim()) {
+          this.appendItem(session, {
+            role: "assistant",
+            kind: "thinking",
+            text: thought,
+          });
+        }
+        return;
+      }
+
+      if (bType === "text") {
+        const txt = typeof block.text === "string" ? block.text : "";
+        session.liveText = undefined;
+        if (txt) {
+          emittedAssistantText = true;
+          this.appendItem(session, {
+            role: "assistant",
+            kind: "text",
+            text: txt,
+          });
+        }
+        return;
+      }
+
+      if (bType === "tool_use") {
+        const toolName =
+          typeof block.name === "string"
+            ? block.name
+            : typeof block.toolName === "string"
+              ? block.toolName
+              : "Tool";
+        const toolInput =
+          block.input && typeof block.input === "object"
+            ? (block.input as Record<string, unknown>)
+            : {};
+        if (typeof block.id === "string") {
+          toolNameById.set(block.id, toolName);
+        }
+        const { filePath, diff } = buildToolDiffPreview(
+          toolName,
+          toolInput,
+          session.workspacePath
+        );
+        this.appendItem(session, {
+          role: "assistant",
+          kind: "tool_use",
+          toolName,
+          toolInput,
+          filePath,
+          diff,
+          text: summarizeToolCall(toolName, toolInput),
+        });
+        return;
+      }
+
+      if (bType === "tool_result") {
+        const toolUseId =
+          typeof block.tool_use_id === "string" ? block.tool_use_id : undefined;
+        const toolName =
+          (toolUseId && toolNameById.get(toolUseId)) ||
+          (typeof block.toolName === "string" ? block.toolName : undefined);
+        const output = extractToolResultOutput(block.content ?? block.output);
+        const isErr = Boolean(block.is_error ?? block.isError);
+        this.appendItem(session, {
+          role: "tool",
+          kind: "tool_result",
+          toolName,
+          output: output.slice(0, 24000),
+          isError: isErr,
+        });
+      }
+    };
+
+    const handleStreamEvent = (evt: Record<string, unknown>) => {
+      if (typeof evt.session_id === "string" && evt.session_id.trim()) {
+        session.claudeSessionId = evt.session_id.trim();
+      } else if (typeof evt.sessionId === "string" && evt.sessionId.trim()) {
+        session.claudeSessionId = evt.sessionId.trim();
+      }
+
+      const type = typeof evt.type === "string" ? evt.type : "";
+
+      if (type === "system") {
+        return;
+      }
+
+      if (type === "stream_event" || type === "content_block_delta") {
+        const inner =
+          evt.event && typeof evt.event === "object"
+            ? (evt.event as Record<string, unknown>)
+            : evt;
+        const delta =
+          inner.delta && typeof inner.delta === "object"
+            ? (inner.delta as Record<string, unknown>)
+            : null;
+        if (delta) {
+          if (delta.type === "text_delta" && typeof delta.text === "string") {
+            session.liveText = (session.liveText || "") + delta.text;
+          } else if (
+            delta.type === "thinking_delta" &&
+            typeof delta.thinking === "string"
+          ) {
+            session.liveThinking = (session.liveThinking || "") + delta.thinking;
+          }
+        }
+        return;
+      }
+
+      if (type === "assistant") {
+        const msg =
+          evt.message && typeof evt.message === "object"
+            ? (evt.message as Record<string, unknown>)
+            : null;
+        const content = Array.isArray(msg?.content)
+          ? msg.content
+          : Array.isArray(evt.content)
+            ? evt.content
+            : null;
+        if (content) {
+          for (const blk of content) {
+            if (blk && typeof blk === "object") {
+              handleBlock(blk as Record<string, unknown>);
+            }
+          }
+        } else if (typeof evt.text === "string" && evt.text) {
+          handleBlock({ type: "text", text: evt.text });
+        }
+        return;
+      }
+
+      if (type === "user") {
+        const msg =
+          evt.message && typeof evt.message === "object"
+            ? (evt.message as Record<string, unknown>)
+            : null;
+        const content = Array.isArray(msg?.content)
+          ? msg.content
+          : Array.isArray(evt.content)
+            ? evt.content
+            : [];
+        for (const blk of content) {
+          if (blk && typeof blk === "object") {
+            const b = blk as Record<string, unknown>;
+            if (b.type === "tool_result") {
+              handleBlock(b);
+            }
+          }
+        }
+        return;
+      }
+
+      if (
+        type === "thinking" ||
+        type === "text" ||
+        type === "tool_use" ||
+        type === "tool_result"
+      ) {
+        handleBlock(evt);
+        return;
+      }
+
+      if (type === "error") {
+        const errText =
+          typeof evt.error === "string"
+            ? evt.error
+            : typeof evt.message === "string"
+              ? evt.message
+              : JSON.stringify(evt);
+        session.lastError = errText;
+        this.appendItem(session, {
+          role: "system",
+          kind: "error",
+          text: errText,
+          isError: true,
+        });
+        return;
+      }
+
+      if (type === "result") {
+        emittedResultEvent = true;
+        const isErr = Boolean(evt.is_error || evt.subtype === "error");
+        const resultText = typeof evt.result === "string" ? evt.result : "";
+
+        if (isErr) {
+          const errMsg =
+            resultText ||
+            (typeof evt.error === "string" ? evt.error : "Claude reported an execution error.");
+          session.lastError = errMsg;
+          this.appendItem(session, {
+            role: "system",
+            kind: "error",
+            text: errMsg,
+            isError: true,
+          });
+        } else if (resultText && !emittedAssistantText) {
+          if (session.liveText) session.liveText = undefined;
+          emittedAssistantText = true;
+          this.appendItem(session, {
+            role: "assistant",
+            kind: "text",
+            text: resultText,
+          });
+        }
+
+        const costUsd =
+          typeof evt.total_cost_usd === "number"
+            ? evt.total_cost_usd
+            : typeof evt.cost_usd === "number"
+              ? evt.cost_usd
+              : typeof evt.costUsd === "number"
+                ? evt.costUsd
+                : undefined;
+        const durationMs =
+          typeof evt.duration_ms === "number"
+            ? evt.duration_ms
+            : typeof evt.durationMs === "number"
+              ? evt.durationMs
+              : Date.now() - turnStartedAt;
+
+        if (typeof costUsd === "number") {
+          session.totalCostUsd = (session.totalCostUsd || 0) + costUsd;
+        }
+
+        this.appendItem(session, {
+          role: "system",
+          kind: "meta",
+          costUsd,
+          durationMs,
+          text:
+            costUsd !== undefined
+              ? `Completed in ${(durationMs / 1000).toFixed(1)}s · $${costUsd.toFixed(4)}`
+              : `Completed in ${(durationMs / 1000).toFixed(1)}s`,
+        });
+      }
+    };
+
+    if (child.stdout) {
+      const rl = readline.createInterface({
+        input: child.stdout,
+        crlfDelay: Infinity,
+      });
+      rl.on("line", (line) => {
+        const trimmed = line.trim();
+        if (!trimmed) return;
+        if (trimmed.startsWith("{")) {
+          try {
+            const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+            handleStreamEvent(parsed);
+            return;
+          } catch {
+            // fall through to plain stdout collector
+          }
+        }
+        plainStdoutLines.push(line);
+      });
+    }
+
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (stderrBuf.length < 32768) {
+        stderrBuf += chunk.toString();
+      }
+    });
+
+    child.once("error", (err) => {
+      this.activeProcs.delete(session.id);
+      session.liveText = undefined;
+      session.liveThinking = undefined;
+      if (session.status !== "stopped") {
+        session.status = "error";
+        session.lastError = err.message;
+        this.appendItem(session, {
+          role: "system",
+          kind: "error",
+          text: `Failed to execute Claude CLI: ${err.message}`,
+          isError: true,
+        });
+      }
+      this.saveSessions();
+    });
+
+    child.once("close", (code) => {
+      this.activeProcs.delete(session.id);
+
+      // Flush unfinalized live partial streams if any
+      if (session.liveThinking) {
+        const pendingThought = session.liveThinking;
+        session.liveThinking = undefined;
+        this.appendItem(session, {
+          role: "assistant",
+          kind: "thinking",
+          text: pendingThought,
+        });
+      }
+      if (session.liveText) {
+        const pendingText = session.liveText;
+        session.liveText = undefined;
+        if (!emittedAssistantText) {
+          emittedAssistantText = true;
+          this.appendItem(session, {
+            role: "assistant",
+            kind: "text",
+            text: pendingText,
+          });
+        }
+      }
+
+      if (session.status === "stopped") {
+        this.saveSessions();
+        return;
+      }
+
+      if (!emittedAssistantText && plainStdoutLines.length > 0) {
+        const plain = plainStdoutLines.join("\n").trim();
+        if (plain) {
+          this.appendItem(session, {
+            role: code === 0 ? "assistant" : "system",
+            kind: code === 0 ? "text" : "error",
+            text: plain,
+            isError: code !== 0,
+          });
+        }
+      }
+
+      if (code !== 0 && !session.lastError) {
+        const errDetail =
+          stderrBuf.trim() ||
+          `Claude CLI exited with code ${code ?? "unknown"}. Make sure you are signed in (\`claude\` in terminal).`;
+        session.status = "error";
+        session.lastError = errDetail;
+        this.appendItem(session, {
+          role: "system",
+          kind: "error",
+          text: errDetail,
+          isError: true,
+        });
+      } else if (session.lastError) {
+        session.status = "error";
+      } else {
+        session.status = "idle";
+        if (!emittedResultEvent) {
+          const durationMs = Date.now() - turnStartedAt;
+          this.appendItem(session, {
+            role: "system",
+            kind: "meta",
+            durationMs,
+            text: `Completed in ${(durationMs / 1000).toFixed(1)}s`,
+          });
+        }
+      }
+
+      this.saveSessions();
+    });
+  }
+
+  public pollSession(
+    sessionId: string,
+    sinceSeq?: number
+  ): {
+    session: ChatSessionSummary;
+    items: ChatItem[];
+    liveText?: string;
+    liveThinking?: string;
+    nextSeq: number;
+  } {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      throw new Error(`Chat session not found: ${sessionId}`);
+    }
+
+    const minSeq = typeof sinceSeq === "number" && sinceSeq > 0 ? sinceSeq : 0;
+    const items =
+      minSeq > 0 ? session.items.filter((it) => it.seq > minSeq) : [...session.items];
+    const lastItem = session.items[session.items.length - 1];
+    const nextSeq = lastItem ? lastItem.seq : 0;
+
+    return {
+      session: toSessionSummary(session),
+      items,
+      liveText: session.liveText,
+      liveThinking: session.liveThinking,
+      nextSeq,
+    };
+  }
+
+  public stopSession(sessionId: string): {
+    ok: boolean;
+    status: ChatSessionRecord["status"];
+  } {
+    const session = this.sessions.get(sessionId);
+    if (!session) {
+      return { ok: false, status: "idle" };
+    }
+
+    const proc = this.activeProcs.get(sessionId);
+    if (proc) {
+      session.status = "stopped";
+      session.liveText = undefined;
+      session.liveThinking = undefined;
+      this.activeProcs.delete(sessionId);
+      killProcessTree(proc);
+      this.appendItem(session, {
+        role: "system",
+        kind: "meta",
+        text: "Stopped by user",
+      });
+      this.saveSessions();
+    } else if (session.status === "running") {
+      session.status = "stopped";
+      this.saveSessions();
+    }
+
+    return { ok: true, status: session.status };
+  }
+
+  public deleteSession(sessionId: string): {
+    ok: boolean;
+    sessions: ChatSessionSummary[];
+  } {
+    const proc = this.activeProcs.get(sessionId);
+    if (proc) {
+      this.activeProcs.delete(sessionId);
+      killProcessTree(proc);
+    }
+    const existed = this.sessions.delete(sessionId);
+    if (existed) {
+      this.saveSessions();
+    }
+    return {
+      ok: existed,
+      sessions: this.listSummaries(),
+    };
+  }
+}

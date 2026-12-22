@@ -1,0 +1,12 @@
+{
+  "name": "claude-teamwork",
+  "displayName": "Claude Code + Teamwork",
+  "version": "1.0.0",
+  "description": "Dedicated Claude Code and multi-agent Teamwork workspace panel powered by your Claude CLI subscription, featuring automatic discovery of new Claude models alongside Gemini.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "/claude-teamwork Open the Claude Code + Teamwork panel",
+    "/claude-teamwork Launch a multi-agent Claude Teamwork swarm on this workspace",
+    "/claude-teamwork Check Claude CLI status and refresh available Claude models"
+  ]
+}

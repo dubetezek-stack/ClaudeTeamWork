@@ -1,0 +1,799 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
+import {
+  CallToolRequestSchema,
+  ErrorCode,
+  ListResourcesRequestSchema,
+  ListToolsRequestSchema,
+  McpError,
+  ReadResourceRequestSchema,
+} from "@modelcontextprotocol/sdk/types.js";
+import { z } from "zod";
+import { ChatSessionManager } from "./chat-runner";
+import { ModelDiscoveryEngine } from "./models";
+import {
+  detectClaudeCli,
+  invalidateCliCache,
+  resolveValidWorkingDirectory,
+} from "./platform";
+import { TeamworkEngine } from "./teamwork-engine";
+import type {
+  AppStatePayload,
+  PermissionMode,
+  PublicConfig,
+  StoredConfig,
+} from "./types";
+
+const APP_RESOURCE_URI = "ui://claude-teamwork/app.html";
+const APP_MIME_TYPE = "text/html;profile=mcp-app";
+
+const APP_ONLY_META = {
+  ui: {
+    visibility: ["app"],
+  },
+} as const;
+
+const OPEN_PANEL_META = {
+  ui: {
+    resourceUri: APP_RESOURCE_URI,
+  },
+  "com.google.antigravity/ui": {
+    entrypoints: [
+      { type: "aux_pane", title: "Claude Code" },
+      { type: "global", title: "Claude Code" },
+    ],
+  },
+} as const;
+
+function parseDataDirArg(argv: string[]): string {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if ((arg === "--data-dir" || arg === "--data_dir") && argv[i + 1]) {
+      return path.resolve(argv[i + 1]);
+    }
+    if (arg.startsWith("--data-dir=")) {
+      return path.resolve(arg.slice("--data-dir=".length));
+    }
+    if (arg.startsWith("--data_dir=")) {
+      return path.resolve(arg.slice("--data_dir=".length));
+    }
+  }
+  if (process.env.CLAUDE_TEAMWORK_DATA_DIR?.trim()) {
+    return path.resolve(process.env.CLAUDE_TEAMWORK_DATA_DIR.trim());
+  }
+  return path.join(os.homedir(), ".gemini", "claude-teamwork-data");
+}
+
+function resolveDefaultWorkspace(): string {
+  if (process.env.CLAUDE_TEAMWORK_WORKSPACE?.trim()) {
+    return resolveValidWorkingDirectory(process.env.CLAUDE_TEAMWORK_WORKSPACE);
+  }
+  const cwd = resolveValidWorkingDirectory();
+  const normalized = cwd.replace(/\\/g, "/");
+  // Avoid defaulting to the installed plugin folder itself when launched by the host
+  if (
+    normalized === "/" ||
+    normalized.includes("/.gemini/config/plugins/") ||
+    normalized.toLowerCase().endsWith("/windows/system32")
+  ) {
+    return os.homedir();
+  }
+  return cwd;
+}
+
+/**
+ * Resolves `dist/app.html` reliably whether bundled inside `dist/server.cjs`
+ * (`path.resolve(__dirname, "..")`), run standalone from a temporary folder,
+ * or overridden via `CLAUDE_TEAMWORK_APP_HTML` on both macOS and Windows.
+ */
+function readAppHtml(): string {
+  const candidates: string[] = [];
+  if (process.env.CLAUDE_TEAMWORK_APP_HTML?.trim()) {
+    candidates.push(path.resolve(process.env.CLAUDE_TEAMWORK_APP_HTML.trim()));
+  }
+  // When bundled at `<pluginRoot>/dist/server.cjs`:
+  // 1) `<pluginRoot>/dist/app.html` via `path.resolve(__dirname, "..", "dist", "app.html")`
+  const pluginRoot = path.resolve(__dirname, "..");
+  candidates.push(path.join(pluginRoot, "dist", "app.html"));
+  // 2) Sibling `app.html` inside `__dirname` (`dist/app.html` or standalone directory)
+  candidates.push(path.join(__dirname, "app.html"));
+  // 3) Unbundled `src/server` fallback (`../../dist/app.html`)
+  candidates.push(path.join(path.resolve(__dirname, "..", ".."), "dist", "app.html"));
+
+  for (const filePath of candidates) {
+    try {
+      if (fs.existsSync(filePath) && fs.statSync(filePath).isFile()) {
+        return fs.readFileSync(filePath, "utf8");
+      }
+    } catch {
+      // try next candidate
+    }
+  }
+
+  throw new McpError(
+    ErrorCode.InternalError,
+    `Claude Teamwork UI bundle (dist/app.html) not found. Checked: ${candidates.join(", ")}`
+  );
+}
+
+class ConfigStore {
+  private readonly configPath: string;
+  private config: StoredConfig;
+
+  constructor(dataDir: string) {
+    fs.mkdirSync(dataDir, { recursive: true });
+    this.configPath = path.join(dataDir, "config.json");
+    this.config = this.load();
+  }
+
+  private load(): StoredConfig {
+    const defaults: StoredConfig = {
+      workspacePath: resolveDefaultWorkspace(),
+      defaultModel: "default",
+      leadModel: "default",
+      workerModel: "default",
+      verifierModel: "default",
+      permissionMode: "edit",
+      maxWorkers: 3,
+      useNativeAgentTeams: false,
+      customModelIds: [],
+    };
+
+    try {
+      if (!fs.existsSync(this.configPath)) {
+        return defaults;
+      }
+      const raw = fs.readFileSync(this.configPath, "utf8");
+      const parsed = JSON.parse(raw) as Partial<StoredConfig>;
+      return {
+        workspacePath:
+          typeof parsed.workspacePath === "string" && parsed.workspacePath.trim()
+            ? parsed.workspacePath.trim()
+            : defaults.workspacePath,
+        defaultModel:
+          typeof parsed.defaultModel === "string" && parsed.defaultModel.trim()
+            ? parsed.defaultModel.trim()
+            : defaults.defaultModel,
+        leadModel:
+          typeof parsed.leadModel === "string" && parsed.leadModel.trim()
+            ? parsed.leadModel.trim()
+            : defaults.leadModel,
+        workerModel:
+          typeof parsed.workerModel === "string" && parsed.workerModel.trim()
+            ? parsed.workerModel.trim()
+            : defaults.workerModel,
+        verifierModel:
+          typeof parsed.verifierModel === "string" && parsed.verifierModel.trim()
+            ? parsed.verifierModel.trim()
+            : defaults.verifierModel,
+        permissionMode: isPermissionMode(parsed.permissionMode)
+          ? parsed.permissionMode
+          : defaults.permissionMode,
+        maxWorkers:
+          typeof parsed.maxWorkers === "number"
+            ? Math.max(2, Math.min(6, Math.round(parsed.maxWorkers)))
+            : defaults.maxWorkers,
+        useNativeAgentTeams:
+          typeof parsed.useNativeAgentTeams === "boolean"
+            ? parsed.useNativeAgentTeams
+            : defaults.useNativeAgentTeams,
+        anthropicApiKey:
+          typeof parsed.anthropicApiKey === "string" && parsed.anthropicApiKey.trim()
+            ? parsed.anthropicApiKey.trim()
+            : undefined,
+        customModelIds: Array.isArray(parsed.customModelIds)
+          ? Array.from(
+              new Set(
+                parsed.customModelIds
+                  .filter((x): x is string => typeof x === "string")
+                  .map((x) => x.trim())
+                  .filter(Boolean)
+              )
+            )
+          : [],
+      };
+    } catch {
+      return defaults;
+    }
+  }
+
+  private save(): void {
+    try {
+      fs.writeFileSync(this.configPath, JSON.stringify(this.config, null, 2), "utf8");
+    } catch {
+      // ignore disk errors
+    }
+  }
+
+  public getRaw(): StoredConfig {
+    return this.config;
+  }
+
+  public getPublic(): PublicConfig {
+    return {
+      workspacePath: this.config.workspacePath,
+      defaultModel: this.config.defaultModel,
+      leadModel: this.config.leadModel,
+      workerModel: this.config.workerModel,
+      verifierModel: this.config.verifierModel,
+      permissionMode: this.config.permissionMode,
+      maxWorkers: this.config.maxWorkers,
+      useNativeAgentTeams: this.config.useNativeAgentTeams,
+      hasApiKey: Boolean(
+        (this.config.anthropicApiKey && this.config.anthropicApiKey.trim()) ||
+          (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim())
+      ),
+      customModelIds: [...this.config.customModelIds],
+    };
+  }
+
+  public update(patch: {
+    workspacePath?: string;
+    defaultModel?: string;
+    leadModel?: string;
+    workerModel?: string;
+    verifierModel?: string;
+    permissionMode?: PermissionMode;
+    maxWorkers?: number;
+    useNativeAgentTeams?: boolean;
+    anthropicApiKey?: string;
+    customModelId?: string;
+    removeCustomModelId?: string;
+  }): PublicConfig {
+    if (typeof patch.workspacePath === "string" && patch.workspacePath.trim()) {
+      this.config.workspacePath = patch.workspacePath.trim();
+    }
+    if (typeof patch.defaultModel === "string" && patch.defaultModel.trim()) {
+      this.config.defaultModel = patch.defaultModel.trim();
+    }
+    if (typeof patch.leadModel === "string" && patch.leadModel.trim()) {
+      this.config.leadModel = patch.leadModel.trim();
+    }
+    if (typeof patch.workerModel === "string" && patch.workerModel.trim()) {
+      this.config.workerModel = patch.workerModel.trim();
+    }
+    if (typeof patch.verifierModel === "string" && patch.verifierModel.trim()) {
+      this.config.verifierModel = patch.verifierModel.trim();
+    }
+    if (isPermissionMode(patch.permissionMode)) {
+      this.config.permissionMode = patch.permissionMode;
+    }
+    if (typeof patch.maxWorkers === "number" && !Number.isNaN(patch.maxWorkers)) {
+      this.config.maxWorkers = Math.max(2, Math.min(6, Math.round(patch.maxWorkers)));
+    }
+    if (typeof patch.useNativeAgentTeams === "boolean") {
+      this.config.useNativeAgentTeams = patch.useNativeAgentTeams;
+    }
+    if (patch.anthropicApiKey !== undefined) {
+      const key = patch.anthropicApiKey.trim();
+      if (key) {
+        this.config.anthropicApiKey = key;
+      } else {
+        delete this.config.anthropicApiKey;
+      }
+      invalidateCliCache();
+    }
+    if (typeof patch.customModelId === "string" && patch.customModelId.trim()) {
+      const addId = patch.customModelId.trim();
+      if (!this.config.customModelIds.includes(addId)) {
+        this.config.customModelIds.push(addId);
+      }
+    }
+    if (
+      typeof patch.removeCustomModelId === "string" &&
+      patch.removeCustomModelId.trim()
+    ) {
+      const remLower = patch.removeCustomModelId.trim().toLowerCase();
+      this.config.customModelIds = this.config.customModelIds.filter(
+        (id) => id.toLowerCase() !== remLower
+      );
+    }
+
+    this.save();
+    return this.getPublic();
+  }
+}
+
+function isPermissionMode(val: unknown): val is PermissionMode {
+  return val === "plan" || val === "edit" || val === "full";
+}
+
+// Zod validation schemas for all tool inputs
+const PermissionModeSchema = z.enum(["plan", "edit", "full"]);
+
+const SaveConfigInputSchema = z.object({
+  workspacePath: z.string().optional(),
+  defaultModel: z.string().optional(),
+  leadModel: z.string().optional(),
+  workerModel: z.string().optional(),
+  verifierModel: z.string().optional(),
+  permissionMode: PermissionModeSchema.optional(),
+  maxWorkers: z.number().min(1).max(12).optional(),
+  useNativeAgentTeams: z.boolean().optional(),
+  anthropicApiKey: z.string().optional(),
+  customModelId: z.string().optional(),
+  removeCustomModelId: z.string().optional(),
+});
+
+const ChatSendInputSchema = z.object({
+  sessionId: z.string().optional(),
+  prompt: z.string().min(1),
+  model: z.string().optional(),
+  permissionMode: PermissionModeSchema.optional(),
+  workspacePath: z.string().optional(),
+});
+
+const ChatPollInputSchema = z.object({
+  sessionId: z.string().min(1),
+  sinceSeq: z.number().optional(),
+});
+
+const ChatSessionIdSchema = z.object({
+  sessionId: z.string().min(1),
+});
+
+const TeamStartInputSchema = z.object({
+  goal: z.string().min(1),
+  workspacePath: z.string().optional(),
+  leadModel: z.string().optional(),
+  workerModel: z.string().optional(),
+  verifierModel: z.string().optional(),
+  maxWorkers: z.number().min(1).max(12).optional(),
+  permissionMode: PermissionModeSchema.optional(),
+  useNativeAgentTeams: z.boolean().optional(),
+});
+
+const TeamPollInputSchema = z.object({
+  runId: z.string().min(1),
+  sinceSeq: z.number().optional(),
+});
+
+const TeamStopInputSchema = z.object({
+  runId: z.string().min(1),
+  memberName: z.string().optional(),
+});
+
+const TeamMessageInputSchema = z.object({
+  runId: z.string().min(1),
+  target: z.string().min(1),
+  message: z.string().min(1),
+});
+
+function formatAppToolResponse<T extends Record<string, unknown>>(res: T) {
+  return {
+    content: [{ type: "text" as const, text: JSON.stringify(res) }],
+    structuredContent: res,
+  };
+}
+
+async function main(): Promise<void> {
+  const dataDir = parseDataDirArg(process.argv.slice(2));
+  fs.mkdirSync(dataDir, { recursive: true });
+
+  const configStore = new ConfigStore(dataDir);
+  const modelEngine = new ModelDiscoveryEngine(dataDir);
+  const chatManager = new ChatSessionManager(dataDir);
+  const teamworkEngine = new TeamworkEngine(dataDir);
+
+  // Trigger non-blocking background refresh on startup if cache > 6 hours old
+  modelEngine.ensureFreshInBackground(
+    () => configStore.getRaw().customModelIds,
+    () => configStore.getRaw().anthropicApiKey
+  );
+
+  const buildAppState = async (): Promise<AppStatePayload> => {
+    const rawCfg = configStore.getRaw();
+    const cli = await detectClaudeCli(rawCfg.anthropicApiKey);
+    const models = modelEngine.getModels(rawCfg.customModelIds);
+    return {
+      cli,
+      config: configStore.getPublic(),
+      models,
+      lastModelsSync: modelEngine.getLastSync(),
+      sessions: chatManager.listSummaries(),
+      teamRuns: teamworkEngine.listSummaries(),
+    };
+  };
+
+  const server = new Server(
+    {
+      name: "claude-teamwork",
+      version: "1.0.0",
+    },
+    {
+      capabilities: {
+        tools: {},
+        resources: {},
+      },
+    }
+  );
+
+  server.setRequestHandler(ListResourcesRequestSchema, async () => {
+    return {
+      resources: [
+        {
+          uri: APP_RESOURCE_URI,
+          name: "Claude Code + Teamwork",
+          description:
+            "Interactive Claude Code single-agent session panel and multi-agent Teamwork workspace",
+          mimeType: APP_MIME_TYPE,
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    };
+  });
+
+  server.setRequestHandler(ReadResourceRequestSchema, async (request) => {
+    const uri = request.params.uri;
+    if (uri !== APP_RESOURCE_URI) {
+      throw new McpError(
+        ErrorCode.InvalidParams,
+        `Unknown resource URI: ${uri}`
+      );
+    }
+
+    const html = readAppHtml();
+    return {
+      contents: [
+        {
+          uri: APP_RESOURCE_URI,
+          mimeType: APP_MIME_TYPE,
+          text: html,
+          _meta: {
+            ui: {
+              prefersBorder: false,
+            },
+          },
+        },
+      ],
+    };
+  });
+
+  server.setRequestHandler(ListToolsRequestSchema, async () => {
+    return {
+      tools: [
+        {
+          name: "open_claude_teamwork",
+          title: "Claude Code",
+          description:
+            "Open the Claude Code IDE workspace & Multi-Agent Teamwork panel powered by your local Claude CLI. Use only when the user explicitly asks to open Claude Code or /claude-teamwork.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              mode: {
+                type: "string",
+                enum: ["code", "teamwork", "settings"],
+                description: "Optional initial tab to open",
+              },
+              prompt: {
+                type: "string",
+                description: "Optional initial prompt or Teamwork goal to prefill",
+              },
+            },
+          },
+          _meta: OPEN_PANEL_META,
+        },
+        {
+          name: "app_get_state",
+          description:
+            "Get full Claude CLI status, user config, discovered Claude models, sessions, and Teamwork runs.",
+          inputSchema: {
+            type: "object",
+            properties: {},
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_save_config",
+          description:
+            "Save workspace path, model defaults, permission mode, API key, or add/remove custom Claude model IDs.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              workspacePath: { type: "string" },
+              defaultModel: { type: "string" },
+              leadModel: { type: "string" },
+              workerModel: { type: "string" },
+              verifierModel: { type: "string" },
+              permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
+              maxWorkers: { type: "number" },
+              useNativeAgentTeams: { type: "boolean" },
+              anthropicApiKey: { type: "string" },
+              customModelId: { type: "string" },
+              removeCustomModelId: { type: "string" },
+            },
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_refresh_models",
+          description:
+            "Dynamically sync all available and newly released Claude models from local CLI, Anthropic API, and live public catalog.",
+          inputSchema: {
+            type: "object",
+            properties: {},
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_chat_send",
+          description:
+            "Send a prompt to a single-agent Claude Code session (creating or resuming via --resume).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              sessionId: { type: "string" },
+              prompt: { type: "string" },
+              model: { type: "string" },
+              permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
+              workspacePath: { type: "string" },
+            },
+            required: ["prompt"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_chat_poll",
+          description:
+            "Poll incremental sequence-numbered items and live streaming text/thinking for a Claude Code session.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              sessionId: { type: "string" },
+              sinceSeq: { type: "number" },
+            },
+            required: ["sessionId"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_chat_stop",
+          description: "Stop an active single-agent Claude Code session process tree.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              sessionId: { type: "string" },
+            },
+            required: ["sessionId"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_chat_delete",
+          description: "Delete a single-agent Claude Code session from history.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              sessionId: { type: "string" },
+            },
+            required: ["sessionId"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_team_start",
+          description:
+            "Start a multi-agent Claude Teamwork swarm run (@lead planning -> parallel @workers -> @verifier audit).",
+          inputSchema: {
+            type: "object",
+            properties: {
+              goal: { type: "string" },
+              workspacePath: { type: "string" },
+              leadModel: { type: "string" },
+              workerModel: { type: "string" },
+              verifierModel: { type: "string" },
+              maxWorkers: { type: "number" },
+              permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
+              useNativeAgentTeams: { type: "boolean" },
+            },
+            required: ["goal"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_team_poll",
+          description:
+            "Poll live member statuses, tool activity, and shared team board messages for a Teamwork run.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              runId: { type: "string" },
+              sinceSeq: { type: "number" },
+            },
+            required: ["runId"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_team_stop",
+          description:
+            "Stop a specific member or the entire multi-agent Claude Teamwork run.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              runId: { type: "string" },
+              memberName: { type: "string" },
+            },
+            required: ["runId"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_team_message",
+          description:
+            "Post user steering instructions to @lead, @all, or @<worker> on the shared Teamwork board.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              runId: { type: "string" },
+              target: { type: "string" },
+              message: { type: "string" },
+            },
+            required: ["runId", "target", "message"],
+          },
+          _meta: APP_ONLY_META,
+        },
+      ],
+    };
+  });
+
+  server.setRequestHandler(CallToolRequestSchema, async (request) => {
+    const { name, arguments: rawArgs } = request.params;
+    const args = (rawArgs ?? {}) as Record<string, unknown>;
+
+    try {
+      switch (name) {
+        case "open_claude_teamwork": {
+          const state = await buildAppState();
+          const structured = {
+            ...state,
+            launchArgs: args,
+          };
+          const statusLabel = state.cli.installed
+            ? `Claude CLI v${state.cli.version || "detected"} ready`
+            : "Claude CLI setup required";
+          return {
+            content: [
+              {
+                type: "text" as const,
+                text: `Claude Code + Teamwork workspace opened (${statusLabel}, ${state.models.length} Claude models available).`,
+              },
+            ],
+            structuredContent: structured,
+          };
+        }
+
+        case "app_get_state": {
+          const state = await buildAppState();
+          return formatAppToolResponse({ ...state });
+        }
+
+        case "app_save_config": {
+          const parsed = SaveConfigInputSchema.parse(args);
+          const updatedConfig = configStore.update(parsed);
+          const rawCfg = configStore.getRaw();
+          const models = modelEngine.getModels(rawCfg.customModelIds);
+          return formatAppToolResponse({
+            config: updatedConfig,
+            models,
+          });
+        }
+
+        case "app_refresh_models": {
+          invalidateCliCache();
+          const rawCfg = configStore.getRaw();
+          const refreshed = await modelEngine.refreshModels(
+            rawCfg.customModelIds,
+            rawCfg.anthropicApiKey
+          );
+          return formatAppToolResponse({
+            models: refreshed.models,
+            lastModelsSync: refreshed.lastModelsSync,
+            sourcesChecked: refreshed.sourcesChecked,
+          });
+        }
+
+        case "app_chat_send": {
+          const parsed = ChatSendInputSchema.parse(args);
+          const rawCfg = configStore.getRaw();
+          const res = chatManager.sendMessage(parsed, {
+            model: rawCfg.defaultModel,
+            permissionMode: rawCfg.permissionMode,
+            workspacePath: rawCfg.workspacePath,
+            anthropicApiKey: rawCfg.anthropicApiKey,
+          });
+          return formatAppToolResponse(res);
+        }
+
+        case "app_chat_poll": {
+          const parsed = ChatPollInputSchema.parse(args);
+          const res = chatManager.pollSession(parsed.sessionId, parsed.sinceSeq);
+          return formatAppToolResponse(res);
+        }
+
+        case "app_chat_stop": {
+          const parsed = ChatSessionIdSchema.parse(args);
+          const res = chatManager.stopSession(parsed.sessionId);
+          return formatAppToolResponse(res);
+        }
+
+        case "app_chat_delete": {
+          const parsed = ChatSessionIdSchema.parse(args);
+          const res = chatManager.deleteSession(parsed.sessionId);
+          return formatAppToolResponse(res);
+        }
+
+        case "app_team_start": {
+          const parsed = TeamStartInputSchema.parse(args);
+          const rawCfg = configStore.getRaw();
+          const res = teamworkEngine.startRun(parsed, {
+            workspacePath: rawCfg.workspacePath,
+            defaultModel: rawCfg.defaultModel,
+            leadModel: rawCfg.leadModel,
+            workerModel: rawCfg.workerModel,
+            verifierModel: rawCfg.verifierModel,
+            maxWorkers: rawCfg.maxWorkers,
+            permissionMode: rawCfg.permissionMode,
+            useNativeAgentTeams: rawCfg.useNativeAgentTeams,
+            anthropicApiKey: rawCfg.anthropicApiKey,
+          });
+          return formatAppToolResponse(res);
+        }
+
+        case "app_team_poll": {
+          const parsed = TeamPollInputSchema.parse(args);
+          const res = teamworkEngine.pollRun(parsed.runId, parsed.sinceSeq);
+          return formatAppToolResponse(res);
+        }
+
+        case "app_team_stop": {
+          const parsed = TeamStopInputSchema.parse(args);
+          const res = teamworkEngine.stopRun(parsed.runId, parsed.memberName);
+          return formatAppToolResponse(res);
+        }
+
+        case "app_team_message": {
+          const parsed = TeamMessageInputSchema.parse(args);
+          const rawCfg = configStore.getRaw();
+          const res = teamworkEngine.postUserMessage(
+            parsed.runId,
+            parsed.target,
+            parsed.message,
+            rawCfg.anthropicApiKey
+          );
+          return formatAppToolResponse(res);
+        }
+
+        default:
+          throw new McpError(ErrorCode.MethodNotFound, `Unknown tool: ${name}`);
+      }
+    } catch (err) {
+      if (err instanceof McpError) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err);
+      return {
+        content: [{ type: "text" as const, text: JSON.stringify({ error: message }) }],
+        structuredContent: { error: message },
+        isError: true,
+      };
+    }
+  });
+
+  const transport = new StdioServerTransport();
+  await server.connect(transport);
+}
+
+main().catch((err) => {
+  process.stderr.write(
+    `[claude-teamwork] Fatal server error: ${err instanceof Error ? err.stack || err.message : String(err)}\n`
+  );
+  process.exit(1);
+});

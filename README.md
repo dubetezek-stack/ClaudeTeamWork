@@ -1,0 +1,119 @@
+# Claude Code + Teamwork for Antigravity
+
+**Claude Code + Teamwork** (`claude-teamwork`) is a self-contained, cross-platform Antigravity MCP App plugin that embeds the **Claude Code** IDE experience plus a **Multi-Agent Teamwork (Swarm)** orchestrator right inside Antigravity on **macOS** and **Windows** — powered 100% by your own Claude Code CLI subscription while keeping normal Antigravity chats **100% Gemini**.
+
+---
+
+## Key Features
+
+1. **Claude Code Panel (Single-Agent Mode)**
+   - Streaming extended-thinking blocks, structured tool cards (`Read`, `Edit` with unified red/green diffs, `Write`, `Bash`, `Glob`, `Grep`), clickable workspace file links that open directly in Antigravity's side pane, permission modes (`Plan`, `Edit`, `Full`), and multi-turn `--resume` session continuity.
+2. **Teamwork Mode (Parallel Multi-Agent Claude Swarm)**
+   - **`@lead` Planner** inspects your workspace and decomposes your goal into `2..6` non-overlapping worker assignments (`ownedFiles`, task briefs, and verification criteria).
+   - **Parallel `@worker-*` Agents** execute concurrently via your local `claude` CLI while reporting live tool activity and posting `[done]` updates to a shared `#seq` message board.
+   - **`@verifier` Auditor** inspects modified files, diffs, and tests against the briefs — automatically triggering a targeted worker fix loop if issues are found before marking `[verified]`.
+   - **Live User Steering**: send `@lead`, `@all`, or `@<worker>` messages straight onto the shared board at any point.
+3. **Automatic Dynamic Discovery of New Claude Models**
+   - New Anthropic Claude models appear **automatically** without manual plugin updates through a 5-layer discovery engine:
+     1. **Evergreen Claude CLI Aliases** (`default`, `sonnet`, `opus`, `haiku`, `opusplan`) — always track Anthropic's latest flagship releases automatically.
+     2. **Local Claude CLI & Config Introspection** (`~/.claude/settings.json`, `~/.claude.json`, and local CLI bundle inspection).
+     3. **Direct Anthropic `/v1/models` API** (optional — used automatically whenever `ANTHROPIC_API_KEY` or a key in Settings is configured).
+     4. **Unauthenticated Live Public Catalog Sync** (discovers newly released `claude-*` model IDs and highlights recent releases with a `NEW` badge, cached for 6 hours with offline fallback).
+     5. **Custom Model IDs** — add or remove any brand-new or preview model slug directly in the UI.
+4. **Zero-Dependency Cross-Platform Runtime (macOS + Windows)**
+   - `dist/server.cjs` and `dist/app.html` are pre-bundled into standalone files requiring **zero `node_modules`** at runtime and complying strictly with Antigravity's `default-src 'none'` iframe CSP.
+
+---
+
+## Installation & Setup
+
+### Prerequisites (macOS & Windows)
+
+1. **Node.js 18+** (`node -v`)
+2. **Claude Code CLI** signed into your Claude Pro / Max / Team / Console account:
+   - **macOS / Linux**:
+     ```bash
+     curl -fsSL https://claude.ai/install.sh | bash
+     claude
+     ```
+   - **Windows (PowerShell)**:
+     ```powershell
+     irm https://claude.ai/install.ps1 | iex
+     claude
+     ```
+     *(Alternative via npm on either OS: `npm install -g @anthropic-ai/claude-code`)*
+
+---
+
+### Option A: Install on macOS
+
+From `claude-teamwork-plugin/` (or the portable `release/claude-teamwork/` folder):
+
+```bash
+./install-mac.sh
+```
+
+*(Or directly with Node: `node install.mjs`)*
+
+- Installs the plugin into `~/.gemini/config/plugins/claude-teamwork/`.
+- Automatically pins your active Node binary path (`process.execPath`) in the installed `mcp_config.json` when Node lives in `/opt/homebrew/bin` or `~/.nvm`, preventing `spawn node ENOENT` in the macOS Antigravity Desktop GUI.
+
+---
+
+### Option B: Install on Windows (No Build Step Required!)
+
+1. Generate (or copy) the prebuilt portable folder `release/claude-teamwork/`:
+   ```bash
+   npm run build
+   node scripts/export-portable.mjs
+   ```
+2. Copy the `release/claude-teamwork` folder to your Windows PC (via USB, cloud drive, or zip).
+3. Open **PowerShell** inside `claude-teamwork` on Windows and run:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
+   ```
+   *(Or run `node install.mjs` in PowerShell / Command Prompt.)*
+
+- Installs cleanly into `%USERPROFILE%\.gemini\config\plugins\claude-teamwork\`.
+- Automatically handles Windows `claude.exe` / `claude.cmd` resolution, `%USERPROFILE%\.local\bin` & `%APPDATA%\npm` PATH enrichment, `file:///C:/...` side-pane file links, and `taskkill /T /F` process-tree cleanup.
+
+---
+
+## Opening & Using Claude Code + Teamwork in Antigravity
+
+Once installed, Antigravity discovers `~/.gemini/config/plugins/claude-teamwork/` automatically:
+
+- **Side Pane (`aux_pane`)**: Click **`+`** in the Antigravity side pane header and select **Claude Code**.
+- **Full-Page View (`global`)**: Click **Claude Code** in the left sidebar for a wide multi-column Teamwork dashboard.
+- **Slash Command**: Type `/claude-teamwork` in an Antigravity chat to open or refresh the panel on demand.
+
+---
+
+## Switching Back to 100% Gemini Anytime
+
+This plugin is engineered so **Claude and Gemini never collide**:
+
+1. **Normal Chats Stay 100% Gemini Automatically**: The bundled `/claude-teamwork` skill carries an explicit opt-in-only trigger — it **never** activates during normal coding, debugging, or general chats. Simply type in Antigravity's main chat box as usual to use 100% Gemini.
+2. **Close the Panel**: Closing the **Claude Code** side pane immediately stops UI polling; zero Claude CLI tokens or background calls occur unless you explicitly start a prompt in the Claude Code / Teamwork panel.
+3. **One-Click Plugin Toggle**: Open **Customizations -> Plugins -> Claude Code + Teamwork** (`customization://claude-teamwork` inside Antigravity) to disable or re-enable the entire plugin live with zero restart required.
+
+---
+
+## Building & Verifying from Source
+
+```bash
+# Install build dependencies
+npm install
+
+# Typecheck + bundle standalone dist/server.cjs & self-contained dist/app.html
+npm run build
+
+# Install locally into ~/.gemini/config/plugins/claude-teamwork/
+npm run install:plugin
+
+# Export zero-dependency Windows/macOS portable folder to release/claude-teamwork/
+npm run export:portable
+
+# Run automated end-to-end verification suite
+npm test
+```
