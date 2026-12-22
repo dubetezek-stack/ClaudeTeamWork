@@ -62,6 +62,23 @@ function resolveMcpNodeCommand({ portable }) {
   if (execDir === "/usr/bin" || execDir === "/bin") {
     return "node";
   }
+  return stableNodePath();
+}
+
+/**
+ * Homebrew runs Node from a versioned folder (`/opt/homebrew/Cellar/node/<version>/...`)
+ * that disappears on upgrade. Prefer a PATH entry that points to the same binary.
+ */
+function stableNodePath() {
+  for (const dir of (process.env.PATH || "").split(path.delimiter)) {
+    if (!path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, "node");
+    try {
+      if (fs.realpathSync(candidate) === fs.realpathSync(process.execPath)) return candidate;
+    } catch {
+      // not in this folder
+    }
+  }
   return process.execPath;
 }
 
