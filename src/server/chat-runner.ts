@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import type { NativeSessionData } from "./claude-history";
+import { chooseForChat, leanArgs, modelArgs } from "./economy";
 import {
   INSTALL_COMMANDS,
   isWindows,
@@ -12,13 +13,16 @@ import {
   resolveValidWorkingDirectory,
   spawnClaudeProcess,
 } from "./platform";
+import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
   type ChatAttachment,
   type ChatItem,
   type ChatSessionRecord,
   type ChatSessionSummary,
+  type EffortSetting,
   type PermissionMode,
+  type PlanLimits,
 } from "./types";
 
 /**
@@ -230,6 +234,7 @@ export function toSessionSummary(rec: ChatSessionRecord): ChatSessionSummary {
     createdAt: rec.createdAt,
     updatedAt: rec.updatedAt,
     totalCostUsd: rec.totalCostUsd,
+    usage: rec.usage,
     lastError: rec.lastError,
     itemCount: rec.items.length,
     origin: rec.origin ?? "panel",
@@ -448,6 +453,8 @@ export class ChatSessionManager {
     defaults: {
       model: string;
       permissionMode: PermissionMode;
+      effort?: EffortSetting;
+      economy?: boolean;
       workspacePath: string;
       anthropicApiKey?: string;
     }
@@ -464,9 +471,15 @@ export class ChatSessionManager {
     }
 
     const now = new Date().toISOString();
-    const model = (input.model?.trim() || session?.model || defaults.model || "default");
     const permissionMode =
       input.permissionMode || session?.permissionMode || defaults.permissionMode || "edit";
+    const economy = defaults.economy ?? false;
+    const { model, effort } = economy
+      ? chooseForChat(permissionMode)
+      : {
+          model: input.model?.trim() || session?.model || defaults.model || "default",
+          effort: defaults.effort ?? "default",
+        };
     // `--resume` only finds a conversation from the folder it was started in, which
     // for an imported one may differ from the workspace open in the panel.
     const importedCwd =
@@ -540,7 +553,7 @@ export class ChatSessionManager {
       prompt,
       attachments.map((a) => a.block),
       binaryPath,
-      defaults.anthropicApiKey
+      { effort, economy, configuredApiKey: defaults.anthropicApiKey }
     );
     return { sessionId: session.id, status: session.status };
   }
@@ -550,7 +563,11 @@ export class ChatSessionManager {
     prompt: string,
     attachmentBlocks: ContentBlock[],
     binaryPath: string,
-    configuredApiKey?: string
+    { effort, economy, configuredApiKey }: {
+      effort: EffortSetting;
+      economy: boolean;
+      configuredApiKey?: string;
+    }
   ): void {
     // Files cannot go on the command line, so those messages are sent through stdin.
     let stdinData: string | undefined;
@@ -573,16 +590,19 @@ export class ChatSessionManager {
     if (session.claudeSessionId) {
       args.push("--resume", session.claudeSessionId);
     }
-    if (session.model && session.model !== "default") {
-      args.push("--model", session.model);
-    }
-    args.push("--allowedTools", allowedToolsForMode(session.permissionMode));
+    const tools = allowedToolsForMode(session.permissionMode);
+    args.push(...modelArgs({ model: session.model, effort }), "--allowedTools", tools);
+    // A message starting with "/" may call a skill, which the lean setup turns off.
+    if (economy && !prompt.startsWith("/")) args.push(...leanArgs(tools));
 
     const extraEnv: Record<string, string | undefined> = {};
     if (configuredApiKey && configuredApiKey.trim()) {
       extraEnv.ANTHROPIC_API_KEY = configuredApiKey.trim();
     }
 
+    const meter = new UsageMeter(Boolean(session.claudeSessionId));
+    const usageBefore = session.usage;
+    const costBefore = session.totalCostUsd ?? 0;
     const turnStartedAt = Date.now();
     let child: ChildProcess;
     try {
@@ -701,6 +721,10 @@ export class ChatSessionManager {
     };
 
     const handleStreamEvent = (evt: Record<string, unknown>) => {
+      meter.observe(evt);
+      session.usage = addUsage(usageBefore, meter.tokens);
+      session.totalCostUsd = costBefore + meter.costUsd;
+
       if (typeof evt.session_id === "string" && evt.session_id.trim()) {
         session.claudeSessionId = evt.session_id.trim();
       } else if (typeof evt.sessionId === "string" && evt.sessionId.trim()) {
@@ -831,14 +855,7 @@ export class ChatSessionManager {
           });
         }
 
-        const costUsd =
-          typeof evt.total_cost_usd === "number"
-            ? evt.total_cost_usd
-            : typeof evt.cost_usd === "number"
-              ? evt.cost_usd
-              : typeof evt.costUsd === "number"
-                ? evt.costUsd
-                : undefined;
+        const costUsd = meter.costUsd || undefined;
         const durationMs =
           typeof evt.duration_ms === "number"
             ? evt.duration_ms
@@ -846,19 +863,12 @@ export class ChatSessionManager {
               ? evt.durationMs
               : Date.now() - turnStartedAt;
 
-        if (typeof costUsd === "number") {
-          session.totalCostUsd = (session.totalCostUsd || 0) + costUsd;
-        }
-
         this.appendItem(session, {
           role: "system",
           kind: "meta",
           costUsd,
           durationMs,
-          text:
-            costUsd !== undefined
-              ? `Completed in ${(durationMs / 1000).toFixed(1)}s · $${costUsd.toFixed(4)}`
-              : `Completed in ${(durationMs / 1000).toFixed(1)}s`,
+          usage: meter.tokens,
         });
       }
     };
@@ -1048,6 +1058,7 @@ export class ChatSessionManager {
     liveText?: string;
     liveThinking?: string;
     nextSeq: number;
+    planLimits: PlanLimits | null;
   } {
     const session = this.sessions.get(sessionId);
     if (!session) {
@@ -1066,6 +1077,7 @@ export class ChatSessionManager {
       liveText: session.liveText,
       liveThinking: session.liveThinking,
       nextSeq,
+      planLimits: latestPlanLimits(),
     };
   }
 

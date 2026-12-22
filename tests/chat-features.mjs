@@ -119,7 +119,7 @@ function transcript(ws, lines, minute = 0, id = crypto.randomUUID()) {
 
 // --- Chat manager -----------------------------------------------------------
 
-function chat(name) {
+function chat(name, options = {}) {
   const ws = workspace(name);
   const dataDir = path.join(tmp, `${name}-data`);
   const manager = new ChatSessionManager(dataDir);
@@ -133,7 +133,7 @@ function chat(name) {
     send: (input) =>
       manager.sendMessage(
         { prompt: "", ...input },
-        { model: "default", permissionMode: "edit", workspacePath: ws }
+        { model: "default", permissionMode: "edit", workspacePath: ws, ...options }
       ).sessionId,
     calls: (cwd = ws) =>
       fs.readdirSync(callsDir)
@@ -513,6 +513,33 @@ const tests = {
         [`answer to: new delay=${delay}`]
       );
     }
+  },
+  async "economy mode plans with Opus, edits with Sonnet, and leaves skills on for commands"() {
+    const c = chat("economy", { economy: true, effort: "max" });
+    const id = c.send({ prompt: "one", permissionMode: "plan", model: "haiku" });
+    await c.finish(id);
+    c.send({ prompt: "two", permissionMode: "edit", sessionId: id });
+    await c.finish(id);
+    c.send({ prompt: "/my-skill", permissionMode: "edit", sessionId: id });
+    await c.finish(id);
+    const calls = c.calls().map(({ args }) => ({
+      model: args[args.indexOf("--model") + 1],
+      effort: args[args.indexOf("--effort") + 1],
+      lean: args.includes("--strict-mcp-config") && args.includes("--tools"),
+    }));
+    assert.deepEqual(calls, [
+      { model: "opus", effort: "medium", lean: true },
+      { model: "sonnet", effort: "medium", lean: true },
+      { model: "sonnet", effort: "medium", lean: false },
+    ]);
+  },
+  async "the chosen effort and model reach the CLI"() {
+    const c = chat("effort", { effort: "xhigh" });
+    await c.finish(c.send({ prompt: "hi", model: "haiku" }));
+    const { args } = c.calls()[0];
+    assert.equal(args[args.indexOf("--effort") + 1], "xhigh");
+    assert.equal(args[args.indexOf("--model") + 1], "haiku");
+    assert.ok(!args.includes("--tools"));
   },
   async "a stopped turn stays stopped"() {
     const c = chat("stopped");

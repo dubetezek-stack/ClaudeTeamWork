@@ -23,6 +23,23 @@ export interface CliStatus {
   installCommands: CliInstallCommands;
 }
 
+export interface TokenUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface PlanWindow {
+  usedPercent: number;
+  resetsAt?: string;
+}
+
+export interface PlanLimits {
+  fiveHour?: PlanWindow;
+  sevenDay?: PlanWindow;
+}
+
 export interface AppConfig {
   workspacePath: string;
   defaultModel: string;
@@ -30,6 +47,8 @@ export interface AppConfig {
   workerModel: string;
   verifierModel: string;
   permissionMode: PermissionMode;
+  effort: string;
+  economy: boolean;
   maxWorkers: number;
   useNativeAgentTeams: boolean;
   hasApiKey: boolean;
@@ -56,6 +75,7 @@ export interface ChatSessionSummary {
   createdAt?: string | number;
   updatedAt?: string | number;
   costUsd?: number;
+  usage?: TokenUsage;
   durationMs?: number;
   lastError?: string;
   /** Claude Code's own id for the conversation, shared with the CLI history. */
@@ -92,6 +112,7 @@ export interface ChatStreamItem {
   output?: string;
   isError?: boolean;
   costUsd?: number;
+  usage?: TokenUsage;
   durationMs?: number;
   lastError?: string;
   attachments?: ChatItemAttachment[];
@@ -133,6 +154,9 @@ export interface TeamMember {
   summary?: string;
   recentTools: string[];
   outputText?: string;
+  effort?: string;
+  usage?: TokenUsage;
+  costUsd?: number;
 }
 
 export interface TeamBoardPost {
@@ -158,6 +182,7 @@ export interface BackendAppState {
   lastModelsSync: string | number | null;
   sessions: ChatSessionSummary[];
   teamRuns: TeamRunSummary[];
+  planLimits?: PlanLimits;
 }
 
 export interface SaveConfigPayload {
@@ -167,6 +192,8 @@ export interface SaveConfigPayload {
   workerModel?: string;
   verifierModel?: string;
   permissionMode?: PermissionMode;
+  effort?: string;
+  economy?: boolean;
   maxWorkers?: number;
   useNativeAgentTeams?: boolean;
   anthropicApiKey?: string;
@@ -202,6 +229,31 @@ function asNumber(val: unknown, fallback = 0): number {
   return typeof val === "number" && Number.isFinite(val) ? val : fallback;
 }
 
+function normalizeUsage(raw: unknown): TokenUsage | undefined {
+  if (!raw) return undefined;
+  const r = asRecord(raw);
+  return {
+    input: asNumber(r.input),
+    output: asNumber(r.output),
+    cacheRead: asNumber(r.cacheRead),
+    cacheWrite: asNumber(r.cacheWrite),
+  };
+}
+
+export function normalizePlanLimits(raw: unknown): PlanLimits | undefined {
+  const read = (value: unknown): PlanWindow | undefined => {
+    const w = asRecord(value);
+    if (typeof w.usedPercent !== "number") return undefined;
+    return {
+      usedPercent: w.usedPercent,
+      resetsAt: typeof w.resetsAt === "string" ? w.resetsAt : undefined,
+    };
+  };
+  const fiveHour = read(asRecord(raw).fiveHour);
+  const sevenDay = read(asRecord(raw).sevenDay);
+  return fiveHour || sevenDay ? { fiveHour, sevenDay } : undefined;
+}
+
 export function normalizePermissionMode(val: unknown): PermissionMode {
   if (val === "plan" || val === "edit" || val === "full") {
     return val;
@@ -234,6 +286,7 @@ export function normalizeSessionSummary(raw: unknown): ChatSessionSummary {
           ? r.totalCostUsd
           : undefined,
     durationMs: typeof r.durationMs === "number" ? r.durationMs : undefined,
+    usage: normalizeUsage(r.usage),
     lastError: typeof r.lastError === "string" ? r.lastError : undefined,
     claudeSessionId:
       typeof r.claudeSessionId === "string" ? r.claudeSessionId : undefined,
@@ -302,6 +355,8 @@ export function normalizeConfig(raw: unknown): AppConfig {
     workerModel: asString(r.workerModel, ""),
     verifierModel: asString(r.verifierModel, ""),
     permissionMode: normalizePermissionMode(r.permissionMode),
+    effort: asString(r.effort, "default"),
+    economy: asBool(r.economy, false),
     maxWorkers: Math.min(6, Math.max(2, asNumber(r.maxWorkers, 3))),
     useNativeAgentTeams: asBool(r.useNativeAgentTeams, false),
     hasApiKey: asBool(r.hasApiKey, false),
@@ -365,6 +420,7 @@ export function normalizeAppState(raw: unknown): BackendAppState | null {
         : null,
     sessions,
     teamRuns,
+    planLimits: normalizePlanLimits(r.planLimits),
   };
 }
 
@@ -408,6 +464,7 @@ export function normalizeChatItem(raw: unknown, fallbackSeq: number): ChatStream
           ? r.totalCostUsd
           : undefined,
     durationMs: typeof r.durationMs === "number" ? r.durationMs : undefined,
+    usage: normalizeUsage(r.usage),
     lastError: typeof r.lastError === "string" ? r.lastError : undefined,
     attachments: normalizeAttachments(r.attachments),
   };
@@ -459,6 +516,9 @@ export function normalizeTeamMember(raw: unknown): TeamMember {
       ? r.recentTools.filter((t): t is string => typeof t === "string")
       : [],
     outputText: typeof r.outputText === "string" ? r.outputText : undefined,
+    effort: typeof r.effort === "string" ? r.effort : undefined,
+    usage: normalizeUsage(r.usage),
+    costUsd: typeof r.costUsd === "number" ? r.costUsd : undefined,
   };
 }
 

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import { summarizeToolCall } from "./chat-runner";
+import { chooseForTask, harder, leanArgs, modelArgs, PLANNER, VERIFIER } from "./economy";
 import {
   INSTALL_COMMANDS,
   isWindows,
@@ -12,9 +13,13 @@ import {
   resolveValidWorkingDirectory,
   spawnClaudeProcess,
 } from "./platform";
+import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
+  type EffortSetting,
   type PermissionMode,
+  type PlanLimits,
+  type TaskDifficulty,
   type TeamBoardKind,
   type TeamBoardPost,
   type TeamMember,
@@ -28,6 +33,7 @@ export interface PlannedWorkerSpec {
   taskTitle: string;
   ownedFiles: string[];
   instructions: string;
+  difficulty: TaskDifficulty;
 }
 
 export interface ParsedLeadPlan {
@@ -35,6 +41,13 @@ export interface ParsedLeadPlan {
   verificationCriteria: string;
   leadNotes?: string;
 }
+
+const ECONOMY_PLANNING_RULES = [
+  `Spend as few tokens as possible:`,
+  `- Every worker has a fixed cost. Use one worker when the work is small or cannot really run in parallel.`,
+  `- Rate each task's difficulty. It decides the model: "simple" for mechanical, fully specified edits; "normal" for ordinary coding; "hard" only for subtle logic, architecture or tricky bugs.`,
+  `- Put what you learned into the instructions (paths, function names, decisions), so that workers do not explore the project again.`,
+];
 
 const RESERVED_NAMES = new Set(["lead", "verifier", "all", "user", "coordinator"]);
 
@@ -194,6 +207,7 @@ export function parseLeadPlan(
       taskTitle,
       ownedFiles,
       instructions,
+      difficulty: w.difficulty === "simple" || w.difficulty === "hard" ? w.difficulty : "normal",
     });
   }
 
@@ -204,12 +218,14 @@ export function parseLeadPlan(
         name: sanitizeWorkerName("worker-1", 0, usedNames),
         taskTitle: "Core implementation & logic",
         ownedFiles: [],
+        difficulty: "normal",
         instructions: `Execute the primary implementation slice for goal: ${goal}\n\nLead context:\n${rawText.slice(0, 1500)}`,
       },
       {
         name: sanitizeWorkerName("worker-2", 1, usedNames),
         taskTitle: "Edge cases, integration & polish",
         ownedFiles: [],
+        difficulty: "normal",
         instructions: `Inspect and complete supporting integration, edge cases, and documentation/tests for goal: ${goal}\n\nLead context:\n${rawText.slice(0, 1500)}`,
       }
     );
@@ -371,6 +387,8 @@ export class TeamworkEngine {
       verifierModel: string;
       maxWorkers: number;
       permissionMode: PermissionMode;
+      effort?: EffortSetting;
+      economy?: boolean;
       useNativeAgentTeams: boolean;
       anthropicApiKey?: string;
     }
@@ -386,11 +404,16 @@ export class TeamworkEngine {
       input.workspacePath || defaults.workspacePath
     );
     const fallbackModel = defaults.defaultModel || "default";
-    const leadModel = input.leadModel?.trim() || defaults.leadModel || fallbackModel;
+    const economy = defaults.economy ?? false;
+    const effort = defaults.effort ?? "default";
+    const leadModel = economy
+      ? PLANNER.model
+      : input.leadModel?.trim() || defaults.leadModel || fallbackModel;
     const workerModel =
       input.workerModel?.trim() || defaults.workerModel || fallbackModel;
-    const verifierModel =
-      input.verifierModel?.trim() || defaults.verifierModel || fallbackModel;
+    const verifierModel = economy
+      ? VERIFIER.model
+      : input.verifierModel?.trim() || defaults.verifierModel || fallbackModel;
     const maxWorkers = Math.max(
       2,
       Math.min(6, input.maxWorkers ?? defaults.maxWorkers ?? 3)
@@ -403,6 +426,7 @@ export class TeamworkEngine {
       name: "lead",
       role: "lead",
       model: leadModel,
+      effort: economy ? PLANNER.effort : effort,
       status: "working",
       taskTitle: "Inspect workspace & architect parallel plan",
       ownedFiles: [],
@@ -416,6 +440,7 @@ export class TeamworkEngine {
       name: "verifier",
       role: "verifier",
       model: verifierModel,
+      effort: economy ? VERIFIER.effort : effort,
       status: "waiting",
       taskTitle: "Audit worker deliverables & run verification",
       ownedFiles: [],
@@ -437,6 +462,7 @@ export class TeamworkEngine {
         maxWorkers,
         permissionMode,
         useNativeAgentTeams,
+        economy,
         fixRound: 0,
         createdAt: now,
         updatedAt: now,
@@ -490,7 +516,8 @@ export class TeamworkEngine {
         `Workspace directory: ${record.run.workspacePath}`,
         `User Goal: ${record.run.goal}`,
         ``,
-        `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into 2 to ${record.run.maxWorkers} non-overlapping parallel worker tasks.`,
+        `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into ${record.run.economy ? 1 : 2} to ${record.run.maxWorkers} non-overlapping parallel worker tasks.`,
+        ...(record.run.economy ? ECONOMY_PLANNING_RULES : []),
         `CRITICAL RULE: Two workers must NEVER edit the same file. Assign non-overlapping ownedFiles to each worker.`,
         ``,
         `Output ONLY a valid JSON object matching this exact schema (no extra commentary needed):`,
@@ -501,6 +528,7 @@ export class TeamworkEngine {
         `      "name": "worker-1",`,
         `      "taskTitle": "Short imperative task title",`,
         `      "ownedFiles": ["relative/path1.ts", "relative/path2.ts"],`,
+        ...(record.run.economy ? [`      "difficulty": "simple | normal | hard",`] : []),
         `      "instructions": "Detailed self-contained instructions for what this worker owns, must implement, and must not touch."`,
         `    }`,
         `  ],`,
@@ -568,7 +596,9 @@ export class TeamworkEngine {
         return {
           name: spec.name,
           role: "worker",
-          model: record.run.workerModel,
+          ...(record.run.economy
+            ? { ...chooseForTask(spec.difficulty), difficulty: spec.difficulty }
+            : { model: record.run.workerModel, effort: lead.effort }),
           status: "waiting",
           taskTitle: spec.taskTitle,
           ownedFiles: spec.ownedFiles,
@@ -907,6 +937,10 @@ export class TeamworkEngine {
 
         const targetWorker = fixDirective.worker;
         if (!state.stoppedMembers.has(targetWorker.name) && !state.cancelled) {
+          if (record.run.economy) {
+            targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
+            Object.assign(targetWorker, chooseForTask(targetWorker.difficulty));
+          }
           const fixPrompt = [
             `[TEAMWORK_ROLE: @${targetWorker.name}]`,
             `@verifier audited your changes and reported an issue to fix:`,
@@ -1007,9 +1041,8 @@ export class TeamworkEngine {
       if (resumeSession && member.claudeSessionId) {
         args.push("--resume", member.claudeSessionId);
       }
-      if (member.model && member.model !== "default") {
-        args.push("--model", member.model);
-      }
+      args.push(...modelArgs(member));
+      if (record.run.economy) args.push(...leanArgs(allowedTools));
 
       const extraEnv: Record<string, string | undefined> = {};
       if (record.run.useNativeAgentTeams) {
@@ -1080,7 +1113,18 @@ export class TeamworkEngine {
         }
       };
 
+      const meter = new UsageMeter(args.includes("--resume"));
+      const usageBefore = member.usage;
+      const costBefore = member.costUsd ?? 0;
+
       const handleEvent = (evt: Record<string, unknown>) => {
+        // A stopped agent may still print a few lines after its next turn began.
+        if (state.activeProcs.get(member.name) === child) {
+          meter.observe(evt);
+          member.usage = addUsage(usageBefore, meter.tokens);
+          member.costUsd = costBefore + meter.costUsd;
+        }
+
         if (typeof evt.session_id === "string" && evt.session_id.trim()) {
           member.claudeSessionId = evt.session_id.trim();
         } else if (typeof evt.sessionId === "string" && evt.sessionId.trim()) {
@@ -1245,6 +1289,7 @@ export class TeamworkEngine {
     members: TeamMember[];
     board: TeamBoardPost[];
     nextSeq: number;
+    planLimits: PlanLimits | null;
   } {
     const state = this.runs.get(runId);
     if (!state) {
@@ -1267,6 +1312,7 @@ export class TeamworkEngine {
       })),
       board,
       nextSeq,
+      planLimits: latestPlanLimits(),
     };
   }
 

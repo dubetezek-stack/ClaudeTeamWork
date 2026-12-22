@@ -1,5 +1,28 @@
 export type PermissionMode = "plan" | "edit" | "full";
 
+export const EFFORT_SETTINGS = ["default", "low", "medium", "high", "xhigh", "max"] as const;
+/** `default` leaves the choice to Claude Code. */
+export type EffortSetting = (typeof EFFORT_SETTINGS)[number];
+
+export type TaskDifficulty = "simple" | "normal" | "hard";
+
+export interface TokenUsage {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+export interface PlanWindow {
+  usedPercent: number;
+  resetsAt?: string;
+}
+
+export interface PlanLimits {
+  fiveHour?: PlanWindow;
+  sevenDay?: PlanWindow;
+}
+
 export interface InstallCommands {
   mac: string;
   windows: string;
@@ -24,6 +47,8 @@ export interface StoredConfig {
   workerModel: string;
   verifierModel: string;
   permissionMode: PermissionMode;
+  effort: EffortSetting;
+  economy: boolean;
   maxWorkers: number;
   useNativeAgentTeams: boolean;
   anthropicApiKey?: string;
@@ -37,6 +62,8 @@ export interface PublicConfig {
   workerModel: string;
   verifierModel: string;
   permissionMode: PermissionMode;
+  effort: EffortSetting;
+  economy: boolean;
   maxWorkers: number;
   useNativeAgentTeams: boolean;
   hasApiKey: boolean;
@@ -81,6 +108,7 @@ export interface ChatItem {
   output?: string;
   isError?: boolean;
   costUsd?: number;
+  usage?: TokenUsage;
   durationMs?: number;
   attachments?: ChatAttachment[];
 }
@@ -98,6 +126,7 @@ export interface ChatSessionSummary {
   createdAt: string;
   updatedAt: string;
   totalCostUsd?: number;
+  usage?: TokenUsage;
   lastError?: string;
   itemCount?: number;
   /** "native" when the conversation was imported from the Claude Code history. */
@@ -134,6 +163,11 @@ export interface TeamMember {
   recentTools: string[];
   outputText?: string;
   claudeSessionId?: string | null;
+  effort?: EffortSetting;
+  /** Set by the lead in economy mode; decides the worker's model. */
+  difficulty?: TaskDifficulty;
+  usage?: TokenUsage;
+  costUsd?: number;
 }
 
 export type TeamBoardKind = "brief" | "progress" | "done" | "verify" | "error";
@@ -158,6 +192,7 @@ export interface TeamRunSummary {
   maxWorkers: number;
   permissionMode: PermissionMode;
   useNativeAgentTeams: boolean;
+  economy?: boolean;
   verificationCriteria?: string;
   fixRound: number;
   createdAt: string;
@@ -176,6 +211,7 @@ export interface AppStatePayload {
   config: PublicConfig;
   models: DiscoveredModel[];
   lastModelsSync: string | null;
+  planLimits: PlanLimits | null;
   sessions: ChatSessionSummary[];
   teamRuns: TeamRunSummary[];
 }

@@ -18,6 +18,15 @@ In the **Code** tab you can paste, drop, or attach images, PDFs, and text files.
 
 Type `@` to mention a file and `/` for commands. Press `Shift+Tab` to change the permission mode.
 
+## Model, effort and tokens
+
+Click the model name to open the menu.
+
+- **Effort** sets how much Claude thinks, from Low to Max. Higher effort spends more tokens.
+- **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. Picking a model by hand turns the mode off.
+- **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
+- **Plan limits** (`5h` and `7d`) appear at the top after the first message and show how much of your plan is used.
+
 ## Tips
 
 To give the panel more room, drag it to the other side bar or use **Open in Editor Tab** at the top of the panel.

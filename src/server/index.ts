@@ -21,9 +21,12 @@ import {
   resolveValidWorkingDirectory,
 } from "./platform";
 import { TeamworkEngine } from "./teamwork-engine";
+import { latestPlanLimits } from "./usage";
 import { listWorkspaceFiles } from "./workspace-files";
+import { EFFORT_SETTINGS } from "./types";
 import type {
   AppStatePayload,
+  EffortSetting,
   PermissionMode,
   PublicConfig,
   StoredConfig,
@@ -156,6 +159,8 @@ class ConfigStore {
       workerModel: "default",
       verifierModel: "default",
       permissionMode: "edit",
+      effort: "default",
+      economy: false,
       maxWorkers: 3,
       useNativeAgentTeams: false,
       customModelIds: [],
@@ -191,6 +196,8 @@ class ConfigStore {
         permissionMode: isPermissionMode(parsed.permissionMode)
           ? parsed.permissionMode
           : defaults.permissionMode,
+        effort: EFFORT_SETTINGS.find((e) => e === parsed.effort) ?? defaults.effort,
+        economy: parsed.economy === true,
         maxWorkers:
           typeof parsed.maxWorkers === "number"
             ? Math.max(2, Math.min(6, Math.round(parsed.maxWorkers)))
@@ -239,6 +246,8 @@ class ConfigStore {
       workerModel: this.config.workerModel,
       verifierModel: this.config.verifierModel,
       permissionMode: this.config.permissionMode,
+      effort: this.config.effort,
+      economy: this.config.economy,
       maxWorkers: this.config.maxWorkers,
       useNativeAgentTeams: this.config.useNativeAgentTeams,
       hasApiKey: Boolean(
@@ -256,6 +265,8 @@ class ConfigStore {
     workerModel?: string;
     verifierModel?: string;
     permissionMode?: PermissionMode;
+    effort?: EffortSetting;
+    economy?: boolean;
     maxWorkers?: number;
     useNativeAgentTeams?: boolean;
     anthropicApiKey?: string;
@@ -283,6 +294,8 @@ class ConfigStore {
     if (isPermissionMode(patch.permissionMode)) {
       this.config.permissionMode = patch.permissionMode;
     }
+    if (patch.effort) this.config.effort = patch.effort;
+    if (patch.economy !== undefined) this.config.economy = patch.economy;
     if (typeof patch.maxWorkers === "number" && !Number.isNaN(patch.maxWorkers)) {
       this.config.maxWorkers = Math.max(2, Math.min(6, Math.round(patch.maxWorkers)));
     }
@@ -332,6 +345,8 @@ const SaveConfigInputSchema = z.object({
   leadModel: z.string().optional(),
   workerModel: z.string().optional(),
   verifierModel: z.string().optional(),
+  effort: z.enum(EFFORT_SETTINGS).optional(),
+  economy: z.boolean().optional(),
   permissionMode: PermissionModeSchema.optional(),
   maxWorkers: z.number().min(1).max(12).optional(),
   useNativeAgentTeams: z.boolean().optional(),
@@ -453,6 +468,7 @@ async function main(): Promise<void> {
       config: configStore.getPublic(),
       models,
       lastModelsSync: modelEngine.getLastSync(),
+      planLimits: latestPlanLimits(),
       sessions: chatManager.listSummaries(),
       teamRuns: teamworkEngine.listSummaries(),
     };
@@ -562,6 +578,8 @@ async function main(): Promise<void> {
               leadModel: { type: "string" },
               workerModel: { type: "string" },
               verifierModel: { type: "string" },
+              effort: { type: "string", enum: [...EFFORT_SETTINGS] },
+              economy: { type: "boolean" },
               permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
               maxWorkers: { type: "number" },
               useNativeAgentTeams: { type: "boolean" },
@@ -825,6 +843,8 @@ async function main(): Promise<void> {
           const res = chatManager.sendMessage(parsed, {
             model: rawCfg.defaultModel,
             permissionMode: rawCfg.permissionMode,
+            effort: rawCfg.effort,
+            economy: rawCfg.economy,
             workspacePath: rawCfg.workspacePath,
             anthropicApiKey: rawCfg.anthropicApiKey,
           });
@@ -903,6 +923,8 @@ async function main(): Promise<void> {
             verifierModel: rawCfg.verifierModel,
             maxWorkers: rawCfg.maxWorkers,
             permissionMode: rawCfg.permissionMode,
+            effort: rawCfg.effort,
+            economy: rawCfg.economy,
             useNativeAgentTeams: rawCfg.useNativeAgentTeams,
             anthropicApiKey: rawCfg.anthropicApiKey,
           });

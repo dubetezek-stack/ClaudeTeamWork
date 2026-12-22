@@ -25,7 +25,7 @@ const resume = args.includes("--resume") ? args[args.indexOf("--resume") + 1] : 
 const read = () => fs.existsSync("calls.jsonl")
   ? fs.readFileSync("calls.jsonl", "utf8").trim().split("\\n").map((l) => JSON.parse(l)) : [];
 const index = read().filter((c) => c.role === role).length;
-fs.appendFileSync("calls.jsonl", JSON.stringify({ role, resume, prompt }) + "\\n");
+fs.appendFileSync("calls.jsonl", JSON.stringify({ role, resume, prompt, args }) + "\\n");
 const steps = JSON.parse(fs.readFileSync("scenario.json", "utf8"))[role] || [{}];
 const step = steps[Math.min(index, steps.length - 1)];
 const out = (o) => process.stdout.write(JSON.stringify({ session_id: "s-" + role, ...o }) + "\\n");
@@ -34,7 +34,10 @@ setTimeout(() => {
   if (step.exit) { process.stderr.write(step.stderr || "boom"); process.exit(step.exit); }
   const text = step.text ?? (role === "verifier" ? "[verified] ok" : "[done] ok");
   if (!step.subtype) out({ type: "assistant", message: { content: [{ type: "text", text }] } });
-  out({ type: "result", subtype: step.subtype || "success", result: step.subtype ? undefined : text });
+  if (step.limits) out({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: step.limits } });
+  out({ type: "result", subtype: step.subtype || "success", result: step.subtype ? undefined : text,
+    total_cost_usd: 0.5 * (index + 1), // cumulative, like the real CLI
+    model_usage_since_last_result: { m: { costUSD: 0.5, inputTokens: 1, outputTokens: 2, cacheReadInputTokens: 30, cacheCreationInputTokens: 4 } } });
 }, step.delay ?? 20);
 `
 );
@@ -54,6 +57,8 @@ async function load(entry) {
 }
 
 const { TeamworkEngine } = await load("teamwork-engine.ts");
+const { leanArgs } = await load("economy.ts");
+const { UsageMeter } = await load("usage.ts");
 const { ModelDiscoveryEngine, isModelNew, selectRelevantModels } = await load("models.ts");
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -68,7 +73,7 @@ const PLAN = JSON.stringify({
   verificationCriteria: "check",
 });
 
-function start(name, scenario) {
+function start(name, scenario, options = {}) {
   const ws = path.join(tmp, name.replace(/\W+/g, "-"));
   fs.mkdirSync(ws);
   fs.writeFileSync(
@@ -81,6 +86,7 @@ function start(name, scenario) {
     {
       workspacePath: ws, defaultModel: "default", leadModel: "", workerModel: "",
       verifierModel: "", maxWorkers: 2, permissionMode: "edit", useNativeAgentTeams: false,
+      ...options,
     }
   );
   const run = {
@@ -115,7 +121,78 @@ function start(name, scenario) {
   return run;
 }
 
+const flag = (call, name) =>
+  call.args.includes(name) ? call.args[call.args.indexOf(name) + 1] : undefined;
+
 const tests = {
+  async "economy mode picks the model by difficulty and raises it for a fix"() {
+    const plan = JSON.parse(PLAN);
+    plan.workers[0].difficulty = "simple";
+    plan.workers[1].difficulty = "hard";
+    const r = start(
+      "economy",
+      { lead: [{ text: JSON.stringify(plan) }], verifier: [{ text: "[fix:@w1] typo" }, {}] },
+      { economy: true, workerModel: "opus" }
+    );
+    assert.equal((await r.finish()).status, "done");
+    const models = (role) => r.calls(role).map((c) => flag(c, "--model"));
+    assert.deepEqual(models("lead"), ["opus"]);
+    assert.deepEqual(models("w1"), ["haiku", "sonnet"]);
+    assert.deepEqual(models("w2"), ["opus"]);
+    assert.deepEqual(models("verifier"), ["sonnet", "sonnet"]);
+    for (const call of r.calls()) {
+      assert.equal(flag(call, "--effort"), "medium");
+      assert.equal(flag(call, "--tools"), flag(call, "--allowedTools"));
+      assert.ok(call.args.includes("--strict-mcp-config"));
+    }
+  },
+  async "economy mode allows a single worker"() {
+    const plan = JSON.parse(PLAN);
+    plan.workers.pop();
+    const r = start("single", { lead: [{ text: JSON.stringify(plan) }] }, { economy: true });
+    assert.equal((await r.finish()).status, "done");
+    assert.match(r.calls("lead")[0].prompt, /into 1 to 2 /);
+    assert.equal(r.poll().members.filter((m) => m.role === "worker").length, 1);
+  },
+  async "without economy mode the chosen effort is used and nothing is turned off"() {
+    const r = start("effort", {}, { effort: "high" });
+    await r.finish();
+    for (const call of r.calls()) {
+      assert.equal(flag(call, "--effort"), "high");
+      assert.ok(!call.args.includes("--tools") && !call.args.includes("--strict-mcp-config"));
+    }
+    const plain = start("noeffort", {});
+    await plain.finish();
+    assert.ok(plain.calls().every((c) => !c.args.includes("--effort")));
+  },
+  async "tokens add up over the turns of an agent, and plan limits are read"() {
+    const limits = { five_hour: { utilization: 0.04, resetsAt: 1797975000 } };
+    const r = start("tokens", { verifier: [{ text: "[fix:@w1] typo" }, { limits }] });
+    await r.finish();
+    assert.deepEqual(r.member("w1").usage, { input: 2, output: 4, cacheRead: 60, cacheWrite: 8 });
+    assert.equal(r.member("w1").costUsd, 1);
+    assert.equal(r.member("w2").costUsd, 0.5);
+    assert.equal(r.poll().planLimits.fiveHour.usedPercent, 4);
+  },
+  async "a running turn counts each message once, and the result replaces the count"() {
+    const meter = new UsageMeter(false);
+    const message = { id: "a", usage: { input_tokens: 5, output_tokens: 1 } };
+    meter.observe({ type: "assistant", message });
+    meter.observe({ type: "assistant", message });
+    meter.observe({ type: "assistant", message: { ...message, id: "b" } });
+    assert.deepEqual(meter.tokens, { input: 10, output: 2, cacheRead: 0, cacheWrite: 0 });
+    meter.observe({ type: "result", usage: { input_tokens: 10, output_tokens: 40 } });
+    assert.equal(meter.tokens.output, 40);
+    // An older CLI only reports the cost of the whole conversation.
+    const resumed = new UsageMeter(true);
+    resumed.observe({ type: "result", total_cost_usd: 9, usage: { output_tokens: 3 } });
+    assert.equal(resumed.costUsd, 0);
+    assert.equal(resumed.tokens.output, 3);
+  },
+  async "limiting tools always turns MCP servers off too"() {
+    // Without it the CLI loads every MCP tool definition: over 400k tokens per call.
+    assert.ok(leanArgs("Read").includes("--strict-mcp-config"));
+  },
   async "a message reaches a worker that is busy, before the audit"() {
     const r = start("busy", { w1: [{ delay: 500 }, { text: "[done] used blue" }] });
     await r.until(() => r.calls("w1").length === 1, "w1 to start");

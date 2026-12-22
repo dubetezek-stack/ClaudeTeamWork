@@ -37,7 +37,9 @@ import {
   type TeamMember,
   type TeamRunSummary,
   type TeamSubTab,
+  normalizePlanLimits,
 } from "./types";
+import { describePlan, describeUsage, sumUsage, usageTooltip } from "./usage-view";
 
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
   {
@@ -64,6 +66,15 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
     cmd: "/history",
     desc: "Same as /resume",
   },
+];
+
+const EFFORTS = [
+  { id: "default", label: "Default" },
+  { id: "low", label: "Low" },
+  { id: "medium", label: "Medium" },
+  { id: "high", label: "High" },
+  { id: "xhigh", label: "Extra high" },
+  { id: "max", label: "Max" },
 ];
 
 const PERMISSION_MODES: Array<{
@@ -118,6 +129,8 @@ class ClaudeTeamworkUI {
       workerModel: "",
       verifierModel: "",
       permissionMode: "edit",
+      effort: "default",
+      economy: false,
       maxWorkers: 3,
       useNativeAgentTeams: false,
       hasApiKey: false,
@@ -189,6 +202,13 @@ class ClaudeTeamworkUI {
   private modelTriggerBtn!: HTMLButtonElement;
   private modelTriggerLabel!: HTMLElement;
   private modelPopover!: HTMLElement;
+  private modelTriggerEffort!: HTMLElement;
+  private effortLabelEl!: HTMLElement;
+  private effortSlider!: HTMLInputElement;
+  private economyCheckboxes: HTMLInputElement[] = [];
+  private showMoreModels = false;
+  private planPillEl!: HTMLElement;
+  private teamUsageEl!: HTMLElement;
   private modelListEl!: HTMLElement;
   private customModelQuickInput!: HTMLInputElement;
   private syncModelsBtnTop!: HTMLButtonElement;
@@ -423,7 +443,8 @@ class ClaudeTeamworkUI {
     this.wsSaveBtn.addEventListener("click", () => void this.saveWorkspacePath());
 
     wsBar.append(wsLabel, this.wsInput);
-    headerSub.append(wsBar, this.wsSaveBtn);
+    this.planPillEl = el("span", "cc-plan-pill is-hidden");
+    headerSub.append(wsBar, this.wsSaveBtn, this.planPillEl);
     header.append(headerTop, headerSub);
 
     // 2. Dynamic Model Picker + Permission Bar
@@ -435,7 +456,8 @@ class ClaudeTeamworkUI {
     this.modelTriggerBtn.type = "button";
     this.modelTriggerLabel = el("span", "cc-model-trigger-label", "Model");
     const caret = el("span", "", "▾");
-    this.modelTriggerBtn.append(this.modelTriggerLabel, caret);
+    this.modelTriggerEffort = el("span", "cc-model-trigger-effort");
+    this.modelTriggerBtn.append(this.modelTriggerLabel, this.modelTriggerEffort, caret);
     this.modelTriggerBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.setModelPopoverOpen(!this.modelPopoverOpen);
@@ -477,7 +499,12 @@ class ClaudeTeamworkUI {
     });
     customBar.append(this.customModelQuickInput, customAddBtn);
 
-    this.modelPopover.append(popHead, this.modelListEl, customBar);
+    this.modelPopover.append(
+      popHead,
+      this.modelListEl,
+      this.buildSpendingControls(),
+      customBar
+    );
     this.modelPickerWrapEl.append(this.modelTriggerBtn, this.modelPopover);
 
     this.syncModelsBtnTop = el(
@@ -733,6 +760,9 @@ class ClaudeTeamworkUI {
     this.launcherCardEl.append(
       launcherHead,
       this.launcherGoalInput,
+      this.buildEconomyToggle(
+        "Economy mode: Opus plans, and each task gets the cheapest model that can do it"
+      ),
       roleGrid,
       launcherFooter
     );
@@ -752,8 +782,10 @@ class ClaudeTeamworkUI {
     this.teamStopGlobalBtn.addEventListener("click", () => {
       void this.stopTeamRun();
     });
+    this.teamUsageEl = el("span", "cc-usage-text");
     statusStrip.append(
       this.teamGoalSummaryEl,
+      this.teamUsageEl,
       this.teamStatusBadgeEl,
       this.teamStopGlobalBtn
     );
@@ -953,11 +985,97 @@ class ClaudeTeamworkUI {
     void this.setPermissionMode(next.mode);
   }
 
+  /** Picking a model by hand turns economy mode off, which would override it. */
   private async selectDefaultModel(modelId: string): Promise<void> {
     this.state.config.defaultModel = modelId;
+    this.state.config.economy = false;
     this.setModelPopoverOpen(false);
     this.renderAllStaticControls();
-    await this.saveConfigPatch({ defaultModel: modelId });
+    await this.saveConfigPatch({ defaultModel: modelId, economy: false });
+  }
+
+  /** Effort slider and economy mode, at the bottom of the model menu. */
+  private buildSpendingControls(): HTMLElement {
+    const box = el("div", "cc-spending");
+
+    const row = el("label", "cc-effort-row");
+    this.effortLabelEl = el("span", "cc-effort-label");
+    this.effortSlider = document.createElement("input");
+    this.effortSlider.type = "range";
+    this.effortSlider.className = "cc-effort-slider";
+    this.effortSlider.min = "0";
+    this.effortSlider.max = String(EFFORTS.length - 1);
+    this.effortSlider.step = "1";
+    this.effortSlider.addEventListener("input", () => {
+      this.state.config.effort = EFFORTS[Number(this.effortSlider.value)].id;
+      this.renderSpendingControls();
+    });
+    this.effortSlider.addEventListener("change", () => {
+      void this.saveConfigPatch({ effort: this.state.config.effort });
+    });
+    row.append(this.effortLabelEl, this.effortSlider);
+
+    box.append(
+      row,
+      this.buildEconomyToggle("Economy mode: Opus in Plan, Sonnet in Edit and Full")
+    );
+    return box;
+  }
+
+  private buildEconomyToggle(text: string): HTMLElement {
+    const label = el("label", "cc-checkbox-label");
+    label.title =
+      "Also starts Claude without connectors (MCP) and skills, which cuts most of the fixed tokens of each call.";
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.addEventListener("change", () => {
+      this.state.config.economy = checkbox.checked;
+      this.renderAllStaticControls();
+      void this.saveConfigPatch({ economy: checkbox.checked });
+    });
+    this.economyCheckboxes.push(checkbox);
+    label.append(checkbox, document.createTextNode(text));
+    return label;
+  }
+
+  private renderSpendingControls(): void {
+    const { economy, effort } = this.state.config;
+    const index = Math.max(0, EFFORTS.findIndex((e) => e.id === effort));
+    const name = economy ? "Automatic" : EFFORTS[index].label;
+    this.effortLabelEl.textContent = `Effort (${name})`;
+    this.effortSlider.value = String(index);
+    this.effortSlider.disabled = economy;
+    this.effortSlider.setAttribute("aria-valuetext", name);
+    this.effortSlider.title = "Higher effort thinks more and spends more tokens";
+    for (const checkbox of this.economyCheckboxes) checkbox.checked = economy;
+    for (const select of [
+      this.leadModelSelect,
+      this.workerModelSelect,
+      this.verifierModelSelect,
+    ]) {
+      select.disabled = economy;
+      select.title = economy ? "Chosen by economy mode" : "";
+    }
+
+    const model =
+      this.state.models.find((m) => m.id === this.state.config.defaultModel)?.label ||
+      this.state.config.defaultModel ||
+      "Auto — Latest Claude Default";
+    const effortSuffix = !economy && index > 0 ? ` · ${EFFORTS[index].label}` : "";
+    this.modelTriggerLabel.textContent = economy ? "Economy" : model;
+    this.modelTriggerEffort.textContent = effortSuffix;
+    this.modelTriggerBtn.title = economy
+      ? "Economy mode: Opus in Plan, Sonnet in Edit and Full"
+      : `Model: ${model}${effortSuffix}`;
+  }
+
+  private renderPlanLimits(): void {
+    const plan = describePlan(this.state.planLimits);
+    this.planPillEl.classList.toggle("is-hidden", !plan);
+    if (!plan) return;
+    this.planPillEl.textContent = plan.text;
+    this.planPillEl.title = plan.tooltip;
+    this.planPillEl.classList.toggle("is-high", plan.high);
   }
 
   private async addCustomModelFromQuickInput(): Promise<void> {
@@ -1069,7 +1187,7 @@ class ClaudeTeamworkUI {
      ======================================================================== */
   private renderAllStaticControls(): void {
     // CLI Pill
-    const { cli, config, models } = this.state;
+    const { cli, config } = this.state;
     this.cliPillBtn.textContent = "";
     const dot = el("span", "cc-status-dot");
 
@@ -1096,14 +1214,8 @@ class ClaudeTeamworkUI {
     }
 
     // Active Model Trigger
-    const activeModel =
-      models.find((m) => m.id === config.defaultModel) || {
-        id: config.defaultModel || "default",
-        label: config.defaultModel || "Auto — Latest Claude Default",
-        source: "alias",
-      };
-    this.modelTriggerLabel.textContent = activeModel.label;
-    this.modelTriggerBtn.title = `Model: ${activeModel.label}`;
+    this.renderSpendingControls();
+    this.renderPlanLimits();
 
     this.renderPermissionPills();
     this.populateRoleModelSelects();
@@ -1155,13 +1267,20 @@ class ClaudeTeamworkUI {
       }
     }
 
-    this.modelListEl.appendChild(
-      el(
-        "div",
-        "cc-model-section-title",
-        `Discovered Claude Models (${discovered.length})`
-      )
-    );
+    const more = el(
+      "button",
+      "cc-model-more",
+      `${this.showMoreModels ? "▾" : "▸"} More models (${discovered.length})`
+    ) as HTMLButtonElement;
+    more.type = "button";
+    more.setAttribute("aria-expanded", String(this.showMoreModels));
+    more.addEventListener("click", (ev) => {
+      ev.stopPropagation(); // the list is rebuilt, which would look like a click outside
+      this.showMoreModels = !this.showMoreModels;
+      this.renderModelPopoverList();
+    });
+    this.modelListEl.appendChild(more);
+    if (!this.showMoreModels) return;
     if (discovered.length === 0) {
       const empty = el(
         "div",
@@ -1180,7 +1299,7 @@ class ClaudeTeamworkUI {
   private createModelOptionEl(model: ClaudeModelInfo): HTMLButtonElement {
     const btn = el("button", "cc-model-option") as HTMLButtonElement;
     btn.type = "button";
-    if (model.id === this.state.config.defaultModel) {
+    if (model.id === this.state.config.defaultModel && !this.state.config.economy) {
       btn.classList.add("is-selected");
     }
 
@@ -1522,10 +1641,12 @@ class ClaudeTeamworkUI {
         liveText?: string;
         liveThinking?: string;
         nextSeq?: number;
+        planLimits?: unknown;
       }>("app_chat_poll", args);
 
       if (this.chatViewId !== viewId) return;
 
+      this.state.planLimits = normalizePlanLimits(raw.planLimits) ?? this.state.planLimits;
       if (raw.session) {
         const normSession = normalizeSessionSummary(raw.session);
         this.activeSession = normSession;
@@ -1789,16 +1910,20 @@ class ClaudeTeamworkUI {
     // Running Status Bar inside stream bottom
     if (this.activeSession?.status === "running") {
       const runFooter = el("div", "cc-meta-footer");
-      const left = el("span", "", "● Claude CLI running…");
+      const soFar = describeUsage(this.activeSession.usage);
+      const left = el("span", "", `● Claude CLI running…${soFar ? ` ${soFar} in this chat` : ""}`);
       const stopInline = el("button", "cc-btn-stop", "■ Stop") as HTMLButtonElement;
       stopInline.type = "button";
       stopInline.addEventListener("click", () => void this.stopActiveChat());
       runFooter.append(left, stopInline);
       stream.appendChild(runFooter);
-    } else if (this.activeSession?.costUsd !== undefined) {
-      const sessionMeta = el("div", "cc-meta-footer");
-      sessionMeta.textContent = `Session total: $${this.activeSession.costUsd.toFixed(4)}`;
-      stream.appendChild(sessionMeta);
+    } else {
+      const total = describeUsage(this.activeSession?.usage, this.activeSession?.costUsd);
+      if (total) {
+        const sessionMeta = el("div", "cc-meta-footer", `Chat total: ${total}`);
+        sessionMeta.title = usageTooltip(this.activeSession?.usage);
+        stream.appendChild(sessionMeta);
+      }
     }
 
     if (wasNearBottom) {
@@ -2107,10 +2232,13 @@ class ClaudeTeamworkUI {
     if (typeof item.durationMs === "number") {
       parts.push(`${(item.durationMs / 1000).toFixed(1)}s`);
     }
-    if (typeof item.costUsd === "number") {
-      parts.push(`$${item.costUsd.toFixed(4)}`);
+    const usageText = describeUsage(item.usage, item.costUsd);
+    if (usageText) {
+      parts.push(usageText);
+      footer.title = usageTooltip(item.usage);
     }
-    if (item.text) {
+    // Older chats saved the time and cost again as text.
+    if (item.text && !item.text.startsWith("Completed in ")) {
       parts.push(item.text);
     }
     footer.textContent = parts.join(" · ");
@@ -2239,10 +2367,12 @@ class ClaudeTeamworkUI {
         members?: unknown[];
         board?: unknown[];
         nextSeq?: number;
+        planLimits?: unknown;
       }>("app_team_poll", args);
 
       if (this.activeRunId !== requestedRunId) return;
 
+      this.state.planLimits = normalizePlanLimits(raw.planLimits) ?? this.state.planLimits;
       if (raw.run) {
         const normRun = normalizeTeamRunSummary(raw.run);
         this.activeRun = normRun;
@@ -2348,6 +2478,12 @@ class ClaudeTeamworkUI {
       run.fixRound && run.fixRound > 0 ? ` · Fix Round ${run.fixRound}` : "";
     this.teamGoalSummaryEl.textContent = run.goal;
     this.teamGoalSummaryEl.title = run.goal;
+    const runUsage = sumUsage(this.teamMembers.map((m) => m.usage));
+    this.teamUsageEl.textContent = describeUsage(
+      runUsage,
+      this.teamMembers.reduce((sum, m) => sum + (m.costUsd ?? 0), 0)
+    );
+    this.teamUsageEl.title = usageTooltip(runUsage);
 
     const statusState = classifyMemberStatus(run.status);
     this.teamStatusBadgeEl.className = `cc-status-pill status-${statusState}`;
@@ -2499,7 +2635,8 @@ class ClaudeTeamworkUI {
     idGroup.appendChild(
       el("span", `cc-role-badge role-${roleLower}`, member.role)
     );
-    idGroup.appendChild(el("span", "cc-badge", member.model));
+    const effort = member.effort && member.effort !== "default" ? ` · ${member.effort}` : "";
+    idGroup.appendChild(el("span", "cc-badge", `${member.model}${effort}`));
 
     const statusPill = el("span", `cc-status-pill status-${state}`);
     if (state === "working") {
@@ -2536,6 +2673,13 @@ class ClaudeTeamworkUI {
         .filter(Boolean)
         .join(" · ");
       card.appendChild(el("div", "cc-member-activity", actText));
+    }
+
+    const usageText = describeUsage(member.usage, member.costUsd);
+    if (usageText) {
+      const usageEl = el("div", "cc-usage-text", usageText);
+      usageEl.title = usageTooltip(member.usage);
+      card.appendChild(usageEl);
     }
 
     const actions = el("div", "cc-member-actions");
