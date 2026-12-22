@@ -1,9 +1,8 @@
 #!/usr/bin/env node
 /**
- * Packs extension/ into release/claude-teamwork.vsix. With --install, also adds
- * it to Antigravity IDE. Run "npm run build" first.
+ * Packs extension/ into release/claude-teamwork.vsix. Run "npm run build" first.
+ * To build, pack and install in one step, use install-extension.command.
  */
-import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -28,11 +27,12 @@ await createVSIX({
 });
 console.log(`[extension] Created ${vsix}`);
 
-if (process.argv.includes("--install")) {
-  const cli = "/Applications/Antigravity IDE.app/Contents/Resources/app/bin/antigravity-ide";
-  if (fs.existsSync(cli)) {
-    execFileSync(cli, ["--install-extension", vsix, "--force"], { stdio: "inherit" });
-  } else {
-    console.log('[extension] In the editor, run "Extensions: Install from VSIX..." and pick this file.');
-  }
+// Everything another computer needs, to be copied as one folder.
+const shareDir = path.join(root, "release", "claude-teamwork-extension");
+fs.rmSync(shareDir, { recursive: true, force: true });
+fs.mkdirSync(shareDir, { recursive: true });
+fs.copyFileSync(vsix, path.join(shareDir, path.basename(vsix)));
+for (const installer of ["install-extension.command", "install-extension.cmd"]) {
+  fs.copyFileSync(path.join(root, installer), path.join(shareDir, installer));
 }
+console.log(`[extension] Folder for other computers: ${shareDir}`);

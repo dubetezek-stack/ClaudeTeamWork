@@ -8,12 +8,12 @@
 
 | | Where it runs | How to install |
 |---|---|---|
-| **Editor extension** (recommended for Antigravity IDE) | Own icon in the left bar, next to your code. Does not use Gemini, and does not need Node.js installed. | `npm install && npm run build && npm run install:extension` |
+| **Editor extension** (recommended for Antigravity IDE) | Own icon in the left bar, next to your code. Does not use Gemini, and only needs Node.js to build it. | Double-click `install-extension.command` |
 | **Antigravity plugin** | Panel inside the Antigravity app | See [Installation & Setup](#installation--setup) |
 
 Both share the same engine and interface. The extension keeps sessions and runs per project, and shares settings between windows.
 
-**Extension on another computer (macOS or Windows):** copy `release/claude-teamwork.vsix`, then run **Extensions: Install from VSIX...** in the command palette. Claude Code must be installed and signed in there.
+**Extension on another computer (macOS or Windows):** copy the folder `release/claude-teamwork-extension` and double-click `install-extension.command` (Mac) or `install-extension.cmd` (Windows). It does not need Node.js. You can also run **Extensions: Install from VSIX...** in the command palette. On a Mac, if the system blocks the copied file, right-click it and choose **Open**. Claude Code must be installed and signed in there.
 
 ---
 
@@ -101,6 +101,32 @@ Once installed, Antigravity discovers `~/.gemini/config/plugins/claude-teamwork/
 - **Side Pane (`aux_pane`)**: Click **`+`** in the Antigravity side pane header and select **Claude Code**.
 - **Full-Page View (`global`)**: Click **Claude Code** in the left sidebar for a wide multi-column Teamwork dashboard.
 - **Slash Command**: Type `/claude-teamwork` in an Antigravity chat to open or refresh the panel on demand.
+
+---
+
+## Past Conversations
+
+Click **Past conversations** in the **Code** tab, or type `/resume`, to find and continue older chats of the current project. The list includes chats made in the panel, in the terminal (`claude`), and in the Claude Code extension.
+
+- Search by title or first message, then click a chat to open it. Your next message continues that same conversation.
+- Removing a chat from the panel does not delete Claude Code's own history. The chat stays available in the terminal.
+
+## The Input Box
+
+Works in the **Code** tab. The Teamwork goal is text only.
+
+- **Attachments**: paste, drop, or attach images, PDFs, and text files. You can also send an image without any text.
+- **`@`** searches the files of the project and adds one to the message.
+- **`/`** opens the list of commands.
+- **`Shift+Tab`** changes the permission mode (`Plan`, `Edit`, `Full`).
+
+| Attachment | Limit |
+|---|---|
+| Files per message | 10 |
+| Image (PNG, JPEG, GIF, WebP) | 5 MB each. Larger ones are scaled down when possible, except GIFs |
+| PDF | 20 MB each |
+| Text file | 512 KB each |
+| Everything together | 25 MB |
 
 ---
 
