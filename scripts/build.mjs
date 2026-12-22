@@ -14,7 +14,7 @@ const serverEntry = path.join(rootDir, "src", "server", "index.ts");
 const uiEntry = path.join(rootDir, "src", "ui", "main.ts");
 const uiHtmlPath = path.join(rootDir, "src", "ui", "index.html");
 // Joined in this order: the component styles build on the shared ones
-const uiCssPaths = ["styles.css", "composer.css", "history.css"].map((name) =>
+const uiCssPaths = ["styles.css", "composer.css", "history.css", "home.css"].map((name) =>
   path.join(rootDir, "src", "ui", name)
 );
 

@@ -23,7 +23,9 @@ export class ServerClient {
     if (this.disposed) throw new Error("Claude Teamwork is shutting down.");
     this.connection ??= this.connect();
     const client = await this.connection;
-    return client.callTool({ name, arguments: args });
+    // The server gives `claude update` 180 s, but the SDK stops waiting after 60 s by default
+    const options = name === "app_update_cli" ? { timeout: 200_000 } : undefined;
+    return client.callTool({ name, arguments: args }, undefined, options);
   }
 
   /** Closes the server's stdin, which makes it stop every running agent and exit. */

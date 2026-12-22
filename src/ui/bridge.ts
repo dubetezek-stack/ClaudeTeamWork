@@ -29,7 +29,8 @@ class HostBridge {
   public readonly app: App;
   private connected = false;
   private handlers: BridgeHandlers = {};
-  private readonly vscode = VsCodeHost.detect();
+  /** Null in an MCP App host. */
+  public readonly vscode = VsCodeHost.detect();
 
   constructor() {
     this.app = new App(
@@ -53,7 +54,6 @@ class HostBridge {
         document.documentElement.setAttribute("data-theme", theme);
       });
       this.connected = true;
-      handlers.onToolInput?.({ mode: this.vscode.tab });
       return true;
     }
 
@@ -112,11 +112,6 @@ class HostBridge {
     return Boolean(this.getCapabilities()?.openLinks);
   }
 
-  /** Keeps the current tab when the editor reloads the panel. */
-  public rememberTab(tab: string): void {
-    if (this.vscode && this.connected) this.vscode.tab = tab;
-  }
-
   private applyHostThemeAndStyles(ctx: McpUiHostContext): void {
     if (ctx.theme) {
       applyDocumentTheme(ctx.theme);
@@ -143,14 +138,19 @@ class HostBridge {
    */
   public async callTool<T = Record<string, unknown>>(
     name: string,
-    args: Record<string, unknown> = {}
+    args: Record<string, unknown> = {},
+    /** For slow tools; the MCP default is 60 s. The editor extension has its own. */
+    timeoutMs?: number
   ): Promise<T> {
     if (!this.connected) {
       throw new Error("MCP App host bridge is not connected yet.");
     }
     const result = this.vscode
       ? await this.vscode.callTool(name, args)
-      : await this.app.callServerTool({ name, arguments: args });
+      : await this.app.callServerTool(
+          { name, arguments: args },
+          timeoutMs ? { timeout: timeoutMs } : undefined
+        );
 
     if ((result as { isError?: boolean }).isError) {
       const errMsg = extractErrorText(result) || `Server tool ${name} failed.`;

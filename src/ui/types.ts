@@ -4,7 +4,7 @@
    ========================================================================== */
 
 export type PermissionMode = "plan" | "edit" | "full";
-export type ActiveTab = "code" | "teamwork" | "settings";
+export type ActiveTab = "home" | "code" | "teamwork" | "settings";
 
 export interface CliInstallCommands {
   mac: string;
@@ -48,7 +48,7 @@ export interface AppConfig {
   permissionMode: PermissionMode;
   effort: string;
   economy: boolean;
-  maxWorkers: number;
+  parallelWorkers: number;
   useNativeAgentTeams: boolean;
   hasApiKey: boolean;
   customModelIds?: string[];
@@ -133,7 +133,7 @@ export interface TeamRunSummary {
   leadModel?: string;
   workerModel?: string;
   verifierModel?: string;
-  maxWorkers?: number;
+  parallelWorkers?: number;
   useNativeAgentTeams?: boolean;
   verificationCriteria?: string;
   fixRound?: number;
@@ -142,12 +142,18 @@ export interface TeamRunSummary {
   updatedAt?: string | number;
   pastUsage?: TokenUsage;
   pastCostUsd?: number;
+  /** Sent with the app state, not with the team poll. */
+  members?: TeamMemberBrief[];
 }
+
+export type TeamMemberBrief = Pick<TeamMember, "name" | "role" | "status" | "taskTitle">;
 
 export interface TeamMember {
   name: string;
   role: string;
   model: string;
+  /** The version really in use, known once the agent starts. */
+  activeModel?: string;
   status: string;
   taskTitle: string;
   ownedFiles: string[];
@@ -195,7 +201,7 @@ export interface SaveConfigPayload {
   permissionMode?: PermissionMode;
   effort?: string;
   economy?: boolean;
-  maxWorkers?: number;
+  parallelWorkers?: number;
   useNativeAgentTeams?: boolean;
   anthropicApiKey?: string;
   customModelId?: string;
@@ -305,7 +311,7 @@ export function normalizeTeamRunSummary(raw: unknown): TeamRunSummary {
     leadModel: typeof r.leadModel === "string" ? r.leadModel : undefined,
     workerModel: typeof r.workerModel === "string" ? r.workerModel : undefined,
     verifierModel: typeof r.verifierModel === "string" ? r.verifierModel : undefined,
-    maxWorkers: typeof r.maxWorkers === "number" ? r.maxWorkers : undefined,
+    parallelWorkers: typeof r.parallelWorkers === "number" ? r.parallelWorkers : undefined,
     useNativeAgentTeams:
       typeof r.useNativeAgentTeams === "boolean" ? r.useNativeAgentTeams : undefined,
     verificationCriteria:
@@ -322,6 +328,17 @@ export function normalizeTeamRunSummary(raw: unknown): TeamRunSummary {
       typeof r.updatedAt === "string" || typeof r.updatedAt === "number"
         ? r.updatedAt
         : undefined,
+    members: Array.isArray(r.members)
+      ? r.members.map((raw) => {
+          const m = asRecord(raw);
+          return {
+            name: asString(m.name, "worker"),
+            role: asString(m.role, "worker"),
+            status: asString(m.status, "waiting"),
+            taskTitle: asString(m.taskTitle),
+          };
+        })
+      : undefined,
   };
 }
 
@@ -360,10 +377,31 @@ export function normalizeConfig(raw: unknown): AppConfig {
     permissionMode: normalizePermissionMode(r.permissionMode),
     effort: asString(r.effort, "default"),
     economy: asBool(r.economy, false),
-    maxWorkers: Math.min(6, Math.max(2, asNumber(r.maxWorkers, 3))),
+    parallelWorkers: asNumber(r.parallelWorkers, 0),
     useNativeAgentTeams: asBool(r.useNativeAgentTeams, false),
     hasApiKey: asBool(r.hasApiKey, false),
     customModelIds: customArr,
+  };
+}
+
+export function normalizeCli(raw: unknown): CliStatus {
+  const cli = asRecord(raw);
+  const cmds = asRecord(cli.installCommands);
+  return {
+    installed: asBool(cli.installed, false),
+    binaryPath: typeof cli.binaryPath === "string" ? cli.binaryPath : null,
+    version: typeof cli.version === "string" ? cli.version : null,
+    authenticated: asBool(cli.authenticated, asBool(cli.installed, false)),
+    authHint: asString(
+      cli.authHint,
+      "Run `claude` once in your terminal to complete browser sign-in."
+    ),
+    platform: asString(cli.platform, "unknown"),
+    installCommands: {
+      mac: asString(cmds.mac, DEFAULT_MAC_INSTALL),
+      windows: asString(cmds.windows, DEFAULT_WIN_INSTALL),
+      windowsNpm: asString(cmds.windowsNpm || cmds.npm, DEFAULT_WIN_NPM),
+    },
   };
 }
 
@@ -372,25 +410,12 @@ export function normalizeAppState(raw: unknown): BackendAppState | null {
   if (!r.cli && !r.config && !r.models) {
     return null;
   }
-  const cliRaw = asRecord(r.cli);
-  const cmdsRaw = asRecord(cliRaw.installCommands);
-
   const modelsRaw = Array.isArray(r.models) ? r.models : [];
   const models: ClaudeModelInfo[] = [];
   for (const m of modelsRaw) {
     const nm = normalizeModel(m);
     if (nm) models.push(nm);
   }
-  if (models.length === 0) {
-    models.push(
-      { id: "default", label: "Auto — Latest Claude Default", source: "alias" },
-      { id: "sonnet", label: "Claude Sonnet — Latest", source: "alias" },
-      { id: "opus", label: "Claude Opus — Latest", source: "alias" },
-      { id: "haiku", label: "Claude Haiku — Latest", source: "alias" },
-      { id: "opusplan", label: "Opus Plan + Sonnet Execute", source: "alias" }
-    );
-  }
-
   const sessions = Array.isArray(r.sessions)
     ? r.sessions.map(normalizeSessionSummary)
     : [];
@@ -399,22 +424,7 @@ export function normalizeAppState(raw: unknown): BackendAppState | null {
     : [];
 
   return {
-    cli: {
-      installed: asBool(cliRaw.installed, false),
-      binaryPath: typeof cliRaw.binaryPath === "string" ? cliRaw.binaryPath : null,
-      version: typeof cliRaw.version === "string" ? cliRaw.version : null,
-      authenticated: asBool(cliRaw.authenticated, asBool(cliRaw.installed, false)),
-      authHint: asString(
-        cliRaw.authHint,
-        "Run `claude` once in your terminal to complete browser sign-in."
-      ),
-      platform: asString(cliRaw.platform, "unknown"),
-      installCommands: {
-        mac: asString(cmdsRaw.mac, DEFAULT_MAC_INSTALL),
-        windows: asString(cmdsRaw.windows, DEFAULT_WIN_INSTALL),
-        windowsNpm: asString(cmdsRaw.windowsNpm || cmdsRaw.npm, DEFAULT_WIN_NPM),
-      },
-    },
+    cli: normalizeCli(r.cli),
     config: normalizeConfig(r.config),
     models,
     lastModelsSync:
@@ -507,6 +517,7 @@ export function normalizeTeamMember(raw: unknown): TeamMember {
     name: asString(r.name, "worker"),
     role: asString(r.role, "worker"),
     model: asString(r.model, "default"),
+    activeModel: typeof r.activeModel === "string" ? r.activeModel : undefined,
     status: asString(r.status, "waiting"),
     taskTitle: asString(r.taskTitle, "Assigned task"),
     ownedFiles: Array.isArray(r.ownedFiles)

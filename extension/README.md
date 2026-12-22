@@ -10,6 +10,14 @@ A team of Claude agents inside the editor. A lead plans the work, workers build 
 
 The plan, each agent's result and the final check appear as one conversation. Click an agent in the graph to see its details, stop it, or write only to it. Write again when the team finishes, and it continues from there.
 
+## Home page
+
+The extension opens on the **Home** page, which lists past chats and teams with their agents. Pick one to continue it.
+
+## Updating Claude Code
+
+Click the version pill at the top to open the setup window, then start the update there. It runs `claude update`, only when you ask.
+
 ## Past conversations
 
 **Past conversations** in the **Code** tab lists the chats of this project, including those made in the terminal or in the Claude Code extension. Open one and keep writing to continue it. Removing a chat from the panel does not delete Claude Code's own history.
@@ -26,7 +34,7 @@ Click the model name to open the menu.
 
 - **Effort** sets how much Claude thinks, from Low to Max. Higher effort spends more tokens.
 - **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. Picking a model by hand turns the mode off.
-- **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time.
+- **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
 - **Plan limits** (`5h` and `7d`) appear at the top after the first message and show how much of your plan is used.
 

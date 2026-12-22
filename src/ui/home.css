@@ -1,0 +1,212 @@
+/* Start page (home-view.ts). Variables and shared parts come from styles.css. */
+
+.cc-home-top {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  flex-shrink: 0;
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 14px 12px 8px;
+}
+
+.cc-home-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cc-home-icon {
+  display: inline-flex;
+  color: var(--cc-accent);
+}
+
+.cc-home-title {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 650;
+}
+
+.cc-home-actions {
+  display: flex;
+  gap: 7px;
+}
+
+.cc-home-actions > button {
+  flex: 1 1 0;
+  justify-content: center;
+}
+
+.cc-home-new-team {
+  background: var(--cc-bg-elevated);
+  border: 1px solid var(--cc-border-primary);
+  color: var(--cc-text-primary);
+}
+
+.cc-home-new-team:hover:not(:disabled) {
+  background: var(--cc-bg-tertiary);
+  border-color: var(--cc-accent);
+}
+
+.cc-home-search {
+  width: 100%;
+  flex: 0 0 auto;
+}
+
+.cc-home-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.cc-home-list,
+.cc-home-empty,
+.cc-home-error {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+}
+
+.cc-home-list {
+  list-style: none;
+  padding: 0 8px 10px;
+}
+
+.cc-home-empty,
+.cc-home-error {
+  padding: 10px 12px;
+  font-size: 12px;
+}
+
+.cc-home-empty {
+  text-align: center;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-home-error {
+  color: var(--cc-danger);
+}
+
+.cc-home-empty[hidden],
+.cc-home-error[hidden] {
+  display: none;
+}
+
+.cc-home-row {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  width: 100%;
+  padding: 7px 8px;
+  text-align: left;
+  border: 1px solid transparent;
+  border-radius: var(--cc-radius-sm);
+  background: transparent;
+  color: var(--cc-text-primary);
+  cursor: pointer;
+}
+
+.cc-home-row:hover {
+  background: var(--cc-bg-secondary);
+  border-color: var(--cc-border-primary);
+}
+
+.cc-home-row:focus-visible {
+  outline: 1px solid var(--cc-accent);
+  outline-offset: -1px;
+}
+
+.cc-home-row[aria-disabled="true"] {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.cc-home-row-line {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+}
+
+.cc-home-type {
+  flex-shrink: 0;
+  min-width: 38px;
+  text-align: center;
+}
+
+.cc-home-type.is-team {
+  background: var(--cc-accent-soft);
+  color: var(--cc-accent);
+}
+
+.cc-home-row-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12.5px;
+}
+
+.cc-home-state,
+.cc-home-row-time {
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-home-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cc-home-state.is-error {
+  color: var(--cc-danger);
+}
+
+.cc-home-members {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding-left: 45px;
+}
+
+.cc-home-member {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 7px;
+  font-size: 11px;
+  color: var(--cc-text-secondary);
+  border: 1px solid var(--cc-border-primary);
+  border-radius: 99px;
+}
+
+/* A member still waiting for its turn */
+.cc-home-member .cc-status-dot {
+  background-color: var(--cc-text-tertiary);
+}
+
+.cc-home-member .cc-status-dot.ok {
+  background-color: var(--cc-success);
+}
+
+.cc-home-member .cc-status-dot.err {
+  background-color: var(--cc-danger);
+}
+
+.cc-home-member .cc-status-dot.working {
+  background-color: var(--cc-accent);
+}
+
+/* In the editor's side bar the list is all there is: its title bar has the name and the + button */
+html[data-view="list"] .cc-header,
+html[data-view="list"] .cc-home-head {
+  display: none;
+}
+
+html[data-view="list"] .cc-home-top {
+  padding-top: 10px;
+}

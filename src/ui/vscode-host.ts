@@ -1,15 +1,18 @@
-import type { FromHost, FromWebview } from "../shared/webview-protocol";
+import type { FromHost, FromWebview, OpenTarget } from "../shared/webview-protocol";
 
 interface VsCodeApi {
   postMessage(message: FromWebview): void;
-  getState(): { tab?: string } | undefined;
-  setState(state: { tab?: string }): void;
 }
 
 declare const acquireVsCodeApi: undefined | (() => VsCodeApi);
 
 /** Connects the panel to the editor extension, in place of an MCP App host. */
 export class VsCodeHost {
+  /** `list` is the narrow list of sessions in the side bar; `panel` is the full interface. */
+  public readonly view = document.documentElement.dataset.view === "list" ? "list" : "panel";
+  public onOpen?: (target: OpenTarget) => void;
+  public onChanged?: () => void;
+
   private nextId = 1;
   private pending = new Map<
     number,
@@ -19,6 +22,8 @@ export class VsCodeHost {
   private constructor(private readonly api: VsCodeApi) {
     window.addEventListener("message", (ev: MessageEvent<FromHost>) => {
       const message = ev.data;
+      if (message?.type === "open") return this.onOpen?.(message.target);
+      if (message?.type === "changed") return this.onChanged?.();
       const call = this.pending.get(message?.id);
       if (!call) return;
       this.pending.delete(message.id);
@@ -44,16 +49,17 @@ export class VsCodeHost {
     this.api.postMessage({ type: "openFile", path, cwd });
   }
 
+  public openPanel(target: OpenTarget): void {
+    this.api.postMessage({ type: "openPanel", target });
+  }
+
+  /** Tells the extension that `onOpen` can be called. */
+  public ready(): void {
+    this.api.postMessage({ type: "ready" });
+  }
+
   public openUrl(url: string): void {
     this.api.postMessage({ type: "openUrl", url });
-  }
-
-  public get tab(): string {
-    return this.api.getState()?.tab ?? "teamwork";
-  }
-
-  public set tab(tab: string) {
-    this.api.setState({ tab });
   }
 
   /** Reports the editor theme now and whenever the user changes it. */

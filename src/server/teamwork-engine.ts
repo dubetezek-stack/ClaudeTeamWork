@@ -1,6 +1,7 @@
 import { ChildProcess } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
 import { summarizeToolCall } from "./chat-runner";
@@ -41,6 +42,24 @@ export interface ParsedLeadPlan {
   verificationCriteria: string;
   leadNotes?: string;
 }
+
+/** The lead decides the team's size; this only stops a runaway plan. */
+const MAX_TEAM_SIZE = 50;
+export const MAX_PARALLEL_WORKERS = 24;
+
+/** How many agents run at once; the others wait in line. 0 means automatic. */
+export function parallelLimit(setting: number | undefined): number {
+  if (setting && setting > 0) return Math.min(MAX_PARALLEL_WORKERS, Math.round(setting));
+  // Each agent is a process of its own, so it depends on the computer
+  return Math.max(4, Math.min(16, os.cpus().length));
+}
+
+const TEAM_SIZE_RULES = [
+  `You decide how many workers the team has, from 1 to ${MAX_TEAM_SIZE}:`,
+  `- If the user says how many agents or workers to use, plan that many.`,
+  `- Otherwise use one for each part that can really be done independently: one or two for small work, and ten, twenty or more when there are that many separate files, pages or topics.`,
+  `- Never split work only to have more workers, because each one spends tokens.`,
+];
 
 const ECONOMY_PLANNING_RULES = [
   `Spend as few tokens as possible:`,
@@ -124,17 +143,15 @@ function extractJsonSubstring(text: string): unknown | null {
 }
 
 /**
- * Parses Lead's JSON plan into 1..maxWorkers validated worker assignments,
+ * Parses Lead's JSON plan into validated worker assignments,
  * with safe fallback splitting if the model outputs unstructured prose.
  */
 export function parseLeadPlan(
   rawText: string,
-  maxWorkers: number,
   goal: string
 ): ParsedLeadPlan {
   const parsed = extractJsonSubstring(rawText);
   const usedNames = new Set<string>();
-  const clampedMax = Math.max(2, Math.min(6, maxWorkers || 3));
 
   let rawWorkers: unknown[] = [];
   let verificationCriteria =
@@ -164,7 +181,7 @@ export function parseLeadPlan(
   }
 
   const workers: PlannedWorkerSpec[] = [];
-  for (let i = 0; i < rawWorkers.length && workers.length < clampedMax; i++) {
+  for (let i = 0; i < rawWorkers.length && workers.length < MAX_TEAM_SIZE; i++) {
     const item = rawWorkers[i];
     if (!item || typeof item !== "object") continue;
     const w = item as Record<string, unknown>;
@@ -240,7 +257,7 @@ export interface StartTeamInput {
   leadModel?: string;
   workerModel?: string;
   verifierModel?: string;
-  maxWorkers?: number;
+  parallelWorkers?: number;
   permissionMode?: PermissionMode;
   useNativeAgentTeams?: boolean;
 }
@@ -252,7 +269,7 @@ export interface TeamDefaults {
   leadModel: string;
   workerModel: string;
   verifierModel: string;
-  maxWorkers: number;
+  parallelWorkers: number;
   permissionMode: PermissionMode;
   effort?: EffortSetting;
   economy?: boolean;
@@ -273,7 +290,7 @@ function resolveTeamSettings(input: Omit<StartTeamInput, "goal">, defaults: Team
       verifierModel: economy
         ? VERIFIER.model
         : input.verifierModel?.trim() || defaults.verifierModel || fallbackModel,
-      maxWorkers: Math.max(2, Math.min(6, input.maxWorkers ?? defaults.maxWorkers ?? 3)),
+      parallelWorkers: input.parallelWorkers ?? defaults.parallelWorkers ?? 0,
       permissionMode: input.permissionMode || defaults.permissionMode || "edit",
       useNativeAgentTeams: input.useNativeAgentTeams ?? defaults.useNativeAgentTeams ?? false,
       economy,
@@ -394,7 +411,15 @@ export class TeamworkEngine {
 
   public listSummaries(): TeamRunSummary[] {
     return Array.from(this.runs.values())
-      .map((s) => s.record.run)
+      .map(({ record }) => ({
+        ...record.run,
+        members: record.members.map(({ name, role, status, taskTitle }) => ({
+          name,
+          role,
+          status,
+          taskTitle,
+        })),
+      }))
       .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt));
   }
 
@@ -525,7 +550,8 @@ export class TeamworkEngine {
         `User Goal: ${goal}`,
         ...(followUp ? followUpContext(record) : []),
         ``,
-        `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into ${record.run.economy || followUp ? 1 : 2} to ${record.run.maxWorkers} non-overlapping parallel worker tasks.`,
+        `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into non-overlapping parallel worker tasks.`,
+        ...TEAM_SIZE_RULES,
         ...(record.run.economy ? ECONOMY_PLANNING_RULES : []),
         `CRITICAL RULE: Two workers must NEVER edit the same file. Assign non-overlapping ownedFiles to each worker.`,
         ``,
@@ -593,7 +619,7 @@ export class TeamworkEngine {
         return;
       }
 
-      const plan = parseLeadPlan(leadOut.assistantText, record.run.maxWorkers, goal);
+      const plan = parseLeadPlan(leadOut.assistantText, goal);
       record.run.verificationCriteria = plan.verificationCriteria;
       lead.status = "done";
       lead.currentActivity = `Planned ${plan.workers.length} parallel worker tasks`;
@@ -663,7 +689,7 @@ export class TeamworkEngine {
 
       const workerAllowedTools = allowedToolsForMode(record.run.permissionMode);
       const queue = [...workerMembers];
-      const poolSize = Math.min(record.run.maxWorkers, queue.length);
+      const poolSize = Math.min(parallelLimit(record.run.parallelWorkers), queue.length);
 
       const runNextFromQueue = async (): Promise<void> => {
         while (queue.length > 0 && !state.cancelled) {
@@ -1154,6 +1180,9 @@ export class TeamworkEngine {
           meter.observe(evt);
           member.usage = addUsage(usageBefore, meter.tokens);
           member.costUsd = costBefore + meter.costUsd;
+          if (evt.subtype === "init" && typeof evt.model === "string") {
+            member.activeModel = evt.model;
+          }
         }
 
         if (typeof evt.session_id === "string" && evt.session_id.trim()) {
@@ -1314,7 +1343,9 @@ export class TeamworkEngine {
 
   public pollRun(
     runId: string,
-    sinceSeq?: number
+    sinceSeq?: number,
+    /** Only this member keeps its output, which is large; without it, all do. */
+    outputOf?: string
   ): {
     run: TeamRunSummary;
     members: TeamMember[];
@@ -1340,6 +1371,7 @@ export class TeamworkEngine {
         ...m,
         ownedFiles: [...m.ownedFiles],
         recentTools: [...m.recentTools],
+        outputText: outputOf === undefined || outputOf === m.name ? m.outputText : undefined,
       })),
       board,
       nextSeq,

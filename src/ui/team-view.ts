@@ -5,6 +5,7 @@
  */
 import { classifyMemberStatus } from "./graph";
 import { createFileLinkButton, renderMarkdown, type MarkdownRenderCallbacks } from "./markdown";
+import { shortModelName } from "./model-name";
 import type { TeamBoardPost, TeamMember, TeamRunSummary } from "./types";
 import { describeUsage, sumUsage, usageTooltip } from "./usage-view";
 
@@ -15,6 +16,8 @@ export interface TeamConversationOptions {
   buildErrorCard: (text: string) => HTMLElement;
 }
 
+/** The graph shows everyone; a large team would push the conversation away. */
+const MAX_LIVE_LINES = 8;
 const PLAN_POST = /^@all Plan ready \(\d+ workers\): ([^]*)\nVerification criteria: ([^]*)$/;
 const BRIEF_POST = /^@\S+ \[(.*)\]\n(.*)\n\n([^]*)$/;
 const QUEUED_POST = /^@user Message queued\./;
@@ -202,7 +205,7 @@ export class TeamConversation {
     this.liveSignature = signature;
 
     this.liveEl.textContent = "";
-    for (const m of working) {
+    for (const m of working.slice(0, MAX_LIVE_LINES)) {
       const row = make("div", "cc-team-now");
       row.append(
         make("span", "cc-status-dot working"),
@@ -210,6 +213,10 @@ export class TeamConversation {
         make("span", "cc-team-line", m.currentActivity || "Working…")
       );
       this.liveEl.appendChild(row);
+    }
+    if (working.length > MAX_LIVE_LINES) {
+      const more = working.length - MAX_LIVE_LINES;
+      this.liveEl.appendChild(make("div", "cc-meta-footer", `and ${more} more working`));
     }
     if (!active && problem) {
       const card = make("div", "cc-error-card");
@@ -283,7 +290,7 @@ export class AgentPanel {
     this.infoEl.textContent = "";
     if (member.taskTitle) this.infoEl.appendChild(make("div", "cc-member-task", member.taskTitle));
     const effort = member.effort && member.effort !== "default" ? ` · ${member.effort} effort` : "";
-    this.addInfo("Model", make("span", "", `${member.model}${effort}`));
+    this.addInfo("Model", make("span", "", `${shortModelName(member.activeModel ?? member.model) || "Default"}${effort}`));
     if (member.ownedFiles.length > 0) {
       const files = make("div", "cc-owned-files");
       files.append(...member.ownedFiles.map((f) => createFileLinkButton(f, this.options.onOpenFile)));

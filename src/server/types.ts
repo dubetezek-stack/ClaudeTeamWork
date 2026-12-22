@@ -49,7 +49,7 @@ export interface StoredConfig {
   permissionMode: PermissionMode;
   effort: EffortSetting;
   economy: boolean;
-  maxWorkers: number;
+  parallelWorkers: number;
   useNativeAgentTeams: boolean;
   anthropicApiKey?: string;
   customModelIds: string[];
@@ -64,7 +64,7 @@ export interface PublicConfig {
   permissionMode: PermissionMode;
   effort: EffortSetting;
   economy: boolean;
-  maxWorkers: number;
+  parallelWorkers: number;
   useNativeAgentTeams: boolean;
   hasApiKey: boolean;
   customModelIds: string[];
@@ -155,6 +155,8 @@ export interface TeamMember {
   name: string;
   role: TeamMemberRole;
   model: string;
+  /** The version the CLI really started, such as "claude-opus-5-6". */
+  activeModel?: string;
   status: TeamMemberStatus;
   taskTitle: string;
   ownedFiles: string[];
@@ -189,7 +191,7 @@ export interface TeamRunSummary {
   leadModel: string;
   workerModel: string;
   verifierModel: string;
-  maxWorkers: number;
+  parallelWorkers: number;
   permissionMode: PermissionMode;
   useNativeAgentTeams: boolean;
   economy?: boolean;
@@ -201,6 +203,8 @@ export interface TeamRunSummary {
   /** Spent by the workers of earlier requests, who are no longer in the team. */
   pastUsage?: TokenUsage;
   pastCostUsd?: number;
+  /** Filled in listSummaries only; the saved members live in TeamRunRecord. */
+  members?: Array<Pick<TeamMember, "name" | "role" | "status" | "taskTitle">>;
 }
 
 export interface TeamRunRecord {

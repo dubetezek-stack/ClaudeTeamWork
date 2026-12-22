@@ -6,7 +6,7 @@
  * 1. Plugin manifest / config validation
  * 2. Cross-platform Windows (`win32`) portability & `release/claude-teamwork/` check
  * 3. Standalone bundle check (`dist/server.cjs` running in `os.tmpdir()` with ZERO `node_modules`)
- * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 14 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
+ * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 15 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
  * 5. Dynamic Model Discovery check (evergreen aliases, versioned models, custom future model add/remove, mock CLI binary model extraction)
  * 6. End-to-End Single-Agent Chat (`--resume`, thinking, Edit tool diff) & Multi-Agent Teamwork Engine (`@lead` -> parallel workers -> `@verifier`)
  *    and past conversations (`app_history_list` -> `app_history_open` -> `app_chat_poll`) from a temp CLAUDE_CONFIG_DIR
@@ -39,6 +39,7 @@ const REQUIRED_APP_TOOLS = [
   "app_get_state",
   "app_save_config",
   "app_refresh_models",
+  "app_update_cli",
   "app_chat_send",
   "app_chat_poll",
   "app_chat_stop",
@@ -238,6 +239,11 @@ const argv = process.argv.slice(2);
 
 if (argv.includes("--version") || argv.includes("-v")) {
   process.stdout.write("2.1.42 (Claude Code)\\n");
+  process.exit(0);
+}
+
+if (argv[0] === "update") {
+  process.stdout.write("Claude Code is up to date\\n");
   process.exit(0);
 }
 
@@ -1379,7 +1385,7 @@ async function verifyStandaloneMcpAndE2E() {
     }
     recordPass(
       "MCP tools/list metadata",
-      "open_claude_teamwork (aux_pane + global) and all 14 app_* tools (visibility: ['app']) verified"
+      "open_claude_teamwork (aux_pane + global) and all 15 app_* tools (visibility: ['app']) verified"
     );
 
     // Entrypoint empty-args launch check
@@ -1603,6 +1609,31 @@ async function verifyStandaloneMcpAndE2E() {
       "Remove custom future model ID",
       `Expected ${HYPOTHETICAL_FUTURE_MODEL} removed after app_save_config(removeCustomModelId)`
     );
+
+    // With no choice made, the settings show a concrete version and roles follow it
+    const concrete = (await client.callTool("app_get_state", {})).data?.config?.defaultModel;
+    assert(
+      /^claude-/.test(concrete ?? "") && !EVERGREEN_ALIASES.includes(concrete),
+      "@backend",
+      "Resolved default model",
+      `Expected a claude-* ID in config.defaultModel, got ${JSON.stringify(concrete)}`
+    );
+    await client.callTool("app_save_config", { leadModel: "opus" });
+    const cleared = await client.callTool("app_save_config", { leadModel: "" });
+    assert(
+      cleared.data?.config?.leadModel === "",
+      "@backend",
+      "Clear role model",
+      `Expected leadModel '', got ${JSON.stringify(cleared.data?.config)}`
+    );
+
+    const cliUpdate = await client.callTool("app_update_cli", {}, 20000);
+    assert(
+      cliUpdate.data?.updated === false && cliUpdate.data?.cli?.version === "2.1.42",
+      "@backend",
+      "app_update_cli",
+      `Expected the unchanged mock version, got ${JSON.stringify(cliUpdate.data)}`
+    );
     recordPass(
       "Dynamic Model Discovery",
       `Evergreen aliases, versioned models, mock CLI binary extraction (${MOCK_BINARY_EMBEDDED_MODEL}), and custom future model (${HYPOTHETICAL_FUTURE_MODEL}) add/remove verified`
@@ -1794,7 +1825,7 @@ async function verifyStandaloneMcpAndE2E() {
       leadModel: "opus",
       workerModel: "sonnet",
       verifierModel: "sonnet",
-      maxWorkers: 3,
+      parallelWorkers: 3,
       permissionMode: "edit",
       useNativeAgentTeams: true,
     });

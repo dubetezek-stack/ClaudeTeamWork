@@ -14,13 +14,15 @@ import {
 import { z } from "zod";
 import { ChatSessionManager } from "./chat-runner";
 import { listNativeSessions, loadNativeSession } from "./claude-history";
-import { ModelDiscoveryEngine } from "./models";
+import { ModelDiscoveryEngine, resolveModelAlias } from "./models";
 import {
   detectClaudeCli,
   invalidateCliCache,
+  locateClaudeBinary,
   resolveValidWorkingDirectory,
+  runClaudeQuickCommand,
 } from "./platform";
-import { TeamworkEngine } from "./teamwork-engine";
+import { MAX_PARALLEL_WORKERS, TeamworkEngine } from "./teamwork-engine";
 import { latestPlanLimits } from "./usage";
 import { listWorkspaceFiles } from "./workspace-files";
 import { EFFORT_SETTINGS } from "./types";
@@ -136,6 +138,11 @@ function readAppHtml(): string {
   );
 }
 
+/** 0 means automatic. */
+function clampParallel(value: number): number {
+  return Math.max(0, Math.min(MAX_PARALLEL_WORKERS, Math.round(value)));
+}
+
 class ConfigStore {
   private readonly configPath: string;
   private config: StoredConfig;
@@ -155,13 +162,14 @@ class ConfigStore {
     const defaults: StoredConfig = {
       workspacePath: resolveDefaultWorkspace(),
       defaultModel: "default",
-      leadModel: "default",
-      workerModel: "default",
-      verifierModel: "default",
+      // Empty means the role follows defaultModel
+      leadModel: "",
+      workerModel: "",
+      verifierModel: "",
       permissionMode: "edit",
       effort: "default",
       economy: false,
-      maxWorkers: 3,
+      parallelWorkers: 0,
       useNativeAgentTeams: false,
       customModelIds: [],
     };
@@ -198,10 +206,10 @@ class ConfigStore {
           : defaults.permissionMode,
         effort: EFFORT_SETTINGS.find((e) => e === parsed.effort) ?? defaults.effort,
         economy: parsed.economy === true,
-        maxWorkers:
-          typeof parsed.maxWorkers === "number"
-            ? Math.max(2, Math.min(6, Math.round(parsed.maxWorkers)))
-            : defaults.maxWorkers,
+        parallelWorkers:
+          typeof parsed.parallelWorkers === "number"
+            ? clampParallel(parsed.parallelWorkers)
+            : defaults.parallelWorkers,
         useNativeAgentTeams:
           typeof parsed.useNativeAgentTeams === "boolean"
             ? parsed.useNativeAgentTeams
@@ -238,23 +246,23 @@ class ConfigStore {
     return this.config;
   }
 
-  public getPublic(): PublicConfig {
+  public getPublic(config: StoredConfig = this.config): PublicConfig {
     return {
-      workspacePath: this.config.workspacePath,
-      defaultModel: this.config.defaultModel,
-      leadModel: this.config.leadModel,
-      workerModel: this.config.workerModel,
-      verifierModel: this.config.verifierModel,
-      permissionMode: this.config.permissionMode,
-      effort: this.config.effort,
-      economy: this.config.economy,
-      maxWorkers: this.config.maxWorkers,
-      useNativeAgentTeams: this.config.useNativeAgentTeams,
+      workspacePath: config.workspacePath,
+      defaultModel: config.defaultModel,
+      leadModel: config.leadModel,
+      workerModel: config.workerModel,
+      verifierModel: config.verifierModel,
+      permissionMode: config.permissionMode,
+      effort: config.effort,
+      economy: config.economy,
+      parallelWorkers: config.parallelWorkers,
+      useNativeAgentTeams: config.useNativeAgentTeams,
       hasApiKey: Boolean(
-        (this.config.anthropicApiKey && this.config.anthropicApiKey.trim()) ||
+        (config.anthropicApiKey && config.anthropicApiKey.trim()) ||
           (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim())
       ),
-      customModelIds: [...this.config.customModelIds],
+      customModelIds: [...config.customModelIds],
     };
   }
 
@@ -267,7 +275,7 @@ class ConfigStore {
     permissionMode?: PermissionMode;
     effort?: EffortSetting;
     economy?: boolean;
-    maxWorkers?: number;
+    parallelWorkers?: number;
     useNativeAgentTeams?: boolean;
     anthropicApiKey?: string;
     customModelId?: string;
@@ -282,13 +290,13 @@ class ConfigStore {
     if (typeof patch.defaultModel === "string" && patch.defaultModel.trim()) {
       this.config.defaultModel = patch.defaultModel.trim();
     }
-    if (typeof patch.leadModel === "string" && patch.leadModel.trim()) {
+    if (typeof patch.leadModel === "string") {
       this.config.leadModel = patch.leadModel.trim();
     }
-    if (typeof patch.workerModel === "string" && patch.workerModel.trim()) {
+    if (typeof patch.workerModel === "string") {
       this.config.workerModel = patch.workerModel.trim();
     }
-    if (typeof patch.verifierModel === "string" && patch.verifierModel.trim()) {
+    if (typeof patch.verifierModel === "string") {
       this.config.verifierModel = patch.verifierModel.trim();
     }
     if (isPermissionMode(patch.permissionMode)) {
@@ -296,8 +304,8 @@ class ConfigStore {
     }
     if (patch.effort) this.config.effort = patch.effort;
     if (patch.economy !== undefined) this.config.economy = patch.economy;
-    if (typeof patch.maxWorkers === "number" && !Number.isNaN(patch.maxWorkers)) {
-      this.config.maxWorkers = Math.max(2, Math.min(6, Math.round(patch.maxWorkers)));
+    if (typeof patch.parallelWorkers === "number" && !Number.isNaN(patch.parallelWorkers)) {
+      this.config.parallelWorkers = clampParallel(patch.parallelWorkers);
     }
     if (typeof patch.useNativeAgentTeams === "boolean") {
       this.config.useNativeAgentTeams = patch.useNativeAgentTeams;
@@ -348,7 +356,7 @@ const SaveConfigInputSchema = z.object({
   effort: z.enum(EFFORT_SETTINGS).optional(),
   economy: z.boolean().optional(),
   permissionMode: PermissionModeSchema.optional(),
-  maxWorkers: z.number().min(1).max(12).optional(),
+  parallelWorkers: z.number().min(0).max(MAX_PARALLEL_WORKERS).optional(),
   useNativeAgentTeams: z.boolean().optional(),
   anthropicApiKey: z.string().optional(),
   customModelId: z.string().optional(),
@@ -401,7 +409,7 @@ const TeamStartInputSchema = z.object({
   leadModel: z.string().optional(),
   workerModel: z.string().optional(),
   verifierModel: z.string().optional(),
-  maxWorkers: z.number().min(1).max(12).optional(),
+  parallelWorkers: z.number().min(0).max(MAX_PARALLEL_WORKERS).optional(),
   permissionMode: PermissionModeSchema.optional(),
   useNativeAgentTeams: z.boolean().optional(),
 });
@@ -409,6 +417,7 @@ const TeamStartInputSchema = z.object({
 const TeamPollInputSchema = z.object({
   runId: z.string().min(1),
   sinceSeq: z.number().optional(),
+  outputOf: z.string().optional(),
 });
 
 const TeamStopInputSchema = z.object({
@@ -456,16 +465,59 @@ async function main(): Promise<void> {
     cfg.verifierModel,
   ];
 
+  /**
+   * The settings as they are used and shown: aliases become the newest concrete version.
+   * Nothing is saved, so who never picked a model keeps following new versions.
+   */
+  const effectiveConfig = () => {
+    const raw = configStore.getRaw();
+    const models = modelEngine.getModels(raw.customModelIds, selectedModels(raw));
+    const resolve = (id: string): string => resolveModelAlias(id, models);
+    // A role left on "default" follows defaultModel
+    const resolveRole = (id?: string): string => (!id || id === "default" ? "" : resolve(id));
+    const config: StoredConfig = {
+      ...raw,
+      defaultModel: resolve(raw.defaultModel),
+      leadModel: resolveRole(raw.leadModel),
+      workerModel: resolveRole(raw.workerModel),
+      verifierModel: resolveRole(raw.verifierModel),
+    };
+    return { config, models, resolve, resolveRole };
+  };
+
+  // Shared, so that two clicks do not start two updates
+  let cliUpdate: Promise<Record<string, unknown>> | null = null;
+
+  const updateCli = async () => {
+    const apiKey = configStore.getRaw().anthropicApiKey;
+    const binaryPath = locateClaudeBinary();
+    if (!binaryPath) {
+      throw new Error("Claude CLI was not found. Open the setup guide to install it.");
+    }
+    const before = await detectClaudeCli(apiKey, true);
+    const res = await runClaudeQuickCommand(["update"], binaryPath, 180000);
+    const output = `${res.stdout}\n${res.stderr}`.trim().slice(-2000);
+    invalidateCliCache();
+    if (res.timedOut) {
+      throw new Error("`claude update` did not finish within 3 minutes. Try it in a terminal.");
+    }
+    if (res.code !== 0) {
+      throw new Error(`\`claude update\` failed: ${output || `exit code ${res.code}`}`);
+    }
+    const cli = await detectClaudeCli(apiKey, true);
+    return { cli, updated: cli.version !== before.version, output };
+  };
+
   const workspaceOrDefault = (requested?: string): string =>
     requested?.trim() || configStore.getRaw().workspacePath;
 
   const buildAppState = async (): Promise<AppStatePayload> => {
     const rawCfg = configStore.getRaw();
     const cli = await detectClaudeCli(rawCfg.anthropicApiKey);
-    const models = modelEngine.getModels(rawCfg.customModelIds, selectedModels(rawCfg));
+    const { config, models } = effectiveConfig();
     return {
       cli,
-      config: configStore.getPublic(),
+      config: configStore.getPublic(config),
       models,
       lastModelsSync: modelEngine.getLastSync(),
       planLimits: latestPlanLimits(),
@@ -581,7 +633,7 @@ async function main(): Promise<void> {
               effort: { type: "string", enum: [...EFFORT_SETTINGS] },
               economy: { type: "boolean" },
               permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
-              maxWorkers: { type: "number" },
+              parallelWorkers: { type: "number" },
               useNativeAgentTeams: { type: "boolean" },
               anthropicApiKey: { type: "string" },
               customModelId: { type: "string" },
@@ -594,6 +646,15 @@ async function main(): Promise<void> {
           name: "app_refresh_models",
           description:
             "Dynamically sync all available and newly released Claude models from local CLI, Anthropic API, and live public catalog.",
+          inputSchema: {
+            type: "object",
+            properties: {},
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_update_cli",
+          description: "Update the local Claude CLI with `claude update`, when the user asks.",
           inputSchema: {
             type: "object",
             properties: {},
@@ -725,7 +786,7 @@ async function main(): Promise<void> {
               leadModel: { type: "string" },
               workerModel: { type: "string" },
               verifierModel: { type: "string" },
-              maxWorkers: { type: "number" },
+              parallelWorkers: { type: "number" },
               permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
               useNativeAgentTeams: { type: "boolean" },
             },
@@ -742,6 +803,7 @@ async function main(): Promise<void> {
             properties: {
               runId: { type: "string" },
               sinceSeq: { type: "number" },
+              outputOf: { type: "string" },
             },
             required: ["runId"],
           },
@@ -813,11 +875,10 @@ async function main(): Promise<void> {
 
         case "app_save_config": {
           const parsed = SaveConfigInputSchema.parse(args);
-          const updatedConfig = configStore.update(parsed);
-          const rawCfg = configStore.getRaw();
-          const models = modelEngine.getModels(rawCfg.customModelIds, selectedModels(rawCfg));
+          configStore.update(parsed);
+          const { config, models } = effectiveConfig();
           return formatAppToolResponse({
-            config: updatedConfig,
+            config: configStore.getPublic(config),
             models,
           });
         }
@@ -837,9 +898,18 @@ async function main(): Promise<void> {
           });
         }
 
+        case "app_update_cli": {
+          // Runs only when the user asks for it
+          cliUpdate ??= updateCli().finally(() => {
+            cliUpdate = null;
+          });
+          return formatAppToolResponse(await cliUpdate);
+        }
+
         case "app_chat_send": {
           const parsed = ChatSendInputSchema.parse(args);
-          const rawCfg = configStore.getRaw();
+          const { config: rawCfg, resolve } = effectiveConfig();
+          if (parsed.model) parsed.model = resolve(parsed.model.trim());
           const res = chatManager.sendMessage(parsed, {
             model: rawCfg.defaultModel,
             permissionMode: rawCfg.permissionMode,
@@ -894,7 +964,7 @@ async function main(): Promise<void> {
               "This conversation was not found in the Claude Code history. It may have been deleted, or it belongs to another workspace."
             );
           }
-          const rawCfg = configStore.getRaw();
+          const { config: rawCfg } = effectiveConfig();
           const session = chatManager.importNativeSession(data, {
             model: rawCfg.defaultModel,
             permissionMode: rawCfg.permissionMode,
@@ -914,13 +984,17 @@ async function main(): Promise<void> {
 
         case "app_team_start": {
           const parsed = TeamStartInputSchema.parse(args);
-          const res = teamworkEngine.startRun(parsed, configStore.getRaw());
+          const { config, resolveRole } = effectiveConfig();
+          parsed.leadModel = resolveRole(parsed.leadModel?.trim());
+          parsed.workerModel = resolveRole(parsed.workerModel?.trim());
+          parsed.verifierModel = resolveRole(parsed.verifierModel?.trim());
+          const res = teamworkEngine.startRun(parsed, config);
           return formatAppToolResponse(res);
         }
 
         case "app_team_poll": {
           const parsed = TeamPollInputSchema.parse(args);
-          const res = teamworkEngine.pollRun(parsed.runId, parsed.sinceSeq);
+          const res = teamworkEngine.pollRun(parsed.runId, parsed.sinceSeq, parsed.outputOf);
           return formatAppToolResponse(res);
         }
 
@@ -936,7 +1010,7 @@ async function main(): Promise<void> {
             parsed.runId,
             parsed.target,
             parsed.message,
-            configStore.getRaw()
+            effectiveConfig().config
           );
           return formatAppToolResponse(res);
         }

@@ -3,11 +3,28 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import { ServerClient } from "./server-client";
-import type { FromHost, FromWebview } from "../shared/webview-protocol";
+import type { FromHost, FromWebview, OpenTarget } from "../shared/webview-protocol";
 
 const VIEW_ID = "claudeTeamwork.panel";
 
+/** Tools after which the other views must read their lists again. */
+const CHANGING_TOOLS = new Set([
+  "app_chat_send",
+  "app_chat_stop",
+  "app_chat_delete",
+  "app_history_open",
+  "app_team_start",
+  "app_team_message",
+  "app_team_stop",
+  "app_save_config",
+]);
+
 let server: ServerClient | undefined;
+const webviews = new Set<vscode.Webview>();
+/** The full panel. There is one, and it moves to whatever is opened. */
+let panel: vscode.WebviewPanel | undefined;
+let panelReady = false;
+let pendingTarget: OpenTarget | undefined;
 
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Claude Teamwork");
@@ -22,7 +39,7 @@ export function activate(context: vscode.ExtensionContext): void {
     log: (line) => log.appendLine(line),
   });
 
-  const connect = (webview: vscode.Webview) => connectWebview(webview, context.extensionUri);
+  const open = (target?: OpenTarget) => openPanel(context.extensionUri, target);
 
   context.subscriptions.push(
     log,
@@ -30,7 +47,7 @@ export function activate(context: vscode.ExtensionContext): void {
       VIEW_ID,
       {
         resolveWebviewView: (view) => {
-          const connection = connect(view.webview);
+          const connection = connectWebview(view.webview, context.extensionUri, "list");
           view.onDidDispose(() => connection.dispose());
         },
       },
@@ -39,17 +56,9 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("claudeTeamwork.open", () =>
       vscode.commands.executeCommand(`${VIEW_ID}.focus`)
     ),
-    vscode.commands.registerCommand("claudeTeamwork.openInEditor", () => {
-      const panel = vscode.window.createWebviewPanel(
-        "claudeTeamwork.editor",
-        "Claude Teamwork",
-        vscode.ViewColumn.Active,
-        { retainContextWhenHidden: true }
-      );
-      panel.iconPath = vscode.Uri.joinPath(context.extensionUri, "media", "icon.png");
-      const connection = connect(panel.webview);
-      panel.onDidDispose(() => connection.dispose());
-    })
+    vscode.commands.registerCommand("claudeTeamwork.openInEditor", () => open()),
+    vscode.commands.registerCommand("claudeTeamwork.newSession", () => open({ kind: "new-chat" })),
+    vscode.commands.registerCommand("claudeTeamwork.newTeam", () => open({ kind: "new-team" }))
   );
 }
 
@@ -57,7 +66,42 @@ export async function deactivate(): Promise<void> {
   await server?.dispose();
 }
 
-function connectWebview(webview: vscode.Webview, extensionUri: vscode.Uri): vscode.Disposable {
+/** Shows the full panel, creating it if needed, and opens `target` in it. */
+function openPanel(extensionUri: vscode.Uri, target?: OpenTarget): void {
+  pendingTarget = target ?? pendingTarget;
+  if (panel) {
+    panel.reveal();
+    if (panelReady) sendPendingTarget();
+    return;
+  }
+
+  panel = vscode.window.createWebviewPanel(
+    "claudeTeamwork.editor",
+    "Claude Teamwork",
+    vscode.ViewColumn.Active,
+    { retainContextWhenHidden: true }
+  );
+  panel.iconPath = vscode.Uri.joinPath(extensionUri, "media", "icon.png");
+  const connection = connectWebview(panel.webview, extensionUri, "panel");
+  panel.onDidDispose(() => {
+    connection.dispose();
+    panel = undefined;
+    panelReady = false;
+    pendingTarget = undefined;
+  });
+}
+
+function sendPendingTarget(): void {
+  if (!pendingTarget) return;
+  void panel?.webview.postMessage({ type: "open", target: pendingTarget } satisfies FromHost);
+  pendingTarget = undefined;
+}
+
+function connectWebview(
+  webview: vscode.Webview,
+  extensionUri: vscode.Uri,
+  view: "list" | "panel"
+): vscode.Disposable {
   const dist = vscode.Uri.joinPath(extensionUri, "dist");
   webview.options = { enableScripts: true, localResourceRoots: [dist] };
 
@@ -72,8 +116,21 @@ function connectWebview(webview: vscode.Webview, extensionUri: vscode.Uri): vsco
           reply = { type: "toolError", id: message.id, error: errorText(err) };
         }
         void webview.postMessage(reply);
+        if (CHANGING_TOOLS.has(message.name)) {
+          for (const other of webviews) {
+            if (other !== webview) void other.postMessage({ type: "changed" } satisfies FromHost);
+          }
+        }
         return;
       }
+      case "openPanel":
+        return openPanel(extensionUri, message.target);
+      case "ready":
+        if (view === "panel") {
+          panelReady = true;
+          sendPendingTarget();
+        }
+        return;
       case "openFile":
         return openFile(message.path, message.cwd);
       case "openUrl":
@@ -84,8 +141,12 @@ function connectWebview(webview: vscode.Webview, extensionUri: vscode.Uri): vsco
     }
   });
 
-  webview.html = renderHtml(webview, dist);
-  return subscription;
+  webviews.add(webview);
+  webview.html = renderHtml(webview, dist, view);
+  return new vscode.Disposable(() => {
+    webviews.delete(webview);
+    subscription.dispose();
+  });
 }
 
 /** Opens `path`, `path:line` or `path:line:col`, relative to the panel's folder. */
@@ -111,7 +172,7 @@ async function openFile(rawPath: string, cwd: string | undefined): Promise<void>
   await vscode.commands.executeCommand("vscode.open", vscode.Uri.file(absolute), options);
 }
 
-function renderHtml(webview: vscode.Webview, dist: vscode.Uri): string {
+function renderHtml(webview: vscode.Webview, dist: vscode.Uri, view: string): string {
   const nonce = randomBytes(16).toString("base64");
   const script = webview.asWebviewUri(vscode.Uri.joinPath(dist, "app.js"));
   const style = webview.asWebviewUri(vscode.Uri.joinPath(dist, "app.css"));
@@ -123,7 +184,7 @@ function renderHtml(webview: vscode.Webview, dist: vscode.Uri): string {
   ].join("; ");
 
   return `<!DOCTYPE html>
-<html lang="en" data-host="vscode" data-theme="dark">
+<html lang="en" data-host="vscode" data-view="${view}" data-theme="dark">
 <head>
   <meta charset="UTF-8" />
   <meta http-equiv="Content-Security-Policy" content="${csp}" />

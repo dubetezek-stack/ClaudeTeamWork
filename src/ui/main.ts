@@ -8,6 +8,8 @@ import { bridge, copyTextSafe } from "./bridge";
 import { Composer } from "./composer";
 import { classifyMemberStatus, renderPipelineGraph } from "./graph";
 import { HistoryPanel, type NativeHistoryEntry } from "./history-panel";
+import type { OpenTarget } from "../shared/webview-protocol";
+import { HomeView } from "./home-view";
 import {
   buildFallbackDiffFromInput,
   createFileLinkButton,
@@ -19,6 +21,7 @@ import {
   normalizeAppState,
   normalizeBoardPost,
   normalizeChatItem,
+  normalizeCli,
   normalizeConfig,
   normalizeModel,
   normalizePermissionMode,
@@ -116,6 +119,10 @@ const PERMISSION_MODES: Array<{
 const MAX_WELCOME_RECENTS = 3;
 const CHAT_POLL_MS = 650;
 const TEAM_POLL_MS = 750;
+const HOME_REFRESH_MS = 5_000;
+const CLI_REFRESH_MS = 5 * 60_000;
+const CLI_REFRESH_MIN_GAP_MS = 30_000;
+const CLI_UPDATE_TIMEOUT_MS = 200_000;
 
 class ClaudeTeamworkUI {
   private state: BackendAppState = {
@@ -141,28 +148,32 @@ class ClaudeTeamworkUI {
       permissionMode: "edit",
       effort: "default",
       economy: false,
-      maxWorkers: 3,
+      parallelWorkers: 0,
       useNativeAgentTeams: false,
       hasApiKey: false,
       customModelIds: [],
     },
-    models: [
-      { id: "default", label: "Auto — Latest Claude Default", source: "alias" },
-      { id: "sonnet", label: "Claude Sonnet — Latest", source: "alias" },
-      { id: "opus", label: "Claude Opus — Latest", source: "alias" },
-      { id: "haiku", label: "Claude Haiku — Latest", source: "alias" },
-      { id: "opusplan", label: "Opus Plan + Sonnet Execute", source: "alias" },
-    ],
+    models: [],
     lastModelsSync: null,
     sessions: [],
     teamRuns: [],
   };
 
-  private activeTab: ActiveTab = "code";
+  private activeTab: ActiveTab = "home";
   private modelPopoverOpen = false;
   private setupModalOpen = false;
   private syncingModels = false;
   private configSaveSeq = 0;
+  private updatingCli = false;
+  private stateRefresh: Promise<void> | null = null;
+  private lastStateRead = 0;
+
+  // Home runtime state
+  private homeView!: HomeView;
+  private homeTimer: number | null = null;
+  private nativeHistory: NativeHistoryEntry[] | null = null;
+  private nativeHistoryError = false;
+  private nativeHistorySeq = 0;
 
   // Code session runtime state
   private activeSessionId: string | null = null;
@@ -177,13 +188,11 @@ class ClaudeTeamworkUI {
   /** Changes on every request to go to another chat, so only the latest one wins. */
   private chatNavigation = 0;
   private chatPoll: { viewId: number; promise: Promise<void> } | null = null;
-  private startupChatChosen = false;
   private welcomeRecentsViewId: number | null = null;
   private expandedThinkingKeys = new Set<string>();
   private expandedToolOutputKeys = new Set<string>();
 
   // Teamwork runtime state
-  private startupRunChosen = false;
   private activeRunId: string | null = null;
   private activeRun: TeamRunSummary | null = null;
   private teamMembers: TeamMember[] = [];
@@ -219,7 +228,6 @@ class ClaudeTeamworkUI {
   private effortLabelEl!: HTMLElement;
   private effortSlider!: HTMLInputElement;
   private economyCheckbox!: HTMLInputElement;
-  private showMoreModels = false;
   private planPillEl!: HTMLElement;
   private modelListEl!: HTMLElement;
   private customModelQuickInput!: HTMLInputElement;
@@ -242,7 +250,7 @@ class ClaudeTeamworkUI {
   private leadModelSelect!: HTMLSelectElement;
   private workerModelSelect!: HTMLSelectElement;
   private verifierModelSelect!: HTMLSelectElement;
-  private maxWorkersSelect!: HTMLSelectElement;
+  private parallelSelect!: HTMLSelectElement;
   private nativeTeamsCheckbox!: HTMLInputElement;
 
   private teamTitleEl!: HTMLElement;
@@ -297,20 +305,36 @@ class ClaudeTeamworkUI {
     });
 
     if (connected) {
+      window.addEventListener("focus", () => this.refreshCli());
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) this.refreshCli();
+      });
+      window.setInterval(() => void this.refreshState(), CLI_REFRESH_MS);
+      const host = bridge.vscode;
+      if (host) {
+        host.onOpen = (target) => this.openTarget(target);
+        host.onChanged = () => {
+          void this.refreshState();
+          if (this.activeTab === "home") void this.loadHomeHistory();
+        };
+        // The sessions are in the side bar, so the full panel has no Home of its own
+        if (host.view === "panel") this.switchTab("code");
+      }
       await this.fetchFullState();
+      // The host may have asked for another tab meanwhile
+      if (this.activeTab === "home") this.startHome();
+      host?.ready();
     }
   }
 
   private handleInitialToolInput(args: Record<string, unknown>): void {
-    if (args.mode === "teamwork" || args.tab === "teamwork") {
-      this.switchTab("teamwork");
-    } else if (args.mode === "settings" || args.tab === "settings") {
-      this.switchTab("settings");
-    } else if (args.mode === "code" || args.tab === "code") {
-      this.switchTab("code");
-    }
+    const tabs: ActiveTab[] = ["teamwork", "settings", "code", "home"];
+    const tab = tabs.find((t) => args.mode === t || args.tab === t);
+    if (tab) this.switchTab(tab);
 
     if (typeof args.prompt === "string" && args.prompt.trim()) {
+      // Show the input that receives the text
+      if (!tab) this.switchTab("code");
       this.composer.setText(args.prompt);
     }
     if (typeof args.goal === "string" && args.goal.trim()) {
@@ -330,6 +354,7 @@ class ClaudeTeamworkUI {
       const raw = await bridge.callTool("app_get_state", {});
       const parsed = normalizeAppState(raw);
       if (parsed) {
+        this.lastStateRead = Date.now();
         this.applyBackendState(parsed);
       }
     } catch (err) {
@@ -342,20 +367,6 @@ class ClaudeTeamworkUI {
   private applyBackendState(next: BackendAppState): void {
     this.state = next;
 
-    // On startup, reopen the latest chat
-    if (!this.startupChatChosen && next.sessions.length > 0) {
-      const running = next.sessions.find((s) => s.status === "running");
-      const chosen = running || next.sessions[0];
-      this.selectChatSession(chosen.id);
-    }
-
-    // On startup, reopen the latest team
-    if (!this.startupRunChosen && next.teamRuns.length > 0) {
-      const active = next.teamRuns.find((r) => isTeamStatusActive(r.status));
-      const chosen = active || next.teamRuns[0];
-      this.selectTeamRun(chosen.id);
-    }
-
     this.renderAllStaticControls();
     this.renderChatChrome();
     if (!this.activeSessionId) {
@@ -365,6 +376,161 @@ class ClaudeTeamworkUI {
     this.renderSettingsView();
     if (this.setupModalOpen) {
       this.renderSetupModalContent();
+    }
+  }
+
+  /* ========================================================================
+     Home, and state that changes outside the panel
+     ======================================================================== */
+  /** Reads the lists and the CLI again, without touching the open chat or team. */
+  private refreshState(): Promise<void> {
+    if (!bridge.isConnected()) return Promise.resolve();
+    this.stateRefresh ??= this.readState().finally(() => {
+      this.stateRefresh = null;
+    });
+    return this.stateRefresh;
+  }
+
+  private async readState(): Promise<void> {
+    this.lastStateRead = Date.now();
+    let next: BackendAppState | null;
+    try {
+      next = normalizeAppState(await bridge.callTool("app_get_state", {}));
+    } catch {
+      return; // What is on screen stays; the next refresh tries again
+    }
+    if (!next) return;
+    const cliChanged = JSON.stringify(next.cli) !== JSON.stringify(this.state.cli);
+    this.state.sessions = next.sessions;
+    this.state.teamRuns = next.teamRuns;
+    this.state.cli = next.cli;
+    this.state.planLimits = next.planLimits ?? this.state.planLimits;
+    this.renderAllStaticControls();
+    this.renderChatChrome();
+    this.renderTeam(false);
+    if (cliChanged) this.renderCliDetails();
+  }
+
+  private refreshCli(): void {
+    if (Date.now() - this.lastStateRead >= CLI_REFRESH_MIN_GAP_MS) void this.refreshState();
+  }
+
+  private renderCliDetails(): void {
+    if (this.activeTab === "settings") this.renderSettingsView();
+    if (this.setupModalOpen) this.renderSetupModalContent();
+  }
+
+  private startHome(): void {
+    this.stopHome();
+    void this.loadHomeHistory();
+    this.homeTimer = window.setInterval(() => {
+      // Keeps the relative times current even when nothing is fetched
+      this.renderHome();
+      const running =
+        this.state.sessions.some((s) => s.status === "running") ||
+        this.state.teamRuns.some((r) => isTeamStatusActive(r.status));
+      if (running && !document.hidden) void this.refreshState();
+    }, HOME_REFRESH_MS);
+    this.renderHome();
+  }
+
+  private stopHome(): void {
+    if (this.homeTimer === null) return;
+    window.clearInterval(this.homeTimer);
+    this.homeTimer = null;
+  }
+
+  private async loadHomeHistory(): Promise<void> {
+    if (!bridge.isConnected()) return;
+    const seq = ++this.nativeHistorySeq;
+    try {
+      const entries = await this.loadNativeHistory("");
+      if (seq !== this.nativeHistorySeq) return;
+      this.nativeHistory = entries;
+      this.nativeHistoryError = false;
+    } catch {
+      if (seq !== this.nativeHistorySeq) return;
+      this.nativeHistoryError = true;
+    }
+    this.renderHome();
+  }
+
+  private renderHome(): void {
+    if (this.activeTab !== "home") return;
+    this.homeView.update({
+      sessions: this.state.sessions,
+      teamRuns: this.state.teamRuns,
+      native: this.nativeHistory,
+      nativeError: this.nativeHistoryError,
+    });
+  }
+
+  private buildHomeView(): HTMLElement {
+    this.homeView = new HomeView({
+      icon: createClaudeSparkSvg(20),
+      isTeamActive: isTeamStatusActive,
+      formatTime: formatRelativeTime,
+      onOpenChat: (id) => this.openTarget({ kind: "chat", id }),
+      onOpenNative: async (claudeSessionId) => {
+        if (this.isSessionList()) return this.openTarget({ kind: "native", id: claudeSessionId });
+        // Opening counts as one navigation; any other one means the user moved on
+        const navigation = this.chatNavigation + 1;
+        try {
+          await this.openNativeConversation(claudeSessionId);
+        } catch (err) {
+          this.showToast(
+            err instanceof Error ? err.message : "Could not open this conversation."
+          );
+          return;
+        }
+        if (this.chatNavigation !== navigation || this.activeTab !== "home") return;
+        this.switchTab("code");
+        this.composer.focus();
+      },
+      onOpenTeam: (id) => this.openTarget({ kind: "team", id }),
+      onNewChat: () => this.openTarget({ kind: "new-chat" }),
+      onNewTeam: () => this.openTarget({ kind: "new-team" }),
+    });
+    return this.homeView.element;
+  }
+
+  /** The side bar of the editor only lists sessions; they open in the full panel. */
+  private isSessionList(): boolean {
+    return bridge.vscode?.view === "list";
+  }
+
+  private openTarget(target: OpenTarget): void {
+    if (this.isSessionList()) {
+      bridge.vscode!.openPanel(target);
+      return;
+    }
+    switch (target.kind) {
+      case "chat":
+        this.switchTab("code");
+        this.selectChatSession(target.id);
+        this.composer.focus();
+        return;
+      case "native":
+        this.switchTab("code");
+        this.openNativeConversation(target.id)
+          .then(() => this.composer.focus())
+          .catch((err) =>
+            this.showToast(err instanceof Error ? err.message : "Could not open this conversation.")
+          );
+        return;
+      case "team":
+        this.switchTab("teamwork");
+        this.selectTeamRun(target.id);
+        this.teamComposer.focus();
+        return;
+      case "new-chat":
+        this.switchTab("code");
+        this.startNewChatSession();
+        this.composer.focus();
+        return;
+      case "new-team":
+        this.openTeamGoal("");
+        return;
     }
   }
 
@@ -388,7 +554,11 @@ class ClaudeTeamworkUI {
     const modeTabs = el("nav", "cc-mode-tabs");
     modeTabs.setAttribute("role", "tablist");
 
-    const codeTabBtn = el("button", "cc-mode-tab is-active") as HTMLButtonElement;
+    const homeTabBtn = el("button", "cc-mode-tab", "Home") as HTMLButtonElement;
+    homeTabBtn.type = "button";
+    homeTabBtn.addEventListener("click", () => this.switchTab("home"));
+
+    const codeTabBtn = el("button", "cc-mode-tab") as HTMLButtonElement;
     codeTabBtn.type = "button";
     codeTabBtn.append(document.createTextNode("Code"));
     this.tabCodeDot = el("span", "cc-tab-dot");
@@ -412,14 +582,16 @@ class ClaudeTeamworkUI {
     settingsTabBtn.type = "button";
     settingsTabBtn.addEventListener("click", () => this.switchTab("settings"));
 
+    this.tabButtons.set("home", homeTabBtn);
     this.tabButtons.set("code", codeTabBtn);
     this.tabButtons.set("teamwork", teamTabBtn);
     this.tabButtons.set("settings", settingsTabBtn);
+    // In the editor, the side bar takes the place of Home
+    if (!bridge.vscode) modeTabs.append(homeTabBtn);
     modeTabs.append(codeTabBtn, teamTabBtn, settingsTabBtn);
 
     this.cliPillBtn = el("button", "cc-cli-pill") as HTMLButtonElement;
     this.cliPillBtn.type = "button";
-    this.cliPillBtn.title = "Open Claude CLI macOS & Windows Setup Guide";
     this.cliPillBtn.addEventListener("click", () => this.openSetupModal());
 
     headerTop.append(brand, modeTabs, this.cliPillBtn);
@@ -544,15 +716,17 @@ class ClaudeTeamworkUI {
 
     // 3. Main Views Container
     const main = el("main", "cc-main");
+    const homeView = this.buildHomeView();
     const codeView = this.buildCodeView();
     const teamView = this.buildTeamworkView();
     const settingsView = this.buildSettingsView();
 
+    this.viewEls.set("home", homeView);
     this.viewEls.set("code", codeView);
     this.viewEls.set("teamwork", teamView);
     this.viewEls.set("settings", settingsView);
 
-    main.append(codeView, teamView, settingsView);
+    main.append(homeView, codeView, teamView, settingsView);
 
     // 4. Setup Modal & Toast Stack
     this.modalBackdropEl = el("div", "cc-modal-backdrop is-hidden");
@@ -573,7 +747,7 @@ class ClaudeTeamworkUI {
       this.modalBackdropEl,
       this.toastStackEl
     );
-    this.placeModelControls(this.activeTab);
+    this.showActiveTab();
   }
 
   private buildCodeView(): HTMLElement {
@@ -760,15 +934,15 @@ class ClaudeTeamworkUI {
     this.workerModelSelect = modelSelect("workerModel");
     this.verifierModelSelect = modelSelect("verifierModel");
 
-    this.maxWorkersSelect = el("select", "cc-select") as HTMLSelectElement;
-    for (let n = 2; n <= 6; n++) {
+    this.parallelSelect = el("select", "cc-select") as HTMLSelectElement;
+    for (const n of [0, 2, 4, 6, 8, 12, 16, 24]) {
       const opt = document.createElement("option");
       opt.value = String(n);
-      opt.textContent = `Up to ${n}`;
-      this.maxWorkersSelect.appendChild(opt);
+      opt.textContent = n === 0 ? "Automatic" : `Up to ${n}`;
+      this.parallelSelect.appendChild(opt);
     }
-    this.maxWorkersSelect.addEventListener("change", () => {
-      void this.saveConfigPatch({ maxWorkers: Number(this.maxWorkersSelect.value) || 3 });
+    this.parallelSelect.addEventListener("change", () => {
+      void this.saveConfigPatch({ parallelWorkers: Number(this.parallelSelect.value) });
     });
 
     const grid = el("div", "cc-team-options-grid");
@@ -776,7 +950,7 @@ class ClaudeTeamworkUI {
       field("Lead", this.leadModelSelect),
       field("Workers", this.workerModelSelect),
       field("Verifier", this.verifierModelSelect),
-      field("Workers at the same time", this.maxWorkersSelect)
+      field("Workers at the same time", this.parallelSelect)
     );
 
     const nativeLabel = el("label", "cc-checkbox-label");
@@ -792,7 +966,16 @@ class ClaudeTeamworkUI {
 
     const details = document.createElement("details");
     details.className = "cc-team-options";
-    details.append(el("summary", "", "Team options"), grid, nativeLabel);
+    details.append(
+      el("summary", "", "Team options"),
+      el(
+        "p",
+        "cc-team-options-hint",
+        "The lead decides how many workers the goal needs. To choose it yourself, write the number in the goal."
+      ),
+      grid,
+      nativeLabel
+    );
     details.addEventListener("toggle", () => {
       // The menu is short: the options take the place of the model list
       this.modelPopover.classList.toggle("shows-team-options", details.open);
@@ -812,8 +995,22 @@ class ClaudeTeamworkUI {
      Tab & Control Bar Actions
      ======================================================================== */
   private switchTab(tab: ActiveTab): void {
+    const previous = this.activeTab;
     this.activeTab = tab;
-    bridge.rememberTab(tab);
+    this.showActiveTab();
+    if (tab === "settings") {
+      this.renderSettingsView();
+    }
+    if (tab !== "home") {
+      this.stopHome();
+    } else if (previous !== "home") {
+      this.startHome();
+      void this.refreshState();
+    }
+  }
+
+  private showActiveTab(): void {
+    const tab = this.activeTab;
     for (const [k, btn] of this.tabButtons.entries()) {
       btn.classList.toggle("is-active", k === tab);
     }
@@ -821,9 +1018,6 @@ class ClaudeTeamworkUI {
       section.classList.toggle("is-hidden", k !== tab);
     }
     this.placeModelControls(tab);
-    if (tab === "settings") {
-      this.renderSettingsView();
-    }
   }
 
   /** The model picker sits inside the input on the Code tab and in the control bar elsewhere. */
@@ -831,7 +1025,7 @@ class ClaudeTeamworkUI {
     const composer =
       tab === "code" ? this.composer : tab === "teamwork" ? this.teamComposer : null;
     this.setModelPopoverOpen(false);
-    this.controlBarEl.classList.toggle("is-hidden", composer !== null);
+    this.controlBarEl.classList.toggle("is-hidden", composer !== null || tab === "home");
     this.modelPopover.classList.toggle("is-upward", composer !== null);
     this.teamOptionsEl.classList.toggle("is-hidden", tab !== "teamwork");
     this.modelPopover.classList.toggle(
@@ -860,9 +1054,9 @@ class ClaudeTeamworkUI {
       this.renderModelPopoverList();
       // Opening upward, it must fit between the top of the view and the input
       this.modelPopover.style.maxHeight =
-        this.activeTab === "settings"
-          ? ""
-          : `${Math.max(140, Math.min(410, this.modelDockEl(this.activeTab).offsetTop - 8))}px`;
+        this.activeTab === "code" || this.activeTab === "teamwork"
+          ? `${Math.max(140, Math.min(410, this.modelDockEl(this.activeTab).offsetTop - 8))}px`
+          : "";
     }
   }
 
@@ -877,6 +1071,7 @@ class ClaudeTeamworkUI {
       this.welcomeRecentsViewId = null;
       this.renderChatStream(false);
     }
+    if (this.activeTab === "home") void this.loadHomeHistory();
     this.showToast(
       nextPath ? `Workspace set to ${nextPath}` : "Cleared workspace path override"
     );
@@ -974,16 +1169,26 @@ class ClaudeTeamworkUI {
       select.title = economy ? "Chosen by economy mode" : "";
     }
 
-    const model =
-      this.state.models.find((m) => m.id === this.state.config.defaultModel)?.label ||
-      this.state.config.defaultModel ||
-      "Auto — Latest Claude Default";
+    const model = this.modelLabel(this.state.config.defaultModel) || "Model";
     const effortSuffix = !economy && index > 0 ? ` · ${EFFORTS[index].label}` : "";
     this.modelTriggerLabel.textContent = economy ? "Economy" : model;
     this.modelTriggerEffort.textContent = effortSuffix;
     this.modelTriggerBtn.title = economy
       ? economyText
       : `Model: ${model}${effortSuffix}`;
+  }
+
+  /** The models offered to the user: real versions, without the aliases. */
+  private modelVersions(): ClaudeModelInfo[] {
+    return this.state.models.filter(
+      (m) => m.source !== "alias" && !EVERGREEN_ALIAS_IDS.has(m.id)
+    );
+  }
+
+  /** Empty for an alias, which is never shown. */
+  private modelLabel(id: string): string {
+    const version = this.modelVersions().find((m) => m.id === id);
+    return version?.label ?? (EVERGREEN_ALIAS_IDS.has(id) ? "" : id);
   }
 
   private renderPlanLimits(): void {
@@ -1073,11 +1278,12 @@ class ClaudeTeamworkUI {
         );
       }
 
-      const newCount = this.state.models.filter((m) => m.isNew).length;
+      const versions = this.modelVersions();
+      const newCount = versions.filter((m) => m.isNew).length;
       this.showToast(
         newCount > 0
-          ? `Synced ${this.state.models.length} Claude models (${newCount} NEW!)`
-          : `Synced ${this.state.models.length} Claude models`
+          ? `Synced ${versions.length} Claude models (${newCount} NEW!)`
+          : `Synced ${versions.length} Claude models`
       );
       this.renderAllStaticControls();
       if (this.modelPopoverOpen) {
@@ -1124,6 +1330,9 @@ class ClaudeTeamworkUI {
       labelText = "⚠ Setup Claude CLI";
     }
     this.cliPillBtn.append(dot, document.createTextNode(labelText));
+    this.cliPillBtn.title = cli.installed
+      ? "Version of the installed Claude CLI. Click to open setup and update."
+      : "The Claude CLI was not detected. Click to open setup.";
 
     // Workspace input (avoid overwriting while user is actively typing)
     if (document.activeElement !== this.wsInput) {
@@ -1136,7 +1345,7 @@ class ClaudeTeamworkUI {
 
     this.renderPermissionPills();
     this.populateRoleModelSelects();
-    this.maxWorkersSelect.value = String(config.maxWorkers || 3);
+    this.parallelSelect.value = String(config.parallelWorkers);
     this.nativeTeamsCheckbox.checked = Boolean(config.useNativeAgentTeams);
 
     // Tab running dots
@@ -1147,6 +1356,8 @@ class ClaudeTeamworkUI {
       ? isTeamStatusActive(this.activeRun.status)
       : false;
     this.tabTeamDot.style.display = isTeamRunning ? "inline-block" : "none";
+
+    this.renderHome();
   }
 
   private renderPermissionPills(): void {
@@ -1164,41 +1375,8 @@ class ClaudeTeamworkUI {
 
   private renderModelPopoverList(): void {
     this.modelListEl.textContent = "";
-    const aliases: ClaudeModelInfo[] = [];
-    const discovered: ClaudeModelInfo[] = [];
-
-    for (const m of this.state.models) {
-      if (m.source === "alias" || EVERGREEN_ALIAS_IDS.has(m.id)) {
-        aliases.push(m);
-      } else {
-        discovered.push(m);
-      }
-    }
-
-    if (aliases.length > 0) {
-      this.modelListEl.appendChild(
-        el("div", "cc-model-section-title", "Auto & Latest Aliases")
-      );
-      for (const m of aliases) {
-        this.modelListEl.appendChild(this.createModelOptionEl(m));
-      }
-    }
-
-    const more = el(
-      "button",
-      "cc-model-more",
-      `${this.showMoreModels ? "▾" : "▸"} More models (${discovered.length})`
-    ) as HTMLButtonElement;
-    more.type = "button";
-    more.setAttribute("aria-expanded", String(this.showMoreModels));
-    more.addEventListener("click", (ev) => {
-      ev.stopPropagation(); // the list is rebuilt, which would look like a click outside
-      this.showMoreModels = !this.showMoreModels;
-      this.renderModelPopoverList();
-    });
-    this.modelListEl.appendChild(more);
-    if (!this.showMoreModels) return;
-    if (discovered.length === 0) {
+    const versions = this.modelVersions();
+    if (versions.length === 0) {
       const empty = el(
         "div",
         "cc-model-option-id",
@@ -1206,10 +1384,9 @@ class ClaudeTeamworkUI {
       );
       empty.style.padding = "6px 8px";
       this.modelListEl.appendChild(empty);
-    } else {
-      for (const m of discovered) {
-        this.modelListEl.appendChild(this.createModelOptionEl(m));
-      }
+    }
+    for (const m of versions) {
+      this.modelListEl.appendChild(this.createModelOptionEl(m));
     }
   }
 
@@ -1240,7 +1417,9 @@ class ClaudeTeamworkUI {
   }
 
   private populateRoleModelSelects(): void {
-    const defaultLabel = `Active Default (${this.state.config.defaultModel})`;
+    const activeLabel = this.modelLabel(this.state.config.defaultModel);
+    const defaultLabel = activeLabel ? `Active Default (${activeLabel})` : "Active Default";
+    const versions = this.modelVersions();
     const pairs: Array<{
       sel: HTMLSelectElement;
       val: string;
@@ -1258,11 +1437,17 @@ class ClaudeTeamworkUI {
       inheritOpt.textContent = defaultLabel;
       sel.appendChild(inheritOpt);
 
-      for (const m of this.state.models) {
+      for (const m of versions) {
         const opt = document.createElement("option");
         opt.value = m.id;
         const newTag = m.isNew ? " [NEW]" : "";
         opt.textContent = `${m.label}${newTag} (${formatSourceLabel(m.source)})`;
+        sel.appendChild(opt);
+      }
+      if (val && !versions.some((m) => m.id === val)) {
+        const opt = document.createElement("option");
+        opt.value = val;
+        opt.textContent = val;
         sel.appendChild(opt);
       }
       sel.value = val || "";
@@ -1310,7 +1495,6 @@ class ClaudeTeamworkUI {
   private resetChatView(sessionId: string | null): void {
     this.stopChatPollingTimer();
     this.chatViewId++;
-    this.startupChatChosen = true;
     this.activeSessionId = sessionId;
     this.activeSession =
       this.state.sessions.find((s) => s.id === sessionId) || null;
@@ -1404,7 +1588,6 @@ class ClaudeTeamworkUI {
   ): Promise<boolean> {
     const viewId = this.chatViewId;
     const sessionId = this.activeSessionId;
-    this.startupChatChosen = true;
 
     let sentTo: string | null;
     try {
@@ -2165,7 +2348,6 @@ class ClaudeTeamworkUI {
   }
 
   private showTeamRun(runId: string | null): void {
-    this.startupRunChosen = true;
     this.stopTeamPollingTimer();
     this.activeRunId = runId;
     this.activeRun = this.state.teamRuns.find((r) => r.id === runId) || null;
@@ -2266,9 +2448,11 @@ class ClaudeTeamworkUI {
     if (!this.activeRunId || this.teamPollInFlight) return;
     this.teamPollInFlight = true;
     const requestedRunId = this.activeRunId;
+    const requestedAgent = this.openAgent;
 
     try {
-      const args: Record<string, unknown> = { runId: requestedRunId };
+      // The output of an agent is long, so only the one on screen is asked for
+      const args: Record<string, unknown> = { runId: requestedRunId, outputOf: requestedAgent ?? "" };
       if (this.teamHighestSeq > 0) {
         args.sinceSeq = this.teamHighestSeq;
       }
@@ -2284,14 +2468,15 @@ class ClaudeTeamworkUI {
       if (this.activeRunId !== requestedRunId) return;
 
       this.state.planLimits = normalizePlanLimits(raw.planLimits) ?? this.state.planLimits;
+      // Before the summary, which keeps a copy of who is in the team
+      if (Array.isArray(raw.members)) {
+        this.teamMembers = raw.members.map(normalizeTeamMember);
+      }
+
       if (raw.run) {
         const normRun = normalizeTeamRunSummary(raw.run);
         this.activeRun = normRun;
         this.upsertTeamRunSummary(normRun);
-      }
-
-      if (Array.isArray(raw.members)) {
-        this.teamMembers = raw.members.map(normalizeTeamMember);
       }
 
       if (Array.isArray(raw.board)) {
@@ -2319,17 +2504,29 @@ class ClaudeTeamworkUI {
       this.stopTeamPollingTimer();
     } finally {
       this.teamPollInFlight = false;
-      // Another team was opened while this answer was on its way
+      // Another team or agent was opened while this answer was on its way
       if (this.activeRunId && this.activeRunId !== requestedRunId) void this.pollTeamRun(true);
+      else if (this.openAgent && this.openAgent !== requestedAgent) void this.pollTeamRun(false);
     }
   }
 
   private upsertTeamRunSummary(run: TeamRunSummary): void {
     const idx = this.state.teamRuns.findIndex((r) => r.id === run.id);
+    // The poll sends the members apart from the run
+    const members =
+      run.id === this.activeRunId && this.teamMembers.length > 0
+        ? this.teamMembers.map(({ name, role, status, taskTitle }) => ({
+            name,
+            role,
+            status,
+            taskTitle,
+          }))
+        : (this.state.teamRuns[idx]?.members ?? run.members);
+    const entry = { ...run, members };
     if (idx >= 0) {
-      this.state.teamRuns[idx] = run;
+      this.state.teamRuns[idx] = entry;
     } else {
-      this.state.teamRuns.unshift(run);
+      this.state.teamRuns.unshift(entry);
     }
   }
 
@@ -2373,6 +2570,7 @@ class ClaudeTeamworkUI {
     this.openAgent = name === null ? null : stripAt(name);
     this.renderTeamGraph();
     this.renderAgentPanel();
+    if (this.openAgent) void this.pollTeamRun(false);
   }
 
   private renderAgentPanel(): void {
@@ -2439,7 +2637,7 @@ class ClaudeTeamworkUI {
       compact,
       this.openAgent,
       this.activeRun.status,
-      this.teamMembers.map((m) => [m.name, m.status, m.taskTitle]),
+      this.teamMembers.map((m) => [m.name, m.status, m.taskTitle, m.activeModel ?? m.model]),
     ]);
     if (signature === this.graphSignature) return;
     this.graphSignature = signature;
@@ -2478,7 +2676,8 @@ class ClaudeTeamworkUI {
   private renderSettingsView(): void {
     const wrap = this.settingsScrollEl;
     wrap.textContent = "";
-    const { cli, config, models, lastModelsSync } = this.state;
+    const { cli, config, lastModelsSync } = this.state;
+    const models = this.modelVersions();
 
     // 1. Gemini / Claude Separation Reminder Card
     const geminiCard = el("div", "cc-card cc-gemini-callout");
@@ -2529,6 +2728,12 @@ class ClaudeTeamworkUI {
       const opt = document.createElement("option");
       opt.value = m.id;
       opt.textContent = `${m.label}${m.isNew ? " [NEW]" : ""} — ${m.id} (${formatSourceLabel(m.source)})`;
+      defSelect.appendChild(opt);
+    }
+    if (!models.some((m) => m.id === config.defaultModel)) {
+      const opt = document.createElement("option");
+      opt.value = config.defaultModel;
+      opt.textContent = this.modelLabel(config.defaultModel) || "Choose a model";
       defSelect.appendChild(opt);
     }
     defSelect.value = config.defaultModel;
@@ -2730,9 +2935,22 @@ class ClaudeTeamworkUI {
       "↻ Re-detect CLI"
     ) as HTMLButtonElement;
     recheckBtn.type = "button";
-    recheckBtn.style.alignSelf = "flex-start";
     recheckBtn.addEventListener("click", () => void this.fetchFullState());
-    statusBanner.append(el("div", "", statusText), recheckBtn);
+    const actions = el("div", "cc-composer-actions");
+    actions.style.alignSelf = "flex-start";
+    actions.appendChild(recheckBtn);
+    if (cli.installed) {
+      const updateBtn = el(
+        "button",
+        "cc-btn-xs",
+        this.updatingCli ? "Updating…" : "Update Claude CLI"
+      ) as HTMLButtonElement;
+      updateBtn.type = "button";
+      updateBtn.disabled = this.updatingCli;
+      updateBtn.addEventListener("click", () => void this.updateCli());
+      actions.appendChild(updateBtn);
+    }
+    statusBanner.append(el("div", "", statusText), actions);
 
     // Step 1A: macOS / Linux
     const macSection = el("div", "cc-field");
@@ -2799,6 +3017,34 @@ class ClaudeTeamworkUI {
       loginSection,
       noteCard
     );
+  }
+
+  private async updateCli(): Promise<void> {
+    if (this.updatingCli) return;
+    this.updatingCli = true;
+    this.renderSetupModalContent();
+    try {
+      const res = await bridge.callTool<{ cli?: unknown; updated?: boolean }>(
+        "app_update_cli",
+        {},
+        CLI_UPDATE_TIMEOUT_MS
+      );
+      if (res.cli) this.state.cli = normalizeCli(res.cli);
+      const version = this.state.cli.version
+        ? formatVersionShort(this.state.cli.version)
+        : "the latest version";
+      this.showToast(
+        res.updated
+          ? `Claude CLI updated to ${version}`
+          : `Claude CLI is already up to date (${version})`
+      );
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : "Could not update the Claude CLI.");
+    } finally {
+      this.updatingCli = false;
+      this.renderAllStaticControls();
+      this.renderCliDetails();
+    }
   }
 
   private showToast(message: string): void {

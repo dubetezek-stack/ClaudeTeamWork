@@ -29,7 +29,7 @@ fs.appendFileSync("calls.jsonl", JSON.stringify({ role, resume, prompt, args }) 
 const steps = JSON.parse(fs.readFileSync("scenario.json", "utf8"))[role] || [{}];
 const step = steps[Math.min(index, steps.length - 1)];
 const out = (o) => process.stdout.write(JSON.stringify({ session_id: "s-" + role, ...o }) + "\\n");
-out({ type: "system", subtype: "init" });
+out({ type: "system", subtype: "init", model: "claude-test-" + (args[args.indexOf("--model") + 1] || "x") });
 setTimeout(() => {
   if (step.exit) { process.stderr.write(step.stderr || "boom"); process.exit(step.exit); }
   const text = step.text ?? (role === "verifier" ? "[verified] ok" : "[done] ok");
@@ -56,7 +56,7 @@ async function load(entry) {
   return import(pathToFileURL(outfile).href);
 }
 
-const { TeamworkEngine } = await load("teamwork-engine.ts");
+const { TeamworkEngine, parallelLimit } = await load("teamwork-engine.ts");
 const { leanArgs } = await load("economy.ts");
 const { UsageMeter } = await load("usage.ts");
 const { ModelDiscoveryEngine, isModelNew, selectRelevantModels } = await load("models.ts");
@@ -73,7 +73,7 @@ const PLAN = JSON.stringify({
   verificationCriteria: "check",
 });
 
-function start(name, scenario, options = {}) {
+function start(name, scenario, options = {}, parallelWorkers = 2) {
   const ws = path.join(tmp, name.replace(/\W+/g, "-"));
   fs.mkdirSync(ws);
   fs.writeFileSync(
@@ -83,12 +83,12 @@ function start(name, scenario, options = {}) {
   const engine = new TeamworkEngine(path.join(ws, "data"));
   const defaults = {
     workspacePath: ws, defaultModel: "default", leadModel: "", workerModel: "",
-    verifierModel: "", maxWorkers: 2, permissionMode: "edit", useNativeAgentTeams: false,
+    verifierModel: "", parallelWorkers: 2, permissionMode: "edit", useNativeAgentTeams: false,
     ...options,
   };
-  const { runId } = engine.startRun({ goal: "goal", workspacePath: ws, maxWorkers: 2 }, defaults);
+  const { runId } = engine.startRun({ goal: "goal", workspacePath: ws, parallelWorkers: parallelWorkers || undefined }, defaults);
   const run = {
-    poll: () => engine.pollRun(runId),
+    poll: (outputOf) => engine.pollRun(runId, undefined, outputOf),
     member: (m) => run.poll().members.find((x) => x.name === m),
     say: (to, msg, changed) => engine.postUserMessage(runId, to, msg, { ...defaults, ...changed }),
     stop: (m) => engine.stopRun(runId, m),
@@ -99,8 +99,8 @@ function start(name, scenario, options = {}) {
         : [];
       return role ? all.filter((c) => c.role === role) : all;
     },
-    until: async (check, what) => {
-      const deadline = Date.now() + 15000;
+    until: async (check, what, ms = 15000) => {
+      const deadline = Date.now() + ms;
       while (!check()) {
         if (Date.now() > deadline) {
           throw new Error(`timed out waiting for ${what}: ${JSON.stringify(run.poll(), null, 1)}`);
@@ -149,8 +149,31 @@ const tests = {
     plan.workers.pop();
     const r = start("single", { lead: [{ text: JSON.stringify(plan) }] }, { economy: true });
     assert.equal((await r.finish()).status, "done");
-    assert.match(r.calls("lead")[0].prompt, /into 1 to 2 /);
     assert.equal(r.poll().members.filter((m) => m.role === "worker").length, 1);
+  },
+  async "the lead decides the team size, and only some workers run at once"() {
+    const plan = JSON.parse(PLAN);
+    plan.workers = Array.from({ length: 60 }, (_, i) => ({ ...plan.workers[0], name: `n${i}` }));
+    const r = start("large", { lead: [{ text: JSON.stringify(plan) }] }, { parallelWorkers: 5 }, 0);
+    let most = 0;
+    await r.until(() => {
+      const { run, members } = r.poll();
+      most = Math.max(most, members.filter((m) => m.role === "worker" && m.status === "working").length);
+      return run.status === "done";
+    }, "the large team", 60000);
+    assert.equal(r.poll().members.length, 52);
+    assert.ok(most > 1 && most <= 5, `${most} workers at once`);
+    assert.equal(parallelLimit(9), 9);
+    assert.ok(parallelLimit(0) >= 4 && parallelLimit(0) <= 16);
+  },
+  async "agents report the version they run, and output only when asked"() {
+    const r = start("version", {}, { economy: true });
+    await r.finish();
+    assert.equal(r.member("lead").activeModel, "claude-test-opus");
+    assert.ok(r.member("w1").outputText);
+    const members = r.poll("w1").members;
+    assert.ok(members.find((m) => m.name === "w1").outputText);
+    assert.equal(members.find((m) => m.name === "w2").outputText, undefined);
   },
   async "without economy mode the chosen effort is used and nothing is turned off"() {
     const r = start("effort", {}, { effort: "high" });

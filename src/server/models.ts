@@ -12,28 +12,28 @@ const VERSIONS_PER_TIER = 3;
 export const EVERGREEN_ALIASES: DiscoveredModel[] = [
   {
     id: "default",
-    label: "Auto — Latest Claude Default",
+    label: "Claude (automatic)",
     family: "alias",
     source: "alias",
     description: "Uses Claude Code's recommended default model automatically",
   },
   {
     id: "sonnet",
-    label: "Claude Sonnet — Latest",
+    label: "Claude Sonnet (automatic)",
     family: "alias",
     source: "alias",
     description: "Always tracks Anthropic's latest Claude Sonnet release",
   },
   {
     id: "opus",
-    label: "Claude Opus — Latest",
+    label: "Claude Opus (automatic)",
     family: "alias",
     source: "alias",
     description: "Always tracks Anthropic's latest frontier Claude Opus release",
   },
   {
     id: "haiku",
-    label: "Claude Haiku — Latest",
+    label: "Claude Haiku (automatic)",
     family: "alias",
     source: "alias",
     description: "Always tracks Anthropic's fastest Claude Haiku release",
@@ -224,6 +224,34 @@ function parseModelVersion(modelId: string): ModelVersion | null {
     minor: minor ? parseInt(minor, 10) : 0,
     snapshot: suffix && suffix !== "latest" ? suffix : undefined,
   };
+}
+
+/** Which family each alias stands for. */
+const ALIAS_FAMILY: Record<string, ModelFamily> = {
+  default: "opus",
+  opus: "opus",
+  opusplan: "opus",
+  sonnet: "sonnet",
+  haiku: "haiku",
+};
+
+/**
+ * Turns an alias into the newest version of its family. Models reported by the CLI or
+ * the API come first, because the public catalog may list ones this CLI does not know.
+ */
+export function resolveModelAlias(id: string, models: DiscoveredModel[]): string {
+  if (!ALIAS_IDS.has(id)) return id;
+  const family = ALIAS_FAMILY[id];
+  const candidates = models.flatMap((model) => {
+    if (model.family !== family || model.source === "alias" || model.source === "custom") return [];
+    const version = parseModelVersion(model.id);
+    return version ? [{ model, version }] : [];
+  });
+  const known = candidates.filter((c) => c.model.source === "cli" || c.model.source === "api");
+  const newest = (known.length ? known : candidates).sort(
+    (a, b) => b.version.major - a.version.major || b.version.minor - a.version.minor
+  )[0];
+  return newest?.model.id ?? id;
 }
 
 /** Uses the known release date, or the date inside a snapshot ID such as `-20261115`. */
