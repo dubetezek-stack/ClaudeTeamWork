@@ -43,8 +43,59 @@ setTimeout(() => {
 );
 process.env.CLAUDE_TEAMWORK_MOCK_BIN = mockCli;
 
-async function load(entry) {
-  const outfile = path.join(tmp, `${path.basename(entry, ".ts")}.mjs`);
+// Answers like agy 1.6.2: `models` is plain text, and each stream line is {event, [event]: {...}}
+const GEMINI = "gemini-4-neon-high";
+const AGY_USAGE = {
+  status: "SUCCESS",
+  command: { name: "usage", data: { groups: [
+    { name: "Gemini Models", buckets: [
+      { id: "gemini-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0.0734, reset_time: "2026-12-26T13:56:05Z" },
+      { id: "gemini-5h", name: "Five Hour Limit Remaining", window: "5h", remaining_fraction: 0.5 },
+      { id: "gemini-x", name: "Monthly Limit Remaining", window: "monthly" },
+      { id: "gemini-y", name: "Off Limit Remaining", window: "y", disabled: true, remaining_fraction: 1 },
+    ] },
+    { name: "Claude and GPT models", buckets: [{ id: "3p-weekly", name: "Weekly Limit Remaining", window: "weekly", remaining_fraction: 0 }] },
+  ] } },
+};
+const AGY_MODELS = `${GEMINI}\tGemini Neon (High)\ngemini-4-carbon-low\tGemini Carbon (Low)\nclaude-opus-5-5-low\tClaude Opus 5.5 (Low)\n`;
+const mockAgy = path.join(tmp, "mock-agy.cjs");
+fs.writeFileSync(
+  mockAgy,
+  `const fs = require("node:fs");
+const args = process.argv.slice(2);
+if (args[0] === "login") process.exit(0);
+if (args[0] === "models") { process.stdout.write(${JSON.stringify(AGY_MODELS)}); process.exit(0); }
+if (args[0] === "usage") { process.stdout.write(${JSON.stringify(JSON.stringify(AGY_USAGE))}); process.exit(0); }
+const value = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : null;
+const prompt = value("-p");
+const role = /^\\[TEAMWORK_ROLE: @([^\\]]+)\\]/.exec(prompt)[1];
+const index = fs.readFileSync("calls.jsonl", "utf8").trim().split("\\n").filter((l) => JSON.parse(l).role === role).length;
+fs.appendFileSync("calls.jsonl", JSON.stringify({ cli: "agy", role, resume: value("--conversation"), prompt, args, key: "ANTHROPIC_API_KEY" in process.env }) + "\\n");
+const steps = JSON.parse(fs.readFileSync("scenario.json", "utf8"))[role] || [{}];
+const step = steps[Math.min(index, steps.length - 1)];
+const conversation_id = "g-" + role;
+const out = (event, body) => process.stdout.write(JSON.stringify({ event, conversation_id, [event]: body }) + "\\n");
+if (step.stderr) process.stderr.write(step.stderr + "\\n");
+out("init", { model: value("--model"), permission_mode: "x" });
+const tool = { step_index: 1, state: "RUNNING", step_type: "tool", tool_name: "run_command" };
+out("step_update", tool);
+out("step_update", { ...tool, tool_info: { name: "run_command", parameters: { CommandLine: "ls -a" } } });
+out("step_update", { ...tool, state: "DONE", tool_info: { name: "run_command", parameters: { CommandLine: "ls -a" }, output: "x" } });
+setTimeout(() => {
+  const text = step.text ?? "[done] gemini ok";
+  for (const text_delta of [text.slice(0, 4), text.slice(4)]) out("step_update", { step_index: 2, step_type: "agent_response", text_delta });
+  if (step.silent) process.exit(0);
+  const usage = { input_tokens: 100, output_tokens: 10, thinking_tokens: 5, cache_read_tokens: 60, total_tokens: 115 };
+  out("result", { conversation_id, status: step.error ? "ERROR" : "SUCCESS", response: step.error ? "" : text, error: step.error, usage });
+  process.exitCode = step.error ? 3 : 0;
+}, step.delay ?? 20);
+`
+);
+process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN = mockAgy;
+
+/** Another `copy` has its own module state, like a restarted server. */
+async function load(entry, copy = "") {
+  const outfile = path.join(tmp, `${path.basename(entry, ".ts")}${copy}.mjs`);
   await esbuild.build({
     entryPoints: [path.join(root, "src", "server", entry)],
     bundle: true,
@@ -58,6 +109,7 @@ async function load(entry) {
 
 const { TeamworkEngine, parallelLimit } = await load("teamwork-engine.ts");
 const { leanArgs } = await load("economy.ts");
+const gemini = await load("gemini.ts");
 const { UsageMeter } = await load("usage.ts");
 const { ModelDiscoveryEngine, isModelNew, selectRelevantModels } = await load("models.ts");
 
@@ -71,6 +123,12 @@ const PLAN = JSON.stringify({
     instructions: `do ${name}`,
   })),
   verificationCriteria: "check",
+});
+
+/** The same plan, with the first worker on Gemini. */
+const MIXED = JSON.stringify({
+  ...JSON.parse(PLAN),
+  workers: JSON.parse(PLAN).workers.map((w, i) => ({ ...w, agent: i === 0 ? "gemini" : "claude" })),
 });
 
 function start(name, scenario, options = {}, parallelWorkers = 2, input = {}, files = {}) {
@@ -262,6 +320,198 @@ const tests = {
     resumed.observe({ type: "result", total_cost_usd: 9, usage: { output_tokens: 3 } });
     assert.equal(resumed.costUsd, 0);
     assert.equal(resumed.tokens.output, 3);
+  },
+  async "auto mode is passed to workers only, and commands stay out of the allow list"() {
+    for (const economy of [false, true]) {
+      const r = start(`auto-${economy}`, { verifier: [{ text: "[fix:@w1] typo" }, {}] }, { permissionMode: "auto", economy });
+      assert.equal((await r.finish()).status, "done");
+      r.say("w2", "one more thing");
+      await r.finish();
+      assert.equal(r.calls("w1").length + r.calls("w2").length, 4);
+      for (const call of [...r.calls("w1"), ...r.calls("w2")]) {
+        assert.equal(flag(call, "--permission-mode"), "auto");
+        assert.equal(flag(call, "--allowedTools"), "Read,Edit,Write,Glob,Grep");
+        assert.equal(flag(call, "--tools"), economy ? "Read,Edit,Write,Glob,Grep,Bash" : undefined);
+        assert.equal(call.args.includes("--strict-mcp-config"), economy);
+      }
+      for (const call of [...r.calls("lead"), ...r.calls("verifier")]) {
+        assert.ok(!call.args.includes("--permission-mode"));
+        assert.equal(flag(call, "--tools"), economy ? flag(call, "--allowedTools") : undefined);
+      }
+    }
+    const edit = start("noauto", {});
+    await edit.finish();
+    assert.ok(edit.calls().every((c) => !c.args.includes("--permission-mode")));
+  },
+  async "plan limits survive a restart, and a window that is not reported is kept"() {
+    const dir = path.join(tmp, "limits");
+    fs.mkdirSync(dir);
+    const report = (usage, windows) =>
+      new usage.UsageMeter(false).observe({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: windows } });
+    const first = await load("usage.ts", "-a");
+    first.initPlanLimits(dir);
+    assert.equal(first.latestPlanLimits(), null);
+    report(first, { five_hour: { utilization: 0.1 }, seven_day: { utilization: 0.4, resetsAt: 1797975000 } });
+    report(first, { five_hour: { utilization: 0.2 } });
+    const second = await load("usage.ts", "-b");
+    second.initPlanLimits(dir);
+    const limits = second.latestPlanLimits();
+    assert.equal(limits.fiveHour.usedPercent, 20);
+    assert.deepEqual(limits.sevenDay, { usedPercent: 40, resetsAt: new Date(1797975000000).toISOString() });
+    assert.ok(Date.now() - Date.parse(limits.updatedAt) < 60_000);
+
+    for (const [i, bad] of ["{", "null", '{"fiveHour": {"usedPercent": "x"}}'].entries()) {
+      fs.writeFileSync(path.join(dir, "plan-limits.json"), bad);
+      const third = await load("usage.ts", `-c${i}`);
+      third.initPlanLimits(dir);
+      assert.equal(third.latestPlanLimits(), null);
+    }
+  },
+  async "a Gemini worker gets its model and mode, and nothing meant for Claude"() {
+    const file = { name: "a.txt", mediaType: "text/plain", data: Buffer.from("x").toString("base64") };
+    const modes = {
+      plan: ["--mode", "plan"], edit: ["--mode", "accept-edits"],
+      auto: ["--mode", "auto"], full: ["--dangerously-skip-permissions"],
+    };
+    for (const [permissionMode, expected] of Object.entries(modes)) {
+      const economy = permissionMode === "auto";
+      const r = start(
+        `gemini-${permissionMode}`,
+        { lead: [{ text: MIXED }] },
+        { geminiWorkerModel: GEMINI, permissionMode, economy, effort: "high", anthropicApiKey: "secret" },
+        2,
+        { attachments: [file] }
+      );
+      assert.equal((await r.finish()).status, "done");
+      const [lead] = r.calls("lead");
+      assert.match(lead.prompt, /"agent": "claude \| gemini"/);
+      const [call] = r.calls("w1");
+      assert.equal(call.cli, "agy");
+      assert.equal(call.key, false);
+      const folder = flag(call, "--add-dir");
+      assert.equal(path.basename(path.dirname(folder)), "team-attachments");
+      assert.deepEqual(call.args, [
+        "-p", call.prompt, "--output-format", "stream-json", "--model", GEMINI, ...expected, "--add-dir", folder,
+      ]);
+      assert.ok(!r.calls("w2")[0].cli && !r.calls("verifier")[0].cli);
+
+      const member = r.member("w1");
+      assert.equal(member.provider, "gemini");
+      assert.equal(member.model, GEMINI);
+      assert.equal(member.activeModel, GEMINI);
+      assert.equal(member.effort, undefined);
+      assert.equal(member.summary, "[done] gemini ok");
+      assert.deepEqual(member.recentTools, ["run_command: ls -a"]);
+      assert.equal(member.outputText.match(/gemini ok/g).length, 1);
+      assert.deepEqual(member.usage, { input: 40, output: 15, cacheRead: 60, cacheWrite: 0 });
+      assert.equal(r.member("w2").provider, undefined);
+    }
+  },
+  async "a Gemini worker keeps its model and conversation in the fix round and for messages"() {
+    const r = start(
+      "geminifix",
+      { lead: [{ text: MIXED }], verifier: [{ text: "[fix:@w1] typo" }, {}] },
+      { geminiWorkerModel: GEMINI, economy: true }
+    );
+    assert.equal((await r.finish()).status, "done");
+    r.say("w1", "one more thing");
+    await r.finish();
+    const calls = r.calls("w1");
+    assert.deepEqual(calls.map((c) => [c.cli, c.resume, flag(c, "--model"), flag(c, "--mode")]), [
+      ["agy", null, GEMINI, "accept-edits"],
+      ["agy", "g-w1", GEMINI, "accept-edits"],
+      ["agy", "g-w1", GEMINI, "accept-edits"],
+    ]);
+    assert.match(calls[2].prompt, /one more thing/);
+    assert.equal(r.member("w1").usage.output, 45);
+  },
+  async "a Gemini worker can be stopped"() {
+    const r = start("geministop", { lead: [{ text: MIXED }], w1: [{ delay: 20000 }] }, { geminiWorkerModel: GEMINI });
+    await r.until(() => r.member("w1")?.recentTools.length === 1, "w1 to work");
+    r.stop("w1");
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.member("w1").status, "stopped");
+  },
+  async "a Gemini worker that fails, or loses its permission mode, is an error"() {
+    const lead = [{ text: MIXED }];
+    const failing = start("geminierror", { lead, w1: [{ error: "quota exceeded" }] }, { geminiWorkerModel: GEMINI });
+    assert.match((await failing.finish()).error, /@w1 \(quota exceeded\)/);
+    const silent = start("geminisilent", { lead, w1: [{ silent: true, stderr: "a long warning" }] }, { geminiWorkerModel: GEMINI });
+    assert.match((await silent.finish()).error, /@w1 \(a long warning\)/);
+
+    const stderr = "warning: --mode accept-edits is not supported in print mode; continuing in the default mode.";
+    const mode = start("geminimode", { lead, w1: [{ delay: 20000, stderr }] }, { geminiWorkerModel: GEMINI });
+    assert.match((await mode.finish()).error, /cannot work in this permission mode/);
+  },
+  async "without Gemini the team is planned with Claude only, and the board says why"() {
+    const r = start("nogemini", { lead: [{ text: MIXED }] }, { geminiWorkerModel: "gemini-gone" });
+    assert.equal((await r.finish()).status, "done");
+    assert.doesNotMatch(r.calls("lead")[0].prompt, /"agent"|on Gemini/);
+    assert.ok(r.calls().every((c) => !c.cli));
+    const posts = r.poll().board.filter((p) => /Claude only/.test(p.text));
+    assert.equal(posts.length, 1);
+    assert.equal(posts[0].kind, "progress");
+    assert.match(posts[0].text, /gemini-gone is not available/);
+
+    const off = start("geminioff", { lead: [{ text: MIXED }] });
+    await off.finish();
+    assert.doesNotMatch(off.calls("lead")[0].prompt, /"agent"|on Gemini/);
+    assert.ok(off.calls().every((c) => !c.cli));
+    assert.ok(!off.poll().board.some((p) => /gemini/i.test(p.text)));
+  },
+  async "the models and the quota of agy are read, without the limits that do not count"() {
+    const info = await gemini.getGeminiInfo();
+    assert.deepEqual(info, {
+      installed: true,
+      signedIn: true,
+      models: [
+        { id: GEMINI, label: "Gemini Neon (High)" },
+        { id: "gemini-4-carbon-low", label: "Gemini Carbon (Low)" },
+      ],
+      quota: [
+        { label: "Weekly limit", remainingPercent: 7.3, resetsAt: "2026-12-26T13:56:05Z" },
+        { label: "5-hour limit", remainingPercent: 50, resetsAt: undefined },
+      ],
+    });
+    assert.equal(await gemini.getGeminiInfo(), info, "the answer is cached");
+    assert.deepEqual(gemini.parseGeminiQuota("not json"), []);
+    assert.deepEqual(gemini.parseGeminiQuota("{}"), []);
+    assert.deepEqual(gemini.parseGeminiModels(""), []);
+    assert.equal(gemini.geminiProblem(info, GEMINI), null);
+    const usedUp = { ...info, quota: [{ label: "5-hour limit", remainingPercent: 0 }] };
+    assert.match(gemini.geminiProblem(usedUp, GEMINI), /used up/);
+  },
+  async "a missing or signed out agy says what to do, and the real one is never used in tests"() {
+    const signedOut = path.join(tmp, "signed-out.cjs");
+    fs.writeFileSync(signedOut, "process.exit(1);");
+    const other = await load("gemini.ts", "-other");
+    // The binary is chosen before the first await, so the other tests keep theirs
+    const check = (bin) => {
+      if (bin) process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN = bin;
+      else delete process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN;
+      const located = other.locateAgyBinary();
+      const info = other.getGeminiInfo(true);
+      process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN = mockAgy;
+      return { located, info };
+    };
+    const missing = check(null);
+    assert.equal(missing.located, null);
+    const gone = await missing.info;
+    assert.equal(gone.installed, false);
+    assert.match(gone.error, /agy login/);
+    const out = await check(signedOut).info;
+    assert.deepEqual([out.installed, out.signedIn, out.models], [true, false, []]);
+    assert.match(out.error, /agy login/);
+  },
+  async "Gemini tokens are not counted twice, whichever way agy adds them up"() {
+    const read = (total_tokens) =>
+      gemini.readGeminiUsage({ input_tokens: 100, output_tokens: 10, thinking_tokens: 5, cache_read_tokens: 60, total_tokens });
+    const usage = (input, output) => ({ input, output, cacheRead: 60, cacheWrite: 0 });
+    assert.deepEqual(read(110), usage(40, 10));
+    assert.deepEqual(read(115), usage(40, 15));
+    assert.deepEqual(read(170), usage(100, 10));
+    assert.deepEqual(read(175), usage(100, 15));
+    assert.deepEqual(read(undefined), usage(40, 15));
   },
   async "limiting tools always turns MCP servers off too"() {
     // Without it the CLI loads every MCP tool definition: over 400k tokens per call.

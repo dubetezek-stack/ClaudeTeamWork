@@ -1,4 +1,6 @@
 /** Token counts and plan limits, read from the CLI's stream-json events. */
+import fs from "node:fs";
+import path from "node:path";
 import type { PlanLimits, PlanWindow, TokenUsage } from "./types";
 
 type JsonObject = Record<string, unknown>;
@@ -39,8 +41,46 @@ function fromApiUsage(raw: unknown): TokenUsage {
 }
 
 let planLimits: PlanLimits | null = null;
+/** Null keeps the limits in memory only. */
+let planLimitsFile: string | null = null;
 
-/** The latest limits any agent reported, or null before the first message. */
+function readSavedWindow(raw: unknown): PlanWindow | undefined {
+  const { usedPercent, resetsAt } = asObject(raw);
+  if (typeof usedPercent !== "number" || !Number.isFinite(usedPercent)) return undefined;
+  return { usedPercent, resetsAt: typeof resetsAt === "string" ? resetsAt : undefined };
+}
+
+/** Loads the limits of the last session and keeps them up to date in `dir`. */
+export function initPlanLimits(dir: string): void {
+  planLimitsFile = path.join(dir, "plan-limits.json");
+  try {
+    const saved = asObject(JSON.parse(fs.readFileSync(planLimitsFile, "utf8")));
+    const fiveHour = readSavedWindow(saved.fiveHour);
+    const sevenDay = readSavedWindow(saved.sevenDay);
+    if (!fiveHour && !sevenDay) return;
+    const updatedAt = typeof saved.updatedAt === "string" ? saved.updatedAt : undefined;
+    planLimits = { fiveHour, sevenDay, updatedAt };
+  } catch {
+    // nothing saved yet, or not readable
+  }
+}
+
+function updatePlanLimits(fiveHour?: PlanWindow, sevenDay?: PlanWindow): void {
+  if (!fiveHour && !sevenDay) return;
+  planLimits = {
+    fiveHour: fiveHour ?? planLimits?.fiveHour,
+    sevenDay: sevenDay ?? planLimits?.sevenDay,
+    updatedAt: new Date().toISOString(),
+  };
+  if (!planLimitsFile) return;
+  try {
+    fs.writeFileSync(planLimitsFile, JSON.stringify(planLimits), "utf8");
+  } catch {
+    // ignore disk errors
+  }
+}
+
+/** The latest limits any agent reported, or null when none ever did. */
 export function latestPlanLimits(): PlanLimits | null {
   return planLimits;
 }
@@ -66,9 +106,7 @@ export class UsageMeter {
   public observe(evt: JsonObject): void {
     if (evt.type === "rate_limit_event") {
       const windows = asObject(asObject(evt.rate_limit_info).unifiedWindows);
-      const fiveHour = readWindow(windows.five_hour);
-      const sevenDay = readWindow(windows.seven_day);
-      if (fiveHour || sevenDay) planLimits = { fiveHour, sevenDay };
+      updatePlanLimits(readWindow(windows.five_hour), readWindow(windows.seven_day));
     } else if (evt.type === "assistant") {
       // One line per content block, all repeating the usage of the same message.
       const message = asObject(evt.message);

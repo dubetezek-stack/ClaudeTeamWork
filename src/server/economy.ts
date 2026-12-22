@@ -41,9 +41,15 @@ export function chooseForChat(mode: PermissionMode, effort?: EffortSetting): Mod
  * fixed context per call instead of 40k or more. `--tools` must never be used
  * without `--strict-mcp-config`: it removes the tool search, so the CLI would
  * load every MCP tool definition up front (over 400k tokens in one measurement).
+ * `tools` are the available ones, which in auto mode are more than the allowed ones.
  */
 export function leanArgs(tools: string): string[] {
   return ["--tools", tools, "--strict-mcp-config", "--disable-slash-commands"];
+}
+
+/** Auto mode lets the CLI decide which commands are safe; the others are set by the tools. */
+export function modeArgs(mode: PermissionMode | undefined): string[] {
+  return mode === "auto" ? ["--permission-mode", "auto"] : [];
 }
 
 export function modelArgs(choice: { model?: string; effort?: EffortSetting }): string[] {

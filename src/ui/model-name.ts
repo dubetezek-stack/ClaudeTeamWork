@@ -2,6 +2,8 @@
 export function shortModelName(id: string | undefined): string {
   const clean = (id ?? "").trim().replace(/\[[^\]]*\]$/, "");
   if (!clean || clean === "default" || clean === "pending") return "";
+  const gemini = /^(?:.*[./])?gemini-(.+)$/i.exec(clean);
+  if (gemini) return geminiName(gemini[1]);
   const match = /^(?:.*[./])?claude-([a-z]+)-(\d{1,2})(?:-(\d{1,2}))?(?=$|[-@:])/i.exec(clean);
   if (!match) return /^[a-z]+$/i.test(clean) ? capitalize(clean) : clean;
   return `${capitalize(match[1])} ${match[2]}${match[3] ? `.${match[3]}` : ""}`;
@@ -23,6 +25,28 @@ export function agentModelName(
   return newest ? shortModelName(newest.id) : name;
 }
 
+/** "4-carbon-high" -> "Gemini 4 Carbon (High)". The effort is part of a Gemini model's name. */
+function geminiName(rest: string): string {
+  const words = rest.split("-").filter(Boolean);
+  const last = (words[words.length - 1] ?? "").toLowerCase();
+  const effort = words.length > 1 ? EFFORT_NAMES[last] : undefined;
+  if (effort) words.pop();
+  const name = ["Gemini", ...words.map(capitalize)].join(" ");
+  return effort ? `${name} (${effort})` : name;
+}
+
+/** Empty for a Gemini agent: its effort is already in the model name. */
+export function memberEffortName(member: {
+  provider?: string;
+  model: string;
+  activeModel?: string;
+  effort?: string;
+}): string {
+  const gemini =
+    member.provider === "gemini" || /^gemini-/i.test(member.activeModel ?? member.model);
+  return gemini ? "" : effortName(member.effort);
+}
+
 const EFFORT_NAMES: Record<string, string> = {
   low: "Low",
   medium: "Medium",
@@ -31,7 +55,7 @@ const EFFORT_NAMES: Record<string, string> = {
   max: "Max",
 };
 
-export function effortName(effort: string | undefined): string {
+function effortName(effort: string | undefined): string {
   return EFFORT_NAMES[effort ?? ""] ?? "Default effort";
 }
 

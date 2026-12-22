@@ -514,6 +514,21 @@ const tests = {
       );
     }
   },
+  async "auto mode leaves commands to the CLI, also in economy mode"() {
+    for (const economy of [false, true]) {
+      const c = chat(`auto-${economy}`, { economy });
+      await c.finish(c.send({ prompt: "one", permissionMode: "auto" }));
+      const [{ args }] = c.calls();
+      const value = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
+      assert.equal(value("--permission-mode"), "auto");
+      assert.equal(value("--allowedTools"), "Read,Edit,Write,Glob,Grep");
+      assert.equal(value("--tools"), economy ? "Read,Edit,Write,Glob,Grep,Bash" : undefined);
+      assert.equal(args.includes("--strict-mcp-config"), economy);
+    }
+    const c = chat("auto-off");
+    await c.finish(c.send({ prompt: "one", permissionMode: "full" }));
+    assert.ok(!c.calls()[0].args.includes("--permission-mode"));
+  },
   async "economy mode plans with Opus, edits with Sonnet, and leaves skills on for commands"() {
     const c = chat("economy", { economy: true });
     const id = c.send({ prompt: "one", permissionMode: "plan", model: "haiku" });

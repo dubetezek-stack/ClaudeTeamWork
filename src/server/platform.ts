@@ -138,7 +138,7 @@ export function buildEnrichedEnv(
   return env;
 }
 
-function isFile(filePath: string): boolean {
+export function isFile(filePath: string): boolean {
   try {
     return fs.statSync(filePath).isFile();
   } catch {

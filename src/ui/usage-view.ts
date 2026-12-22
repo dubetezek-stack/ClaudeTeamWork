@@ -46,33 +46,39 @@ export function usageTooltip(usage?: TokenUsage): string {
   return lines.join("\n");
 }
 
-function isCurrent(window: PlanWindow | undefined): window is PlanWindow {
-  return window !== undefined && !(window.resetsAt && Date.parse(window.resetsAt) <= Date.now());
+export function hasReset(window: PlanWindow): boolean {
+  return Boolean(window.resetsAt && Date.parse(window.resetsAt) <= Date.now());
 }
 
-/** Null when nothing is known, or when what is known belongs to a window that already reset. */
-export function describePlan(
-  limits?: PlanLimits
-): { text: string; tooltip: string; high: boolean } | null {
+export function percentLeft(window: PlanWindow): number {
+  return Math.round(Math.min(100, Math.max(0, 100 - window.usedPercent)));
+}
+
+/** "Tue 14:30"; empty for a date that cannot be read. */
+export function formatWhen(iso: string | undefined): string {
+  const date = new Date(iso ?? "");
+  if (Number.isNaN(date.getTime())) return "";
+  return date.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
+}
+
+/** The button in the header: what is left in the windows that have not reset. */
+export function describePlan(limits?: PlanLimits): { text: string; tooltip: string; low: boolean } {
   const windows: Array<[string, string, PlanWindow | undefined]> = [
     ["5h", "5-hour limit", limits?.fiveHour],
     ["7d", "Weekly limit", limits?.sevenDay],
   ];
   const text: string[] = [];
-  const tooltip = ["Used from your Claude plan, as of the last message"];
-  let high = false;
+  const tooltip = ["Left in your Claude plan, as of the last message"];
+  let low = false;
   for (const [short, long, window] of windows) {
-    if (!isCurrent(window)) continue;
-    text.push(`${short} ${window.usedPercent}%`);
-    const resets = window.resetsAt
-      ? `, resets ${new Date(window.resetsAt).toLocaleString([], {
-          weekday: "short",
-          hour: "2-digit",
-          minute: "2-digit",
-        })}`
-      : "";
-    tooltip.push(`${long}: ${window.usedPercent}%${resets}`);
-    if (window.usedPercent >= 80) high = true;
+    if (!window || hasReset(window)) continue;
+    const left = percentLeft(window);
+    text.push(`${short} ${left}% left`);
+    const when = formatWhen(window.resetsAt);
+    tooltip.push(`${long}: ${left}% left${when ? `, resets ${when}` : ""}`);
+    if (left <= 20) low = true;
   }
-  return text.length > 0 ? { text: text.join(" · "), tooltip: tooltip.join("\n"), high } : null;
+  return text.length > 0
+    ? { text: text.join(" · "), tooltip: tooltip.join("\n"), low }
+    : { text: "Quota", tooltip: "How much of your plans is left", low: false };
 }

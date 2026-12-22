@@ -3,7 +3,7 @@
    Matches @backend's exact 11 app_* tool schemas with defensive fallbacks.
    ========================================================================== */
 
-export type PermissionMode = "plan" | "edit" | "full";
+export type PermissionMode = "plan" | "edit" | "auto" | "full";
 export type ActiveTab = "home" | "code" | "teamwork" | "settings";
 
 export interface CliInstallCommands {
@@ -37,6 +37,8 @@ export interface PlanWindow {
 export interface PlanLimits {
   fiveHour?: PlanWindow;
   sevenDay?: PlanWindow;
+  /** When Claude last reported them. */
+  updatedAt?: string;
 }
 
 export interface AppConfig {
@@ -45,6 +47,8 @@ export interface AppConfig {
   leadModel: string;
   workerModel: string;
   verifierModel: string;
+  /** Model of the optional Gemini workers; empty when they are off. */
+  geminiWorkerModel: string;
   permissionMode: PermissionMode;
   effort: string;
   economy: boolean;
@@ -152,6 +156,7 @@ export interface TeamMember {
   name: string;
   role: string;
   model: string;
+  provider?: "claude" | "gemini";
   /** The version really in use, known once the agent starts. */
   activeModel?: string;
   status: string;
@@ -193,12 +198,33 @@ export interface BackendAppState {
   planLimits?: PlanLimits;
 }
 
+export interface GeminiModel {
+  id: string;
+  label: string;
+}
+
+export interface GeminiQuota {
+  label: string;
+  remainingPercent: number;
+  resetsAt?: string;
+}
+
+/** Reply of app_gemini. */
+export interface GeminiStatus {
+  installed: boolean;
+  signedIn: boolean;
+  models: GeminiModel[];
+  quota: GeminiQuota[];
+  error?: string;
+}
+
 export interface SaveConfigPayload {
   workspacePath?: string;
   defaultModel?: string;
   leadModel?: string;
   workerModel?: string;
   verifierModel?: string;
+  geminiWorkerModel?: string;
   permissionMode?: PermissionMode;
   effort?: string;
   economy?: boolean;
@@ -259,11 +285,12 @@ export function normalizePlanLimits(raw: unknown): PlanLimits | undefined {
   };
   const fiveHour = read(asRecord(raw).fiveHour);
   const sevenDay = read(asRecord(raw).sevenDay);
-  return fiveHour || sevenDay ? { fiveHour, sevenDay } : undefined;
+  const updatedAt = asString(asRecord(raw).updatedAt) || undefined;
+  return fiveHour || sevenDay ? { fiveHour, sevenDay, updatedAt } : undefined;
 }
 
 export function normalizePermissionMode(val: unknown): PermissionMode {
-  if (val === "plan" || val === "edit" || val === "full") {
+  if (val === "plan" || val === "edit" || val === "auto" || val === "full") {
     return val;
   }
   return "edit";
@@ -375,6 +402,7 @@ export function normalizeConfig(raw: unknown): AppConfig {
     leadModel: asString(r.leadModel, ""),
     workerModel: asString(r.workerModel, ""),
     verifierModel: asString(r.verifierModel, ""),
+    geminiWorkerModel: asString(r.geminiWorkerModel, ""),
     permissionMode: normalizePermissionMode(r.permissionMode),
     effort: asString(r.effort, "default"),
     economy: asBool(r.economy, false),
@@ -518,6 +546,7 @@ export function normalizeTeamMember(raw: unknown): TeamMember {
     name: asString(r.name, "worker"),
     role: asString(r.role, "worker"),
     model: asString(r.model, "default"),
+    provider: r.provider === "gemini" || r.provider === "claude" ? r.provider : undefined,
     activeModel: typeof r.activeModel === "string" ? r.activeModel : undefined,
     status: asString(r.status, "waiting"),
     taskTitle: asString(r.taskTitle, "Assigned task"),
@@ -550,5 +579,32 @@ export function normalizeBoardPost(raw: unknown, fallbackSeq: number): TeamBoard
     kind: asString(r.kind, "progress"),
     text: asString(r.text, ""),
     attachments: normalizeAttachments(r.attachments),
+  };
+}
+
+export function normalizeGeminiStatus(raw: unknown): GeminiStatus {
+  const r = asRecord(raw);
+  const models: GeminiModel[] = [];
+  for (const entry of Array.isArray(r.models) ? r.models : []) {
+    const m = asRecord(entry);
+    const id = asString(m.id).trim();
+    if (id) models.push({ id, label: asString(m.label) || id });
+  }
+  const quota: GeminiQuota[] = [];
+  for (const entry of Array.isArray(r.quota) ? r.quota : []) {
+    const q = asRecord(entry);
+    if (typeof q.remainingPercent !== "number" || !Number.isFinite(q.remainingPercent)) continue;
+    quota.push({
+      label: asString(q.label) || "Gemini",
+      remainingPercent: Math.min(100, Math.max(0, q.remainingPercent)),
+      resetsAt: typeof q.resetsAt === "string" ? q.resetsAt : undefined,
+    });
+  }
+  return {
+    installed: asBool(r.installed, false),
+    signedIn: asBool(r.signedIn, false),
+    models,
+    quota,
+    error: asString(r.error) || undefined,
   };
 }

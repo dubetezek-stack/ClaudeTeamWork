@@ -1,4 +1,4 @@
-export type PermissionMode = "plan" | "edit" | "full";
+export type PermissionMode = "plan" | "edit" | "auto" | "full";
 
 export const EFFORT_SETTINGS = ["default", "low", "medium", "high", "xhigh", "max"] as const;
 /** `default` leaves the choice to Claude Code. */
@@ -21,6 +21,8 @@ export interface PlanWindow {
 export interface PlanLimits {
   fiveHour?: PlanWindow;
   sevenDay?: PlanWindow;
+  /** When Claude last reported them. */
+  updatedAt?: string;
 }
 
 export interface InstallCommands {
@@ -46,6 +48,8 @@ export interface StoredConfig {
   leadModel: string;
   workerModel: string;
   verifierModel: string;
+  /** Model of the optional Gemini workers; empty when they are off. */
+  geminiWorkerModel: string;
   permissionMode: PermissionMode;
   effort: EffortSetting;
   economy: boolean;
@@ -61,6 +65,7 @@ export interface PublicConfig {
   leadModel: string;
   workerModel: string;
   verifierModel: string;
+  geminiWorkerModel: string;
   permissionMode: PermissionMode;
   effort: EffortSetting;
   economy: boolean;
@@ -154,6 +159,8 @@ export type TeamMemberStatus = "waiting" | "working" | "done" | "stopped" | "err
 export interface TeamMember {
   name: string;
   role: TeamMemberRole;
+  /** Which CLI runs it; absent means Claude. Only workers can be Gemini. */
+  provider?: "claude" | "gemini";
   model: string;
   /** The version the CLI really started, such as "claude-opus-5-6". */
   activeModel?: string;
@@ -164,6 +171,7 @@ export interface TeamMember {
   summary?: string;
   recentTools: string[];
   outputText?: string;
+  /** What resumes its conversation; for a Gemini worker, the agy conversation id. */
   claudeSessionId?: string | null;
   effort?: EffortSetting;
   /** Set by the lead in economy mode; decides the worker's model. */
@@ -232,6 +240,44 @@ export interface TeamContextPayload {
   mappedFiles: number;
 }
 
+export interface GeminiModel {
+  id: string;
+  label: string;
+}
+
+export interface GeminiQuota {
+  label: string;
+  remainingPercent: number;
+  resetsAt?: string;
+}
+
+/** Reply of app_gemini. */
+export interface GeminiInfo {
+  installed: boolean;
+  signedIn: boolean;
+  models: GeminiModel[];
+  quota: GeminiQuota[];
+  /** What the user can do about it, in a full sentence. */
+  error?: string;
+}
+
+/** What one turn of a team member produces, whichever CLI runs it. */
+export interface AgentTurnOutput {
+  /** Text streamed so far, used when no complete text arrives. */
+  live: string;
+  error?: string;
+  /** `shown` is true when the text is already in the output log. */
+  addText(text: string, shown?: boolean): void;
+  /** Adds to the output log only. */
+  log(text: string): void;
+  addTool(label: string): void;
+  setActivity(text: string): void;
+  setConversation(id: string): void;
+  setModel(id: string): void;
+  /** Spent by this turn alone. */
+  setUsage(usage: TokenUsage, costUsd: number): void;
+}
+
 export interface AppStatePayload {
   cli: CliInfo;
   config: PublicConfig;
@@ -248,8 +294,16 @@ export function allowedToolsForMode(mode: PermissionMode): string {
       return "Read,Glob,Grep";
     case "edit":
       return "Read,Edit,Write,Glob,Grep";
+    case "auto":
+      // Without Bash: allowing it here would skip the check that auto mode makes
+      return "Read,Edit,Write,Glob,Grep";
     case "full":
     default:
       return "Read,Edit,Write,Glob,Grep,Bash";
   }
+}
+
+/** The tools the agent has at all, including those that auto mode checks at each use. */
+export function availableToolsForMode(mode: PermissionMode): string {
+  return mode === "auto" ? `${allowedToolsForMode(mode)},Bash` : allowedToolsForMode(mode);
 }

@@ -101,8 +101,8 @@ export class HomeView {
     scroll.append(this.errorEl, this.listEl, this.emptyEl);
 
     const top = make("div", "cc-home-top");
-    top.append(head, actions, this.searchInput, makeVersion("cc-home-list-version"));
-    this.element.append(top, scroll);
+    top.append(head, actions, this.searchInput);
+    this.element.append(top, scroll, makeVersion("cc-home-list-version"));
   }
 
   update(data: HomeData): void {

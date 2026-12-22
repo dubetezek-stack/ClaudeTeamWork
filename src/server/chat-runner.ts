@@ -4,7 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import type { NativeSessionData } from "./claude-history";
-import { chooseForChat, leanArgs, modelArgs } from "./economy";
+import { chooseForChat, leanArgs, modeArgs, modelArgs } from "./economy";
 import {
   INSTALL_COMMANDS,
   isWindows,
@@ -16,6 +16,7 @@ import {
 import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
+  availableToolsForMode,
   type ChatAttachment,
   type ChatItem,
   type ChatSessionRecord,
@@ -593,10 +594,11 @@ export class ChatSessionManager {
     if (session.claudeSessionId) {
       args.push("--resume", session.claudeSessionId);
     }
-    const tools = allowedToolsForMode(session.permissionMode);
-    args.push(...modelArgs({ model: session.model, effort }), "--allowedTools", tools);
+    const mode = session.permissionMode;
+    args.push(...modelArgs({ model: session.model, effort }), ...modeArgs(mode));
+    args.push("--allowedTools", allowedToolsForMode(mode));
     // A message starting with "/" may call a skill, which the lean setup turns off.
-    if (economy && !prompt.startsWith("/")) args.push(...leanArgs(tools));
+    if (economy && !prompt.startsWith("/")) args.push(...leanArgs(availableToolsForMode(mode)));
 
     const extraEnv: Record<string, string | undefined> = {};
     if (configuredApiKey && configuredApiKey.trim()) {

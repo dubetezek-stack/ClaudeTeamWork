@@ -14,11 +14,20 @@ import {
   chooseForTask,
   harder,
   leanArgs,
+  modeArgs,
   modelArgs,
   PLANNER,
   VERIFIER,
   withEffort,
 } from "./economy";
+import {
+  AGY_ENV,
+  geminiArgs,
+  geminiProblem,
+  GeminiTurnReader,
+  getGeminiInfo,
+  locateAgyBinary,
+} from "./gemini";
 import {
   INSTALL_COMMANDS,
   isWindows,
@@ -31,6 +40,8 @@ import { extractNotes, SharedContext, type NewNote } from "./shared-context";
 import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
+  availableToolsForMode,
+  type AgentTurnOutput,
   type ChatAttachment,
   type EffortSetting,
   type PermissionMode,
@@ -50,6 +61,7 @@ export interface PlannedWorkerSpec {
   ownedFiles: string[];
   instructions: string;
   difficulty: TaskDifficulty;
+  agent: "claude" | "gemini";
 }
 
 export interface ParsedLeadPlan {
@@ -100,6 +112,12 @@ const ECONOMY_PLANNING_RULES = [
   `- Every worker has a fixed cost. Use one worker when the work is small or cannot really run in parallel.`,
   `- Rate each task's difficulty. It decides the model: "simple" for mechanical, fully specified edits; "normal" for ordinary coding; "hard" only for subtle logic, architecture or tricky bugs.`,
   `- Put what you learned into the instructions (paths, function names, decisions), so that workers do not explore the project again.`,
+];
+
+const GEMINI_PLANNING_RULES = [
+  `Each worker runs on Claude or on Gemini, which you set in "agent":`,
+  `- Use "gemini" for self-contained tasks with clear, complete instructions, and "claude" for the rest.`,
+  `- If the user asks for a certain split between them, follow it.`,
 ];
 
 /** How agents write what they learned; read by extractNotes. */
@@ -192,7 +210,8 @@ function extractJsonSubstring(text: string): unknown | null {
  */
 export function parseLeadPlan(
   rawText: string,
-  goal: string
+  goal: string,
+  geminiReady = false
 ): ParsedLeadPlan {
   const parsed = extractJsonSubstring(rawText);
   const usedNames = new Set<string>();
@@ -271,6 +290,7 @@ export function parseLeadPlan(
       ownedFiles,
       instructions,
       difficulty: w.difficulty === "simple" || w.difficulty === "hard" ? w.difficulty : "normal",
+      agent: geminiReady && w.agent === "gemini" ? "gemini" : "claude",
     });
   }
 
@@ -282,6 +302,7 @@ export function parseLeadPlan(
         taskTitle: "Core implementation & logic",
         ownedFiles: [],
         difficulty: "normal",
+        agent: "claude",
         instructions: `Execute the primary implementation slice for goal: ${goal}\n\nLead context:\n${rawText.slice(0, 1500)}`,
       },
       {
@@ -289,6 +310,7 @@ export function parseLeadPlan(
         taskTitle: "Edge cases, integration & polish",
         ownedFiles: [],
         difficulty: "normal",
+        agent: "claude",
         instructions: `Inspect and complete supporting integration, edge cases, and documentation/tests for goal: ${goal}\n\nLead context:\n${rawText.slice(0, 1500)}`,
       }
     );
@@ -323,6 +345,8 @@ export interface TeamDefaults {
   leadModel: string;
   workerModel: string;
   verifierModel: string;
+  /** Lets the lead give tasks to Gemini workers; empty or absent means Claude only. */
+  geminiWorkerModel?: string;
   parallelWorkers: number;
   permissionMode: PermissionMode;
   effort?: EffortSetting;
@@ -379,6 +403,8 @@ interface MemberTurnOptions {
   member: TeamMember;
   prompt: string;
   allowedTools: string;
+  /** Set for workers only: the lead and the verifier always have the same tools. */
+  permissionMode?: PermissionMode;
   binaryPath: string;
   configuredApiKey?: string;
   resumeSession?: boolean;
@@ -395,6 +421,24 @@ interface MemberTurnResult {
   error?: string;
   /** The user stopped this turn, so it is not a failure. */
   stopped?: boolean;
+}
+
+/** One process of a CLI and how to read it. */
+interface CliTurn {
+  name: string;
+  binaryPath: string;
+  args: string[];
+  env: Record<string, string | undefined>;
+  onEvent(evt: Record<string, unknown>): void;
+  /** Returns true to end the process. */
+  onStderr?(text: string): boolean;
+  /** Why the turn failed, when the CLI needs more than its exit code to tell. */
+  failure?(code: number | null): string | undefined;
+}
+
+/** What a worker may do in this permission mode. */
+function workerAccess(mode: PermissionMode) {
+  return { allowedTools: allowedToolsForMode(mode), permissionMode: mode };
 }
 
 function newRunState(record: TeamRunRecord): InternalRunState {
@@ -620,7 +664,7 @@ export class TeamworkEngine {
     }
 
     this.saveRuns();
-    void this.orchestrateRun(state, binaryPath, defaults.anthropicApiKey);
+    void this.orchestrateRun(state, binaryPath, defaults);
 
     return { runId, status: record.run.status };
   }
@@ -628,7 +672,7 @@ export class TeamworkEngine {
   private async orchestrateRun(
     state: InternalRunState,
     binaryPath: string,
-    configuredApiKey?: string,
+    { anthropicApiKey: configuredApiKey, geminiWorkerModel }: TeamDefaults,
     /** A new request on a finished run; without it, the run's goal is planned. */
     followUp?: { request: string; previous: Pick<TeamRunSummary, "status" | "error"> }
   ): Promise<void> {
@@ -644,37 +688,46 @@ export class TeamworkEngine {
       // ================= PHASE 1: @lead PLANNING =================
       // Resuming sends the whole old conversation again, so economy mode starts a new one.
       const resumeLead = !(followUp && record.run.economy);
-      const leadPrompt = async () => [
-        `[TEAMWORK_ROLE: @lead]`,
-        `You are @lead, the Team Lead architect for a parallel Claude Code Teamwork swarm.`,
-        `Workspace directory: ${record.run.workspacePath}`,
-        `User Goal: ${goal}`,
-        ...filesSection(record.files),
-        ...(followUp ? followUpContext(record, !resumeLead) : []),
-        ...(await this.contextSection(record, lead, followUp?.request ?? goal)),
-        ``,
-        `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into non-overlapping parallel worker tasks.`,
-        ...TEAM_SIZE_RULES,
-        ...(record.run.economy ? ECONOMY_PLANNING_RULES : []),
-        `CRITICAL RULE: Two workers must NEVER edit the same file. Assign non-overlapping ownedFiles to each worker.`,
-        ``,
-        `Output ONLY a valid JSON object matching this exact schema (no extra commentary needed):`,
-        `{`,
-        `  "summary": "Brief architectural overview of the parallel plan",`,
-        `  "workers": [`,
-        `    {`,
-        `      "name": "worker-1",`,
-        `      "taskTitle": "Short imperative task title",`,
-        `      "ownedFiles": ["relative/path1.ts", "relative/path2.ts"],`,
-        ...(record.run.economy ? [`      "difficulty": "simple | normal | hard",`] : []),
-        `      "instructions": "Detailed self-contained instructions for what this worker owns, must implement, and must not touch."`,
-        `    }`,
-        `  ],`,
-        `  "verificationCriteria": "Concrete checks @verifier should run to confirm correctness",`,
-        `  "sharedContext": [{"file": "relative/path.ts or null", "note": "Fact useful to other agents, with line numbers"}]`,
-        `}`,
-        `"sharedContext" is optional, with at most 8 notes: only facts that took effort to discover and are not already in the instructions.`,
-      ].join("\n");
+      let geminiReady = false;
+      const leadPrompt = async () => {
+        if (geminiWorkerModel) {
+          lead.currentActivity = "Checking the Antigravity CLI...";
+          geminiReady = await this.checkGemini(state, geminiWorkerModel);
+        }
+        return [
+          `[TEAMWORK_ROLE: @lead]`,
+          `You are @lead, the Team Lead architect for a parallel Claude Code Teamwork swarm.`,
+          `Workspace directory: ${record.run.workspacePath}`,
+          `User Goal: ${goal}`,
+          ...filesSection(record.files),
+          ...(followUp ? followUpContext(record, !resumeLead) : []),
+          ...(await this.contextSection(record, lead, followUp?.request ?? goal)),
+          ``,
+          `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into non-overlapping parallel worker tasks.`,
+          ...TEAM_SIZE_RULES,
+          ...(record.run.economy ? ECONOMY_PLANNING_RULES : []),
+          ...(geminiReady ? GEMINI_PLANNING_RULES : []),
+          `CRITICAL RULE: Two workers must NEVER edit the same file. Assign non-overlapping ownedFiles to each worker.`,
+          ``,
+          `Output ONLY a valid JSON object matching this exact schema (no extra commentary needed):`,
+          `{`,
+          `  "summary": "Brief architectural overview of the parallel plan",`,
+          `  "workers": [`,
+          `    {`,
+          `      "name": "worker-1",`,
+          `      "taskTitle": "Short imperative task title",`,
+          `      "ownedFiles": ["relative/path1.ts", "relative/path2.ts"],`,
+          ...(record.run.economy ? [`      "difficulty": "simple | normal | hard",`] : []),
+          ...(geminiReady ? [`      "agent": "claude | gemini",`] : []),
+          `      "instructions": "Detailed self-contained instructions for what this worker owns, must implement, and must not touch."`,
+          `    }`,
+          `  ],`,
+          `  "verificationCriteria": "Concrete checks @verifier should run to confirm correctness",`,
+          `  "sharedContext": [{"file": "relative/path.ts or null", "note": "Fact useful to other agents, with line numbers"}]`,
+          `}`,
+          `"sharedContext" is optional, with at most 8 notes: only facts that took effort to discover and are not already in the instructions.`,
+        ].join("\n");
+      };
 
       const leadOut = await this.runTurnWithInbox({
         state,
@@ -725,7 +778,7 @@ export class TeamworkEngine {
         return;
       }
 
-      const plan = parseLeadPlan(leadOut.assistantText, goal);
+      const plan = parseLeadPlan(leadOut.assistantText, goal, geminiReady);
       this.sharedContext.saveNotes(record.run.workspacePath, lead.name, plan.sharedNotes);
       record.run.verificationCriteria = plan.verificationCriteria;
       lead.status = "done";
@@ -747,9 +800,11 @@ export class TeamworkEngine {
         return {
           name: spec.name,
           role: "worker",
-          ...(record.run.economy
-            ? { ...chooseForTask(spec.difficulty, lead.effort), difficulty: spec.difficulty }
-            : { model: record.run.workerModel, effort: lead.effort }),
+          ...(spec.agent === "gemini" && geminiWorkerModel
+            ? { provider: "gemini" as const, model: geminiWorkerModel }
+            : record.run.economy
+              ? { ...chooseForTask(spec.difficulty, lead.effort), difficulty: spec.difficulty }
+              : { model: record.run.workerModel, effort: lead.effort }),
           status: "waiting",
           taskTitle: spec.taskTitle,
           ownedFiles: spec.ownedFiles,
@@ -794,7 +849,7 @@ export class TeamworkEngine {
       record.run.status = "executing";
       this.saveRuns();
 
-      const workerAllowedTools = allowedToolsForMode(record.run.permissionMode);
+      const access = workerAccess(record.run.permissionMode);
       const queue = [...workerMembers];
       const poolSize = Math.min(parallelLimit(record.run.parallelWorkers), queue.length);
 
@@ -837,7 +892,7 @@ export class TeamworkEngine {
             state,
             member: worker,
             prompt: workerPrompt,
-            allowedTools: workerAllowedTools,
+            ...access,
             binaryPath,
             configuredApiKey,
           });
@@ -884,7 +939,7 @@ export class TeamworkEngine {
         state,
         workerMembers,
         verifier,
-        workerAllowedTools,
+        access,
         goal,
         binaryPath,
         configuredApiKey
@@ -1027,7 +1082,7 @@ export class TeamworkEngine {
     state: InternalRunState,
     workerMembers: TeamMember[],
     verifier: TeamMember,
-    workerAllowedTools: string,
+    access: ReturnType<typeof workerAccess>,
     goal: string,
     binaryPath: string,
     configuredApiKey?: string
@@ -1152,7 +1207,8 @@ export class TeamworkEngine {
 
         const targetWorker = fixDirective.worker;
         if (!state.stoppedMembers.has(targetWorker.name) && !state.cancelled) {
-          if (record.run.economy) {
+          // Gemini workers have one model
+          if (record.run.economy && targetWorker.provider !== "gemini") {
             targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
             Object.assign(targetWorker, chooseForTask(targetWorker.difficulty, targetWorker.effort));
           }
@@ -1168,7 +1224,7 @@ export class TeamworkEngine {
             state,
             member: targetWorker,
             prompt: fixPrompt,
-            allowedTools: workerAllowedTools,
+            ...access,
             binaryPath,
             configuredApiKey,
             resumeSession: true,
@@ -1227,86 +1283,103 @@ export class TeamworkEngine {
     }
   }
 
+  /** Asks the Antigravity CLI if Gemini can work now; if not, the board says why. */
+  private async checkGemini(state: InternalRunState, model: string): Promise<boolean> {
+    const problem = geminiProblem(await getGeminiInfo(), model);
+    if (problem && !state.cancelled) {
+      this.postBoard(
+        state,
+        "lead",
+        "all",
+        "progress",
+        `@all Gemini workers are not available, so the team uses Claude only. ${problem}`
+      );
+    }
+    return !problem;
+  }
+
   private runMemberTurn(opts: MemberTurnOptions): Promise<MemberTurnResult> {
+    return opts.member.provider === "gemini" ? this.runGeminiTurn(opts) : this.runClaudeTurn(opts);
+  }
+
+  private async runGeminiTurn(opts: MemberTurnOptions): Promise<MemberTurnResult> {
+    const { state, member, prompt, permissionMode = "plan", resumeSession = true } = opts;
+    const { record } = state;
+    const binaryPath = locateAgyBinary();
+    if (!binaryPath) {
+      return {
+        ok: false,
+        assistantText: "",
+        error: "The Antigravity CLI (agy) was not found, so this Gemini worker cannot run.",
+      };
+    }
+    return this.runCliTurn(state, member, (out) => {
+      const reader = new GeminiTurnReader(out);
+      return {
+        name: "Antigravity CLI",
+        binaryPath,
+        args: geminiArgs({
+          prompt,
+          model: member.model,
+          mode: permissionMode,
+          conversationId: resumeSession ? member.claudeSessionId : null,
+          addDir: record.files?.length ? path.join(this.attachmentsDir, record.run.id) : undefined,
+        }),
+        env: AGY_ENV,
+        onEvent: (evt) => reader.onEvent(evt),
+        onStderr: (text) => reader.onStderr(text),
+        failure: (code) => reader.failure(code),
+      };
+    });
+  }
+
+  private runClaudeTurn(opts: MemberTurnOptions): Promise<MemberTurnResult> {
     const {
       state,
       member,
       prompt,
       allowedTools,
+      permissionMode,
       binaryPath,
       configuredApiKey,
       resumeSession = true,
     } = opts;
     const { record } = state;
 
-    return new Promise((resolve) => {
-      member.status = "working";
-      member.currentActivity = "Starting Claude CLI...";
+    const args: string[] = [
+      "-p",
+      prompt,
+      "--output-format",
+      "stream-json",
+      "--verbose",
+    ];
+    // --add-dir takes several values, so a flag must follow it
+    if (record.files?.length) {
+      args.push("--add-dir", path.join(this.attachmentsDir, record.run.id));
+    }
+    args.push("--allowedTools", allowedTools);
 
-      const args: string[] = [
-        "-p",
-        prompt,
-        "--output-format",
-        "stream-json",
-        "--verbose",
-      ];
-      // --add-dir takes several values, so a flag must follow it
-      if (record.files?.length) {
-        args.push("--add-dir", path.join(this.attachmentsDir, record.run.id));
-      }
-      args.push("--allowedTools", allowedTools);
+    if (resumeSession && member.claudeSessionId) {
+      args.push("--resume", member.claudeSessionId);
+    }
+    args.push(...modelArgs(member), ...modeArgs(permissionMode));
+    if (record.run.economy) {
+      args.push(...leanArgs(permissionMode ? availableToolsForMode(permissionMode) : allowedTools));
+    }
 
-      if (resumeSession && member.claudeSessionId) {
-        args.push("--resume", member.claudeSessionId);
-      }
-      args.push(...modelArgs(member));
-      if (record.run.economy) args.push(...leanArgs(allowedTools));
+    const extraEnv: Record<string, string | undefined> = {};
+    if (record.run.useNativeAgentTeams) {
+      extraEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "1";
+    }
+    if (configuredApiKey && configuredApiKey.trim()) {
+      extraEnv.ANTHROPIC_API_KEY = configuredApiKey.trim();
+    }
 
-      const extraEnv: Record<string, string | undefined> = {};
-      if (record.run.useNativeAgentTeams) {
-        extraEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "1";
-      }
-      if (configuredApiKey && configuredApiKey.trim()) {
-        extraEnv.ANTHROPIC_API_KEY = configuredApiKey.trim();
-      }
-
-      let child: ChildProcess;
-      try {
-        child = spawnClaudeProcess(args, {
-          cwd: record.run.workspacePath,
-          env: extraEnv,
-          binaryPath,
-        });
-      } catch (err) {
-        const msg = err instanceof Error ? err.message : String(err);
-        resolve({ ok: false, assistantText: "", error: msg });
-        return;
-      }
-
-      state.activeProcs.set(member.name, child);
-
-      const textChunks: string[] = [];
-      let liveDeltaBuf = "";
-      let stderrBuf = "";
-      const plainLines: string[] = [];
-      let resultError: string | undefined;
-
-      const appendOutputLog = (snippet: string) => {
-        const next = ((member.outputText || "") + snippet).slice(-24000);
-        member.outputText = next;
-      };
-
-      const recordTool = (toolName: string, input: Record<string, unknown>) => {
-        const label = summarizeToolCall(toolName, input);
-        member.recentTools = [...member.recentTools.slice(-11), label];
-        member.currentActivity = label;
-        appendOutputLog(`\n▶ [${label}]\n`);
-      };
-
+    return this.runCliTurn(state, member, (out, hasText) => {
       const handleBlock = (blk: Record<string, unknown>) => {
         const bType = typeof blk.type === "string" ? blk.type : "";
         if (bType === "thinking") {
-          member.currentActivity = "Thinking...";
+          out.setActivity("Thinking...");
           return;
         }
         if (bType === "tool_use") {
@@ -1320,36 +1393,27 @@ export class TeamworkEngine {
             blk.input && typeof blk.input === "object"
               ? (blk.input as Record<string, unknown>)
               : {};
-          recordTool(name, input);
+          out.addTool(summarizeToolCall(name, input));
           return;
         }
         if (bType === "text" && typeof blk.text === "string" && blk.text) {
-          liveDeltaBuf = "";
-          textChunks.push(blk.text);
-          member.currentActivity = "Writing response...";
-          appendOutputLog(`${blk.text}\n`);
+          out.live = "";
+          out.addText(blk.text);
+          out.setActivity("Writing response...");
         }
       };
 
       const meter = new UsageMeter(args.includes("--resume"));
-      const usageBefore = member.usage;
-      const costBefore = member.costUsd ?? 0;
 
-      const handleEvent = (evt: Record<string, unknown>) => {
-        // A stopped agent may still print a few lines after its next turn began.
-        if (state.activeProcs.get(member.name) === child) {
-          meter.observe(evt);
-          member.usage = addUsage(usageBefore, meter.tokens);
-          member.costUsd = costBefore + meter.costUsd;
-          if (evt.subtype === "init" && typeof evt.model === "string") {
-            member.activeModel = evt.model;
-          }
-        }
+      const onEvent = (evt: Record<string, unknown>) => {
+        meter.observe(evt);
+        out.setUsage(meter.tokens, meter.costUsd);
+        if (evt.subtype === "init" && typeof evt.model === "string") out.setModel(evt.model);
 
         if (typeof evt.session_id === "string" && evt.session_id.trim()) {
-          member.claudeSessionId = evt.session_id.trim();
+          out.setConversation(evt.session_id.trim());
         } else if (typeof evt.sessionId === "string" && evt.sessionId.trim()) {
-          member.claudeSessionId = evt.sessionId.trim();
+          out.setConversation(evt.sessionId.trim());
         }
 
         const type = typeof evt.type === "string" ? evt.type : "";
@@ -1363,10 +1427,10 @@ export class TeamworkEngine {
               ? (inner.delta as Record<string, unknown>)
               : null;
           if (delta?.type === "text_delta" && typeof delta.text === "string") {
-            liveDeltaBuf += delta.text;
-            member.currentActivity = "Streaming output...";
+            out.live += delta.text;
+            out.setActivity("Streaming output...");
           } else if (delta?.type === "thinking_delta") {
-            member.currentActivity = "Thinking...";
+            out.setActivity("Thinking...");
           }
           return;
         }
@@ -1399,7 +1463,7 @@ export class TeamworkEngine {
         }
 
         if (type === "error") {
-          resultError =
+          out.error =
             typeof evt.error === "string"
               ? evt.error
               : typeof evt.message === "string"
@@ -1415,17 +1479,86 @@ export class TeamworkEngine {
           );
           const resTxt = typeof evt.result === "string" ? evt.result : "";
           if (isErr) {
-            resultError =
+            out.error =
               resTxt ||
               (typeof evt.error === "string"
                 ? evt.error
                 : `Claude execution failed (${String(evt.subtype ?? "unknown")})`);
-          } else if (resTxt && textChunks.length === 0) {
-            textChunks.push(resTxt);
-            appendOutputLog(`${resTxt}\n`);
+          } else if (resTxt && !hasText()) {
+            out.addText(resTxt);
           }
         }
       };
+
+      return { name: "Claude CLI", binaryPath, args, env: extraEnv, onEvent };
+    });
+  }
+
+  /** Runs one process for a member and collects what it reports. */
+  private runCliTurn(
+    state: InternalRunState,
+    member: TeamMember,
+    /** `hasText` tells whether the member has written any complete text. */
+    prepare: (out: AgentTurnOutput, hasText: () => boolean) => CliTurn
+  ): Promise<MemberTurnResult> {
+    return new Promise((resolve) => {
+      const textChunks: string[] = [];
+      let stderrBuf = "";
+      const plainLines: string[] = [];
+      const usageBefore = member.usage;
+      const costBefore = member.costUsd ?? 0;
+      let child: ChildProcess;
+      // A stopped agent may still print a few lines after its next turn began.
+      const isCurrent = () => state.activeProcs.get(member.name) === child;
+
+      const appendOutputLog = (snippet: string) => {
+        member.outputText = ((member.outputText || "") + snippet).slice(-24000);
+      };
+
+      const out: AgentTurnOutput = {
+        live: "",
+        log: appendOutputLog,
+        addText: (text, shown = false) => {
+          textChunks.push(text);
+          appendOutputLog(shown ? "\n" : `${text}\n`);
+        },
+        addTool: (label) => {
+          member.recentTools = [...member.recentTools.slice(-11), label];
+          member.currentActivity = label;
+          appendOutputLog(`\n▶ [${label}]\n`);
+        },
+        setActivity: (text) => {
+          member.currentActivity = text;
+        },
+        setConversation: (id) => {
+          member.claudeSessionId = id;
+        },
+        setModel: (id) => {
+          if (isCurrent()) member.activeModel = id;
+        },
+        setUsage: (usage, costUsd) => {
+          if (!isCurrent()) return;
+          member.usage = addUsage(usageBefore, usage);
+          member.costUsd = costBefore + costUsd;
+        },
+      };
+
+      const cli = prepare(out, () => textChunks.length > 0);
+      member.status = "working";
+      member.currentActivity = `Starting ${cli.name}...`;
+      try {
+        child = spawnClaudeProcess(cli.args, {
+          cwd: state.record.run.workspacePath,
+          env: cli.env,
+          binaryPath: cli.binaryPath,
+        });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        resolve({ ok: false, assistantText: "", error: msg });
+        return;
+      }
+
+      state.activeProcs.set(member.name, child);
 
       if (child.stdout) {
         const rl = readline.createInterface({
@@ -1438,7 +1571,7 @@ export class TeamworkEngine {
           if (trimmed.startsWith("{")) {
             try {
               const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-              handleEvent(parsed);
+              cli.onEvent(parsed);
               return;
             } catch {
               // treat as plain stdout
@@ -1449,15 +1582,15 @@ export class TeamworkEngine {
       }
 
       child.stderr?.on("data", (chunk: Buffer | string) => {
-        if (stderrBuf.length < 32768) {
-          stderrBuf += chunk.toString();
-        }
+        const text = chunk.toString();
+        if (stderrBuf.length < 32768) stderrBuf += text;
+        if (cli.onStderr?.(text)) killProcessTree(child);
       });
 
       // stopRun() removes the process from activeProcs before killing it, and a new
       // turn may already have taken the slot, so only release our own entry.
       const releaseSlot = (): boolean => {
-        const owned = state.activeProcs.get(member.name) === child;
+        const owned = isCurrent();
         if (owned) state.activeProcs.delete(member.name);
         return owned;
       };
@@ -1469,9 +1602,9 @@ export class TeamworkEngine {
 
       child.once("close", (code) => {
         const stopped = !releaseSlot();
-        if (liveDeltaBuf && textChunks.length === 0) {
-          textChunks.push(liveDeltaBuf);
-          appendOutputLog(`${liveDeltaBuf}\n`);
+        if (out.live && textChunks.length === 0) {
+          textChunks.push(out.live);
+          appendOutputLog(`${out.live}\n`);
         }
         if (textChunks.length === 0 && plainLines.length > 0) {
           const joined = plainLines.join("\n").trim();
@@ -1487,11 +1620,13 @@ export class TeamworkEngine {
           return;
         }
 
-        if (resultError || code !== 0) {
-          const errMsg =
-            resultError ||
-            stderrBuf.trim() ||
-            `Claude CLI exited with code ${code ?? "unknown"}`;
+        const errMsg = cli.failure
+          ? cli.failure(code)
+          : out.error ||
+            (code !== 0
+              ? stderrBuf.trim() || `${cli.name} exited with code ${code ?? "unknown"}`
+              : undefined);
+        if (errMsg) {
           appendOutputLog(`\n[Error] ${errMsg}\n`);
           resolve({ ok: false, assistantText: fullText, error: errMsg });
           return;
@@ -1688,12 +1823,12 @@ export class TeamworkEngine {
         continue;
       }
 
-      const allowedTools =
+      const access =
         member.role === "lead"
-          ? "Read,Glob,Grep"
+          ? { allowedTools: "Read,Glob,Grep" }
           : member.role === "verifier"
-            ? "Read,Glob,Grep,Bash"
-            : allowedToolsForMode(state.record.run.permissionMode);
+            ? { allowedTools: "Read,Glob,Grep,Bash" }
+            : workerAccess(state.record.run.permissionMode);
 
       const followUpPrompt = [
         `[TEAMWORK_ROLE: @${member.name}]`,
@@ -1717,7 +1852,7 @@ export class TeamworkEngine {
         state,
         member,
         prompt: followUpPrompt,
-        allowedTools,
+        ...access,
         binaryPath,
         configuredApiKey,
         resumeSession: true,
@@ -1809,7 +1944,7 @@ export class TeamworkEngine {
     const metas = prepared.map((a) => a.meta);
     this.postBoard(state, "user", "team", "brief", `@team ${request}`, metas);
     this.saveRuns();
-    void this.orchestrateRun(state, binaryPath, defaults.anthropicApiKey, {
+    void this.orchestrateRun(state, binaryPath, defaults, {
       request: [request, ...filesSection(newFiles)].join("\n"),
       previous,
     });

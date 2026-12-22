@@ -3,7 +3,7 @@
    Renders @lead -> parallel @worker-* nodes -> @verifier with animated edges.
    ========================================================================== */
 
-import { agentModelName, effortName } from "./model-name";
+import { agentModelName, memberEffortName } from "./model-name";
 import type { ClaudeModelInfo, TeamMember } from "./types";
 import { describeUsage, formatTokens, totalTokens, usageTooltip } from "./usage-view";
 
@@ -379,10 +379,10 @@ function drawMemberNode(
   };
 
   // Placeholders have no model, effort or tokens yet
-  const effort = effortName(member.effort);
+  const effort = memberEffortName(member);
   const modelLine = isPlaceholder
     ? ""
-    : [truncate(model, showTask ? 15 : 12), compact && effort === "Default effort" ? "Default" : effort]
+    : [truncate(model, effort ? (showTask ? 15 : 12) : showTask ? 28 : 22), compact && effort === "Default effort" ? "Default" : effort]
         .filter(Boolean)
         .join(" · ");
 
@@ -458,7 +458,7 @@ function memberTooltip(member: TeamMember, models: ClaudeModelInfo[]): string {
     `@${stripAt(member.name)}`,
     statusLabel(member),
     agentModelName(member, models),
-    effortName(member.effort),
+    memberEffortName(member),
   ];
   const lines = [head.filter(Boolean).join(" · "), member.taskTitle];
   const spent = describeUsage(member.usage, member.costUsd);

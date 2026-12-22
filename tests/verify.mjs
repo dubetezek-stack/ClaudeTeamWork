@@ -6,7 +6,7 @@
  * 1. Plugin manifest / config validation
  * 2. Cross-platform Windows (`win32`) portability & `release/claude-teamwork/` check
  * 3. Standalone bundle check (`dist/server.cjs` running in `os.tmpdir()` with ZERO `node_modules`)
- * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 17 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
+ * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 18 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
  * 5. Dynamic Model Discovery check (evergreen aliases, versioned models, custom future model add/remove, mock CLI binary model extraction)
  * 6. End-to-End Single-Agent Chat (`--resume`, thinking, Edit tool diff) & Multi-Agent Teamwork Engine (`@lead` -> parallel workers -> `@verifier`)
  *    and past conversations (`app_history_list` -> `app_history_open` -> `app_chat_poll`) from a temp CLAUDE_CONFIG_DIR
@@ -53,6 +53,7 @@ const REQUIRED_APP_TOOLS = [
   "app_history_open",
   "app_list_files",
   "app_voice",
+  "app_gemini",
 ];
 
 const EVERGREEN_ALIASES = ["default", "sonnet", "opus", "haiku", "opusplan"];
@@ -1387,7 +1388,7 @@ async function verifyStandaloneMcpAndE2E() {
     }
     recordPass(
       "MCP tools/list metadata",
-      "open_claude_teamwork (aux_pane + global) and all 17 app_* tools (visibility: ['app']) verified"
+      "open_claude_teamwork (aux_pane + global) and all 18 app_* tools (visibility: ['app']) verified"
     );
 
     for (const action of ["get", "clear"]) {
@@ -1408,6 +1409,26 @@ async function verifyStandaloneMcpAndE2E() {
       "app_voice poll",
       `Expected state "idle", got ${JSON.stringify(voice.data)}`
     );
+
+    // With a fake Claude and no fake agy, the real Google account must stay out of reach
+    const gemini = await client.callTool("app_gemini", { refresh: true });
+    assert(
+      gemini.data?.installed === false && /agy login/.test(gemini.data?.error ?? ""),
+      "@backend",
+      "app_gemini",
+      `Expected "not installed" with a hint, got ${JSON.stringify(gemini.data)}`
+    );
+
+    for (const [geminiWorkerModel, permissionMode] of [["gemini-4-neon-high", "auto"], ["", "edit"]]) {
+      const saved = await client.callTool("app_save_config", { geminiWorkerModel, permissionMode });
+      assert(
+        saved.data?.config?.geminiWorkerModel === geminiWorkerModel &&
+          saved.data?.config?.permissionMode === permissionMode,
+        "@backend",
+        "app_save_config geminiWorkerModel",
+        `Unexpected config: ${JSON.stringify(saved.data?.config)}`
+      );
+    }
 
     // Entrypoint empty-args launch check
     const openCall = await client.callTool("open_claude_teamwork", {});

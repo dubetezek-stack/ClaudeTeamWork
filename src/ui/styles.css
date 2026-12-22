@@ -169,7 +169,9 @@ button {
   border-bottom: 1px solid var(--cc-border-primary);
   background: var(--cc-bg-secondary);
   flex-shrink: 0;
-  z-index: 20;
+  position: relative;
+  /* Above the panels of the views, which the quota panel drops over */
+  z-index: 45;
 }
 
 .cc-header-top {
@@ -642,6 +644,10 @@ html[data-host="vscode"] .cc-brand {
 }
 .cc-perm-pill.is-active[data-perm="edit"] {
   color: var(--cc-accent);
+}
+.cc-perm-pill.is-active[data-perm="auto"] {
+  color: var(--cc-purple);
+  box-shadow: inset 0 0 0 1px var(--cc-purple);
 }
 .cc-perm-pill.is-active[data-perm="full"] {
   color: var(--cc-warning);
@@ -1417,6 +1423,10 @@ html[data-host="vscode"] .cc-brand {
   color: var(--cc-accent);
   border-color: var(--cc-accent-border);
 }
+.cc-mode-cycle[data-perm="auto"] {
+  color: var(--cc-purple);
+  border-color: var(--cc-purple);
+}
 .cc-mode-cycle[data-perm="full"] {
   color: var(--cc-warning);
   border-color: var(--cc-warning-border);
@@ -2000,6 +2010,23 @@ html[data-host="vscode"] .cc-brand {
   color: var(--cc-text-tertiary);
 }
 
+.cc-gemini-field {
+  margin-bottom: 8px;
+}
+
+.cc-gemini-field .cc-team-options-hint {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.cc-gemini-error {
+  color: var(--cc-danger);
+}
+
+.cc-gemini-error[hidden] {
+  display: none;
+}
+
 .cc-team-options-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -2265,23 +2292,117 @@ html[data-host="vscode"] .cc-brand {
   color: var(--cc-text-tertiary);
 }
 
-.cc-plan-pill {
+.cc-quota-btn {
   flex-shrink: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 2px 7px;
   font-size: 11px;
-  white-space: nowrap;
+  background: transparent;
   color: var(--cc-text-secondary);
   border: 1px solid var(--cc-border-primary);
   border-radius: var(--cc-radius-sm);
 }
 
-.cc-plan-pill.is-high {
+.cc-quota-btn:hover,
+.cc-quota-btn[aria-expanded="true"] {
+  border-color: var(--cc-accent);
+  color: var(--cc-text-primary);
+}
+
+.cc-quota-btn.is-low {
   color: var(--cc-danger);
   border-color: var(--cc-danger);
 }
 
-.cc-plan-pill.is-hidden {
+/* Anchored to the header, so it fits a narrow panel */
+.cc-quota-panel {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 8px;
+  width: calc(100% - 16px);
+  max-width: 340px;
+  max-height: calc(100vh - 110px);
+  overflow-y: auto;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  background: var(--cc-bg-secondary);
+  border: 1px solid var(--cc-border-primary);
+  border-radius: var(--cc-radius-md);
+  box-shadow: var(--cc-shadow-pop);
+  z-index: 60;
+}
+
+.cc-quota-panel[hidden] {
   display: none;
+}
+
+.cc-quota-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cc-quota-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cc-quota-title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.cc-quota-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.cc-quota-line {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 11.5px;
+}
+
+.cc-quota-bar {
+  height: 6px;
+  overflow: hidden;
+  background: var(--cc-bg-tertiary);
+  border: 1px solid var(--cc-border-primary);
+  border-radius: 99px;
+}
+
+.cc-quota-fill {
+  height: 100%;
+  background: var(--cc-success);
+}
+
+.cc-quota-row.is-low .cc-quota-fill {
+  background: var(--cc-danger);
+}
+
+.cc-quota-row.is-low .cc-quota-value {
+  color: var(--cc-danger);
+}
+
+.cc-quota-note {
+  margin: 0;
+  font-size: 11px;
+  color: var(--cc-text-tertiary);
+  overflow-wrap: anywhere;
+}
+
+.cc-quota-note.is-error {
+  color: var(--cc-danger);
 }
 
 .cc-model-trigger-effort {
@@ -2298,20 +2419,6 @@ html[data-host="vscode"] .cc-brand {
   font-family: var(--cc-font-mono);
   color: var(--cc-text-tertiary);
   white-space: nowrap;
-}
-
-/* Home and Settings still show it */
-@media (max-width: 699px) {
-  .cc-header-top .cc-app-version {
-    display: none;
-  }
-}
-
-/* Without the brand, the editor's top bar has room for it for longer */
-@media (min-width: 520px) and (max-width: 699px) {
-  html[data-host="vscode"] .cc-header-top .cc-app-version {
-    display: inline;
-  }
 }
 
 .cc-context-btn svg {

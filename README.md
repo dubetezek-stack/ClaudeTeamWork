@@ -20,7 +20,7 @@ Both share the same engine and interface. The extension keeps sessions and runs 
 ## Key Features
 
 1. **Claude Code Panel (Single-Agent Mode)**
-   - Streaming extended-thinking blocks, structured tool cards (`Read`, `Edit` with unified red/green diffs, `Write`, `Bash`, `Glob`, `Grep`), clickable workspace file links that open directly in Antigravity's side pane, permission modes (`Plan`, `Edit`, `Full`), and multi-turn `--resume` session continuity.
+   - Streaming extended-thinking blocks, structured tool cards (`Read`, `Edit` with unified red/green diffs, `Write`, `Bash`, `Glob`, `Grep`), clickable workspace file links that open directly in Antigravity's side pane, permission modes (`Plan`, `Edit`, `Auto`, `Full`), and multi-turn `--resume` session continuity.
 2. **Teamwork Mode (Parallel Multi-Agent Claude Swarm)**
    - **`@lead` Planner** inspects your workspace and decides how many workers it needs, up to 50, and gives each one files that no other touches (`ownedFiles`, task briefs, and verification criteria).
    - **Parallel `@worker-*` Agents** execute concurrently via your local `claude` CLI while the conversation shows what each one is doing.
@@ -111,7 +111,7 @@ Once installed, Antigravity discovers `~/.gemini/config/plugins/claude-teamwork/
 
 The plugin opens on a **Home** page with your past chats and team runs, including the agents of each team. In the editor extension, that list is the side bar: **+** or a click on a session opens the full panel in a tab.
 
-The version that is running appears on **Home**, in the top bar and in **Settings**.
+The version that is running appears on **Home** (the side bar list in the editor extension) and in **Settings**.
 
 To update Claude Code, click the version pill at the top to open the setup window and start the update there. It runs `claude update`, only when you ask.
 
@@ -131,7 +131,7 @@ The same in the **Code** and **Teamwork** tabs. In Teamwork, attached files are 
 - **Attachments**: paste, drop, or attach images, PDFs, and text files. You can also send an image without any text.
 - **`@`** searches the files of the project and adds one to the message.
 - **`/`** opens the list of commands.
-- **`Shift+Tab`** changes the permission mode (`Plan`, `Edit`, `Full`).
+- **`Shift+Tab`** changes the permission mode (`Plan`, `Edit`, `Auto`, `Full`).
 - **Microphone** dictates the message (see Voice below).
 
 | Attachment | Limit |
@@ -148,9 +148,12 @@ The same in the **Code** and **Teamwork** tabs. In Teamwork, attached files are 
 |---|---|
 | Plan | Reads the project and proposes, without changing files |
 | Edit | Changes files, but runs no commands |
+| Auto | Changes files, and Claude decides which commands are safe to run. The others are blocked |
 | Full | Changes files and also runs terminal commands without asking |
 
 In **Teamwork**, `@verifier` can run commands for its checks in every mode.
+
+**Auto** needs a Claude plan and a model that support it. Without them, choose **Edit** or **Full**.
 
 ### Voice
 
@@ -163,10 +166,23 @@ The microphone button in the input box writes what you say (macOS only for now).
 Click the model name to open the menu.
 
 - **Effort** sets how much Claude thinks, from Low to Max. Higher effort spends more tokens.
-- **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort; with **Default** it is automatic. Picking a model by hand turns the mode off.
+- **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit, Auto and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort; with **Default** it is automatic. Picking a model by hand turns the mode off.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
-- **Plan limits** (`5h` and `7d`) appear at the top after the first message and show how much of your plan is used.
+- **Quota panel**: click **Quota** at the top to see how much is left of your Claude plan (5-hour and weekly limits) and of your Gemini quota, and when each resets. The Claude numbers come with each answer and are kept after a restart; the panel shows when they were read.
+
+---
+
+## Gemini workers
+
+In **Teamwork**, the lead can also give tasks to Gemini, next to the Claude workers. This is off until you choose a model in **Gemini workers**, under **Team options**.
+
+- It needs the Antigravity CLI. Run `agy login` once in a terminal to sign in with your Google account.
+- It uses the Antigravity quota of that account. The extension never reads your Google password or tokens; `agy` handles the sign-in.
+- Only workers can be Gemini. The lead and the verifier are always Claude.
+- The lead picks Gemini for self-contained tasks. You can also ask for a split in the goal, such as "use Gemini for the texts".
+- The permission mode applies to Gemini too, together with the permission rules you saved in Antigravity. If `agy` cannot work in that mode, the worker stops with an error.
+- If Gemini is not available, the team works with Claude only and says why.
 
 ---
 

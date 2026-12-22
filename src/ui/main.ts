@@ -7,7 +7,7 @@ import { formatBytes, type OutgoingAttachment } from "./attachments";
 import { bridge, copyTextSafe } from "./bridge";
 import { Composer, type VoiceAction, type VoiceStatus } from "./composer";
 import { classifyMemberStatus, renderPipelineGraph, updateGraphUsage } from "./graph";
-import { APP_VERSION, APP_VERSION_LABEL, APP_VERSION_TOOLTIP } from "./app-version";
+import { APP_VERSION } from "./app-version";
 import { ContextView, createContextIcon } from "./context-view";
 import { HistoryPanel, type NativeHistoryEntry } from "./history-panel";
 import type { OpenTarget } from "../shared/webview-protocol";
@@ -25,6 +25,7 @@ import {
   normalizeChatItem,
   normalizeCli,
   normalizeConfig,
+  normalizeGeminiStatus,
   normalizeModel,
   normalizePermissionMode,
   normalizeSessionSummary,
@@ -36,6 +37,7 @@ import {
   type ChatSessionSummary,
   type ChatStreamItem,
   type ClaudeModelInfo,
+  type GeminiStatus,
   type PermissionMode,
   type SaveConfigPayload,
   type TeamBoardPost,
@@ -43,7 +45,8 @@ import {
   type TeamRunSummary,
   normalizePlanLimits,
 } from "./types";
-import { agentModelName } from "./model-name";
+import { agentModelName, shortModelName } from "./model-name";
+import { QuotaView } from "./quota-view";
 import { AgentPanel, TeamConversation, teamSpending } from "./team-view";
 import { describePlan, describeUsage, usageTooltip } from "./usage-view";
 
@@ -112,6 +115,12 @@ const PERMISSION_MODES: Array<{
     tip: "Reads and changes files. Runs no terminal commands.",
   },
   {
+    mode: "auto",
+    label: "Auto",
+    shortLabel: "Auto",
+    tip: "Changes files and runs commands it judges low-risk. Blocks the rest without asking.",
+  },
+  {
     mode: "full",
     label: "Full Agent (Edit + Bash)",
     shortLabel: "Full",
@@ -148,6 +157,7 @@ class ClaudeTeamworkUI {
       leadModel: "",
       workerModel: "",
       verifierModel: "",
+      geminiWorkerModel: "",
       permissionMode: "edit",
       effort: "default",
       economy: false,
@@ -234,7 +244,14 @@ class ClaudeTeamworkUI {
   private effortLabelEl!: HTMLElement;
   private effortSlider!: HTMLInputElement;
   private economyCheckbox!: HTMLInputElement;
-  private planPillEl!: HTMLElement;
+  private quotaBtn!: HTMLButtonElement;
+  private quotaView!: QuotaView;
+  private geminiSelect!: HTMLSelectElement;
+  private geminiErrorEl!: HTMLElement;
+  private geminiStatus: GeminiStatus | null = null;
+  /** Why the last app_gemini call failed. */
+  private geminiFailure = "";
+  private geminiRequest: Promise<GeminiStatus> | null = null;
   private modelListEl!: HTMLElement;
   private customModelQuickInput!: HTMLInputElement;
   private syncModelsBtnTop!: HTMLButtonElement;
@@ -604,11 +621,7 @@ class ClaudeTeamworkUI {
     this.cliPillBtn.type = "button";
     this.cliPillBtn.addEventListener("click", () => this.openSetupModal());
 
-    // Outside the brand, which the editor hides
-    const appVersion = el("span", "cc-app-version", APP_VERSION_LABEL);
-    appVersion.title = APP_VERSION_TOOLTIP;
-
-    headerTop.append(brand, appVersion, modeTabs, this.cliPillBtn);
+    headerTop.append(brand, modeTabs, this.cliPillBtn);
 
     // Sub-header Workspace Path Bar
     const headerSub = el("div", "cc-header-sub");
@@ -630,9 +643,19 @@ class ClaudeTeamworkUI {
     this.wsSaveBtn.addEventListener("click", () => void this.saveWorkspacePath());
 
     wsBar.append(wsLabel, this.wsInput);
-    this.planPillEl = el("span", "cc-plan-pill is-hidden");
-    headerSub.append(wsBar, this.wsSaveBtn, this.planPillEl);
-    header.append(headerTop, headerSub);
+    this.quotaBtn = el("button", "cc-quota-btn", "Quota") as HTMLButtonElement;
+    this.quotaBtn.type = "button";
+    this.quotaView = new QuotaView({
+      button: this.quotaBtn,
+      getPlanLimits: () => this.state.planLimits,
+      loadGemini: (refresh) => this.loadGemini(refresh),
+      onOpen: () => {
+        this.setModelPopoverOpen(false);
+        this.setModeMenuOpen(false);
+      },
+    });
+    headerSub.append(wsBar, this.wsSaveBtn, this.quotaBtn);
+    header.append(headerTop, headerSub, this.quotaView.element);
 
     // 2. Dynamic Model Picker + Permission Bar
     this.controlBarEl = el("div", "cc-control-bar");
@@ -997,6 +1020,25 @@ class ClaudeTeamworkUI {
       field("Workers at the same time", this.parallelSelect)
     );
 
+    this.geminiSelect = el("select", "cc-select") as HTMLSelectElement;
+    this.geminiSelect.addEventListener("change", () => {
+      this.state.config.geminiWorkerModel = this.geminiSelect.value;
+      void this.saveConfigPatch({ geminiWorkerModel: this.geminiSelect.value });
+    });
+    const gemini = el("div", "cc-field cc-gemini-field");
+    this.geminiErrorEl = el("p", "cc-team-options-hint cc-gemini-error");
+    this.geminiErrorEl.setAttribute("role", "status");
+    this.geminiErrorEl.hidden = true;
+    gemini.append(
+      field("Gemini workers", this.geminiSelect),
+      el(
+        "p",
+        "cc-team-options-hint",
+        "The lead can give some tasks to Gemini. Uses your Google account through the Antigravity CLI (agy)."
+      ),
+      this.geminiErrorEl
+    );
+
     const nativeLabel = el("label", "cc-checkbox-label");
     this.nativeTeamsCheckbox = document.createElement("input");
     this.nativeTeamsCheckbox.type = "checkbox";
@@ -1018,14 +1060,74 @@ class ClaudeTeamworkUI {
         "The lead decides how many workers the goal needs. To choose it yourself, write the number in the goal."
       ),
       grid,
+      gemini,
       nativeLabel
     );
     details.addEventListener("toggle", () => {
       // The menu is short: the options take the place of the model list
       this.modelPopover.classList.toggle("shows-team-options", details.open);
+      // Asked only when first needed; a failed request is tried again on the next opening
+      if (details.open && !this.geminiStatus) void this.loadGemini(false).catch(() => {});
     });
     this.teamOptionsEl = details;
     return details;
+  }
+
+  /** Models and quota of the Antigravity CLI, shared by Team options and the quota panel. */
+  private loadGemini(refresh: boolean): Promise<GeminiStatus> {
+    if (!refresh && this.geminiRequest) return this.geminiRequest;
+    this.geminiFailure = "";
+    const request = bridge.callTool("app_gemini", refresh ? { refresh: true } : {}).then((raw) => {
+      const status = normalizeGeminiStatus(raw);
+      if (this.geminiRequest === request) {
+        this.geminiStatus = status;
+        this.geminiRequest = null;
+        this.renderGeminiSelect();
+      }
+      return status;
+    });
+    this.geminiRequest = request;
+    request.catch((err) => {
+      if (this.geminiRequest !== request) return;
+      this.geminiRequest = null;
+      this.geminiFailure = err instanceof Error ? err.message : "Could not reach Gemini.";
+      this.renderGeminiSelect();
+    });
+    this.renderGeminiSelect();
+    return request;
+  }
+
+  private renderGeminiSelect(): void {
+    const select = this.geminiSelect;
+    const value = this.state.config.geminiWorkerModel;
+    const status = this.geminiStatus;
+    const problem =
+      this.geminiFailure ||
+      (status?.error ??
+        (status && !status.installed
+          ? "The Antigravity CLI (agy) was not found."
+          : status && !status.signedIn
+            ? "Sign in to the Antigravity CLI (agy) to use Gemini."
+            : ""));
+    this.geminiErrorEl.textContent = problem;
+    this.geminiErrorEl.hidden = !problem;
+    if (document.activeElement === select) return;
+
+    const options: Array<[string, string]> = [["", "Off"]];
+    for (const m of status?.models ?? []) options.push([m.id, m.label]);
+    // A saved model stays, even when the list does not have it
+    if (value && !options.some(([id]) => id === value)) {
+      options.push([value, shortModelName(value) || value]);
+    }
+    select.replaceChildren(
+      ...options.map(([id, label]) => {
+        const opt = document.createElement("option");
+        opt.value = id;
+        opt.textContent = label;
+        return opt;
+      })
+    );
+    select.value = value;
   }
 
   private buildSettingsView(): HTMLElement {
@@ -1153,7 +1255,7 @@ class ClaudeTeamworkUI {
     };
   }
 
-  /** The three modes with what each may do, opened from the button in the inputs. */
+  /** The permission modes with what each may do, opened from the button in the inputs. */
   private buildModeMenu(): void {
     const menu = el("div", "cc-mode-menu is-hidden");
     menu.setAttribute("role", "menu");
@@ -1287,7 +1389,7 @@ class ClaudeTeamworkUI {
     const economyText =
       this.activeTab === "teamwork"
         ? "Economy mode: chooses the models (Opus plans, each task gets the cheapest that can do it). You can still set the effort."
-        : "Economy mode: chooses the model (Opus in Plan, Sonnet in Edit and Full). You can still set the effort.";
+        : "Economy mode: chooses the model (Opus in Plan, Sonnet in Edit, Auto and Full). You can still set the effort.";
     this.economyTextEl.textContent = economyText;
     for (const select of [
       this.leadModelSelect,
@@ -1322,11 +1424,10 @@ class ClaudeTeamworkUI {
 
   private renderPlanLimits(): void {
     const plan = describePlan(this.state.planLimits);
-    this.planPillEl.classList.toggle("is-hidden", !plan);
-    if (!plan) return;
-    this.planPillEl.textContent = plan.text;
-    this.planPillEl.title = plan.tooltip;
-    this.planPillEl.classList.toggle("is-high", plan.high);
+    this.quotaBtn.textContent = plan.text;
+    this.quotaBtn.title = plan.tooltip;
+    this.quotaBtn.classList.toggle("is-low", plan.low);
+    this.quotaView.renderPlan();
   }
 
   private async addCustomModelFromQuickInput(): Promise<void> {
@@ -1474,6 +1575,7 @@ class ClaudeTeamworkUI {
 
     this.renderPermissionPills();
     this.populateRoleModelSelects();
+    this.renderGeminiSelect();
     this.parallelSelect.value = String(config.parallelWorkers);
     this.nativeTeamsCheckbox.checked = Boolean(config.useNativeAgentTeams);
 
@@ -2157,7 +2259,7 @@ class ClaudeTeamworkUI {
     const p = el(
       "p",
       "",
-      "Powered 100% by your local Claude CLI account. Your normal Antigravity chat stays 100% Gemini."
+      "Chats and teams run on your local Claude CLI account. Gemini workers are optional and use your Google account."
     );
     titles.append(h2, p);
     head.append(icon, titles);
@@ -2830,11 +2932,11 @@ class ClaudeTeamworkUI {
     // 1. Gemini / Claude Separation Reminder Card
     const geminiCard = el("div", "cc-card cc-gemini-callout");
     geminiCard.append(
-      el("h3", "", "100% Claude Here · 100% Gemini in Regular Antigravity Chat"),
+      el("h3", "", "Claude Here · Gemini in Regular Antigravity Chat"),
       el(
         "p",
         "",
-        "Every session and Teamwork Swarm inside this panel runs exclusively on your local Claude CLI account. Your normal Antigravity chat conversation stays 100% Gemini — switch back anytime simply by typing in the standard Antigravity chat pane!"
+        "Chats, the team lead and the verifier use your Claude CLI account. Gemini workers are optional and use your Google account. Your normal Antigravity chat stays Gemini: switch back anytime by typing in the standard Antigravity chat pane."
       )
     );
     wrap.appendChild(geminiCard);
@@ -3154,7 +3256,7 @@ class ClaudeTeamworkUI {
       el(
         "p",
         "",
-        "100% of Claude Code & Teamwork usage runs directly on your own Claude account. Normal Antigravity chat windows remain 100% Gemini with zero interference!"
+        "Chats, the team lead and the verifier use your own Claude account. Gemini workers are optional and use your Google account. Normal Antigravity chat windows stay Gemini, with no interference."
       )
     );
 

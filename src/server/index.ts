@@ -14,6 +14,7 @@ import {
 import { z } from "zod";
 import { ChatSessionManager } from "./chat-runner";
 import { listNativeSessions, loadNativeSession } from "./claude-history";
+import { getGeminiInfo } from "./gemini";
 import { ModelDiscoveryEngine, resolveModelAlias } from "./models";
 import {
   detectClaudeCli,
@@ -23,7 +24,7 @@ import {
   runClaudeQuickCommand,
 } from "./platform";
 import { MAX_PARALLEL_WORKERS, TeamworkEngine } from "./teamwork-engine";
-import { latestPlanLimits } from "./usage";
+import { initPlanLimits, latestPlanLimits } from "./usage";
 import { VoiceInput } from "./voice";
 import { listWorkspaceFiles } from "./workspace-files";
 import { EFFORT_SETTINGS } from "./types";
@@ -167,6 +168,7 @@ class ConfigStore {
       leadModel: "",
       workerModel: "",
       verifierModel: "",
+      geminiWorkerModel: "",
       permissionMode: "edit",
       effort: "default",
       economy: false,
@@ -202,6 +204,8 @@ class ConfigStore {
           typeof parsed.verifierModel === "string" && parsed.verifierModel.trim()
             ? parsed.verifierModel.trim()
             : defaults.verifierModel,
+        geminiWorkerModel:
+          typeof parsed.geminiWorkerModel === "string" ? parsed.geminiWorkerModel.trim() : "",
         permissionMode: isPermissionMode(parsed.permissionMode)
           ? parsed.permissionMode
           : defaults.permissionMode,
@@ -254,6 +258,7 @@ class ConfigStore {
       leadModel: config.leadModel,
       workerModel: config.workerModel,
       verifierModel: config.verifierModel,
+      geminiWorkerModel: config.geminiWorkerModel,
       permissionMode: config.permissionMode,
       effort: config.effort,
       economy: config.economy,
@@ -273,6 +278,7 @@ class ConfigStore {
     leadModel?: string;
     workerModel?: string;
     verifierModel?: string;
+    geminiWorkerModel?: string;
     permissionMode?: PermissionMode;
     effort?: EffortSetting;
     economy?: boolean;
@@ -299,6 +305,9 @@ class ConfigStore {
     }
     if (typeof patch.verifierModel === "string") {
       this.config.verifierModel = patch.verifierModel.trim();
+    }
+    if (typeof patch.geminiWorkerModel === "string") {
+      this.config.geminiWorkerModel = patch.geminiWorkerModel.trim();
     }
     if (isPermissionMode(patch.permissionMode)) {
       this.config.permissionMode = patch.permissionMode;
@@ -342,11 +351,11 @@ class ConfigStore {
 }
 
 function isPermissionMode(val: unknown): val is PermissionMode {
-  return val === "plan" || val === "edit" || val === "full";
+  return val === "plan" || val === "edit" || val === "auto" || val === "full";
 }
 
 // Zod validation schemas for all tool inputs
-const PermissionModeSchema = z.enum(["plan", "edit", "full"]);
+const PermissionModeSchema = z.enum(["plan", "edit", "auto", "full"]);
 
 const SaveConfigInputSchema = z.object({
   workspacePath: z.string().optional(),
@@ -354,6 +363,7 @@ const SaveConfigInputSchema = z.object({
   leadModel: z.string().optional(),
   workerModel: z.string().optional(),
   verifierModel: z.string().optional(),
+  geminiWorkerModel: z.string().optional(),
   effort: z.enum(EFFORT_SETTINGS).optional(),
   economy: z.boolean().optional(),
   permissionMode: PermissionModeSchema.optional(),
@@ -390,6 +400,10 @@ const ATTACHMENTS_JSON_SCHEMA = {
     required: ["name", "mediaType", "data"],
   },
 };
+
+const GeminiInputSchema = z.object({
+  refresh: z.boolean().optional(),
+});
 
 const VoiceInputSchema = z.object({
   action: z.enum(["start", "poll", "stop", "cancel"]),
@@ -478,6 +492,7 @@ async function main(): Promise<void> {
   fs.mkdirSync(dataDir, { recursive: true });
 
   const configStore = new ConfigStore(configDir, sharedConfigDir !== null);
+  initPlanLimits(configDir);
   const modelEngine = new ModelDiscoveryEngine(configDir);
   const chatManager = new ChatSessionManager(dataDir);
   const teamworkEngine = new TeamworkEngine(dataDir);
@@ -661,9 +676,10 @@ async function main(): Promise<void> {
               leadModel: { type: "string" },
               workerModel: { type: "string" },
               verifierModel: { type: "string" },
+              geminiWorkerModel: { type: "string" },
               effort: { type: "string", enum: [...EFFORT_SETTINGS] },
               economy: { type: "boolean" },
-              permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
+              permissionMode: { type: "string", enum: ["plan", "edit", "auto", "full"] },
               parallelWorkers: { type: "number" },
               useNativeAgentTeams: { type: "boolean" },
               anthropicApiKey: { type: "string" },
@@ -705,7 +721,7 @@ async function main(): Promise<void> {
                 description: "May be empty when there is at least one attachment",
               },
               model: { type: "string" },
-              permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
+              permissionMode: { type: "string", enum: ["plan", "edit", "auto", "full"] },
               workspacePath: { type: "string" },
               attachments: ATTACHMENTS_JSON_SCHEMA,
             },
@@ -805,7 +821,7 @@ async function main(): Promise<void> {
               workerModel: { type: "string" },
               verifierModel: { type: "string" },
               parallelWorkers: { type: "number" },
-              permissionMode: { type: "string", enum: ["plan", "edit", "full"] },
+              permissionMode: { type: "string", enum: ["plan", "edit", "auto", "full"] },
               useNativeAgentTeams: { type: "boolean" },
               attachments: ATTACHMENTS_JSON_SCHEMA,
             },
@@ -871,6 +887,18 @@ async function main(): Promise<void> {
               workspacePath: { type: "string" },
             },
             required: ["action"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_gemini",
+          description:
+            "Show whether the Antigravity CLI (agy) is ready for Gemini workers, its Gemini models and the quota left.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              refresh: { type: "boolean" },
+            },
           },
           _meta: APP_ONLY_META,
         },
@@ -1068,6 +1096,11 @@ async function main(): Promise<void> {
           const { action, workspacePath } = TeamContextInputSchema.parse(args);
           const res = await teamworkEngine.sharedContext[action](workspaceOrDefault(workspacePath));
           return formatAppToolResponse({ ...res });
+        }
+
+        case "app_gemini": {
+          const { refresh } = GeminiInputSchema.parse(args);
+          return formatAppToolResponse({ ...(await getGeminiInfo(refresh)) });
         }
 
         case "app_voice": {

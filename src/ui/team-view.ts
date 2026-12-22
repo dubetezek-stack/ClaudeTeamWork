@@ -5,7 +5,7 @@
  */
 import { classifyMemberStatus } from "./graph";
 import { createFileLinkButton, renderMarkdown, type MarkdownRenderCallbacks } from "./markdown";
-import { agentModelName, effortName } from "./model-name";
+import { agentModelName, memberEffortName } from "./model-name";
 import type {
   ChatItemAttachment,
   ClaudeModelInfo,
@@ -300,9 +300,10 @@ export class AgentPanel {
 
     this.infoEl.textContent = "";
     if (member.taskTitle) this.infoEl.appendChild(make("div", "cc-member-task", member.taskTitle));
-    const effort = effortName(member.effort);
-    const effortText = effort === "Default effort" ? effort : `${effort} effort`;
-    this.addInfo("Model", make("span", "", `${model || "Default"} · ${effortText}`));
+    const effort = memberEffortName(member);
+    const effortText = !effort || effort === "Default effort" ? effort : `${effort} effort`;
+    const modelText = [model || "Default", effortText].filter(Boolean).join(" · ");
+    this.addInfo("Model", make("span", "", modelText));
     if (member.ownedFiles.length > 0) {
       const files = make("div", "cc-owned-files");
       files.append(...member.ownedFiles.map((f) => createFileLinkButton(f, this.options.onOpenFile)));
