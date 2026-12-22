@@ -347,6 +347,12 @@ function logEvent(record) {
     roleDetected = "chat_turn_1";
   } else if (prompt.includes("[MOCK_CHAT_TURN_2]")) {
     roleDetected = "chat_turn_2";
+  } else if (prompt.startsWith("[TEAMWORK_ROLE: @")) {
+    // The engine tags every teamwork prompt with the member's role. Trust the tag:
+    // lead and worker prompts also mention "@verifier" in their text.
+    const member = prompt.slice("[TEAMWORK_ROLE: @".length).split("]")[0];
+    roleDetected =
+      member === "lead" ? "team_lead" : member === "verifier" ? "team_verifier" : "team_worker";
   } else {
     // Teamwork phase detection
     const lower = combinedText.toLowerCase();
