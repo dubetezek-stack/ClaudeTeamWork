@@ -1,8 +1,8 @@
 /* Estimate: what a finished team run would have spent as one conversation with the lead's model. */
-import { isGeminiModel } from "./model-name";
+import { agentModelName, isGeminiModel, memberEffortName } from "./model-name";
 import { teamSpending } from "./team-view";
 import type { TeamMember, TeamRunSummary, TokenUsage } from "./types";
-import { sumUsage, totalTokens } from "./usage-view";
+import { formatTokens, sumUsage, totalTokens } from "./usage-view";
 
 /** Starting context (system prompt, tools, project notes) that every agent pays for again. */
 const BASE_CONTEXT = 20_000;
@@ -75,6 +75,35 @@ export function compareWithSingleModel(
   return { team, single };
 }
 
+/** The current prompt only: the members' usage, without what earlier requests spent. */
+export function compareCurrentPrompt(
+  run: TeamRunSummary,
+  members: TeamMember[]
+): TeamComparison | null {
+  return compareWithSingleModel({ ...run, pastUsage: undefined, pastCostUsd: undefined }, members);
+}
+
+/** The lead's model with its effort, for example "Opus 5.6 Medium". */
+export function leadModelName(
+  lead: TeamMember,
+  models: ReadonlyArray<{ id: string }>
+): string {
+  // A Gemini model's name already has the effort, so the label is empty there
+  return [agentModelName(lead, models), memberEffortName(lead)].filter(Boolean).join(" ");
+}
+
+export function formatPrice(cost = 0): string {
+  return `≈ $${cost.toFixed(cost < 0.1 ? 3 : 2)}`;
+}
+
+/** The line for a prompt the lead did by itself; null when others spent tokens too. */
+export function leadOnlySummary(members: TeamMember[], model: string): string | null {
+  const [lead, ...others] = members.filter(hasUsage);
+  if (!lead || lead.role !== "lead" || others.length > 0) return null;
+  const price = lead.costUsd && !usesGemini(lead) ? ` · ${formatPrice(lead.costUsd)}` : "";
+  return `This prompt: ${formatTokens(totalTokens(lead.usage))} tokens${price}, done by ${model} alone`;
+}
+
 /** For example "35% fewer", "12% more" or "about the same". */
 export function describeDifference(team: number, single: number, lower: "fewer" | "less"): string {
   const change = single > 0 ? team / single - 1 : 0;
@@ -85,6 +114,6 @@ export function describeDifference(team: number, single: number, lower: "fewer" 
 export function comparisonSummary({ team, single }: TeamComparison, model: string): string {
   const difference = describeDifference(team.tokens, single.tokens, "fewer");
   return difference === "about the same"
-    ? `Estimate: about the same tokens as ${model} alone`
-    : `Estimate: ${difference} tokens than ${model} alone`;
+    ? `This prompt: about the same tokens as ${model} alone`
+    : `This prompt: ${difference} tokens than ${model} alone`;
 }

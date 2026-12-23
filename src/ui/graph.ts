@@ -9,7 +9,7 @@ import { describeUsage, formatTokens, totalTokens, usageTooltip } from "./usage-
 
 const SVG_NS = "http://www.w3.org/2000/svg";
 
-type NormalizedNodeState = "working" | "done" | "error" | "waiting";
+type NormalizedNodeState = "working" | "done" | "error" | "waiting" | "skipped";
 
 export function classifyMemberStatus(status: string): NormalizedNodeState {
   const s = (status || "").toLowerCase();
@@ -29,6 +29,10 @@ export function classifyMemberStatus(status: string): NormalizedNodeState {
   }
   if (s === "error" || s === "failed" || s === "stopped" || s === "cancelled") {
     return "error";
+  }
+  // Not needed for this request: finished, and neither a success nor a problem
+  if (s === "skipped") {
+    return "skipped";
   }
   return "waiting";
 }
@@ -303,7 +307,7 @@ export function renderPipelineGraph(
     colVerifierX,
     isStacked ? totalHeight - padY - nodeH : centerY
   );
-  if (isPlanning) verifierEl.classList.add("is-dimmed");
+  if (isPlanning || verifierState === "skipped") verifierEl.classList.add("is-dimmed");
   nodesGroup.append(draw(leadNode, colLeadX, isStacked ? padY : centerY), verifierEl);
 
   svg.append(edgesGroup, nodesGroup);
@@ -361,6 +365,7 @@ const STATE_LABELS: Record<NormalizedNodeState, string> = {
   done: "Done",
   error: "Error",
   waiting: "Waiting",
+  skipped: "Skipped",
 };
 
 const STATE_COLORS: Record<NormalizedNodeState, string> = {
@@ -368,6 +373,7 @@ const STATE_COLORS: Record<NormalizedNodeState, string> = {
   done: "#2EA043",
   error: "#E5534B",
   waiting: "#78766F",
+  skipped: "#78766F",
 };
 
 function drawMemberNode(

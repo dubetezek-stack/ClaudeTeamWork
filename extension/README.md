@@ -4,6 +4,8 @@ Created by Eduardo Betezek Monteiro
 
 A team of Claude agents inside the editor. A lead plans the work, workers build in parallel, and a verifier checks the result. The verifier also checks the code that uses what changed, looks for regressions, runs the project's checks, and ends with a summary of what each worker changed. It uses your own Claude Code account.
 
+For a very simple request, the lead can do the work itself instead of creating workers, and it answers plain questions directly. If you ask for a team or to split the work, it always splits. The verifier normally still checks the result; the lead skips it only when it did a trivial task itself and checked it.
+
 **Needs:** Antigravity IDE or Visual Studio Code. Node.js and Python are not needed.
 
 - **Claude Code** (needed for teams) and the **Antigravity CLI** (`agy`, optional, for Gemini) are not inside the extension. Here Claude Code means its terminal version (CLI), which is separate from the Claude Code extension of the editor: having only that extension is not enough. The panel has an install button for each (**Install Claude Code CLI** for Claude), which runs the official installer (needs internet), and then a **Sign in** button.
@@ -71,7 +73,7 @@ Click the model name to open the menu. Claude and Gemini models are in one list,
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The count of an agent covers the current request only; earlier requests stay in the team total. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
 - **View Usage**, in the model menu, opens when the mouse is over it, and a click keeps it open. It shows how much is left of your Claude plan (5-hour and weekly limits) and of your Gemini quota, and when each resets. The Claude numbers are read when the panel opens, without sending a message or spending tokens, and are also updated with each answer; with an older CLI they appear after the first message. They are kept after a restart, and the panel shows when they were read.
-- **Team compared with one model**: a finished team run shows an estimate of the tokens and API price, next to what a single model would use. It is an estimate, not a measurement: it assumes the same steps done in one conversation with the lead's model. The team can also come out more expensive.
+- **Team compared with one model**: when a prompt ends, the team shows an estimate of the tokens and API price for that prompt, and also for the whole conversation when there were earlier prompts, next to what the lead's model with its effort would use alone (for example "Opus 5.6 Medium alone"). If the lead worked alone, it shows only what was spent. It is an estimate, not a measurement: it assumes the same steps done in one conversation. The team can also come out more expensive.
 
 ## Gemini
 
@@ -102,6 +104,8 @@ Teamwork agents share what is already known about the project, so they do not ea
 It is kept on this computer, separately for each project. Only the parts useful to an agent are sent to Claude, in that agent's prompt. To see or clear it, open the **Shared context** window in the **Teamwork** tab. Clearing removes the notes; the map is built again when the team needs it.
 
 The lead also points to the exact lines each worker needs. Code from files that the worker does not edit is already in its prompt, and a worker that depends on another one starts after it and gets its report. Large jobs are split into small tasks, because a short conversation spends fewer tokens than a long one.
+
+Code that the team already read is shared too: the next agent gets the relevant parts from disk, fresh, without extra model calls. Workers already running at the same time do not receive each other's reads.
 
 ## Tips
 

@@ -304,7 +304,7 @@ export class AgentPanel {
     this.nameEl.textContent = `@${bare(member.name)}`;
     this.nameEl.title = this.nameEl.textContent;
     this.statusEl.className = `cc-status-pill status-${state}`;
-    this.statusEl.textContent = member.status;
+    this.statusEl.textContent = state === "skipped" ? "Skipped" : member.status;
     this.stopBtn.hidden = state !== "working";
 
     this.infoEl.textContent = "";

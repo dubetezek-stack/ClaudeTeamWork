@@ -29,7 +29,14 @@ await esbuild.build({
     },
   ],
 });
-const { compareWithSingleModel, comparisonSummary, describeDifference } = (
+const {
+  compareCurrentPrompt,
+  compareWithSingleModel,
+  comparisonSummary,
+  describeDifference,
+  leadModelName,
+  leadOnlySummary,
+} = (
   await import(pathToFileURL(outfile).href)
 ).default;
 
@@ -66,7 +73,7 @@ assert.equal(fewer.team.tokens, 603_000);
 assert.equal(fewer.single.tokens, 783_000);
 near(fewer.team.costUsd, 1.25);
 near(fewer.single.costUsd, 1.825); // 10k + 87.5k + 70k + 15k = 182.5k units
-assert.equal(comparisonSummary(fewer, "Opus 5"), "Estimate: 23% fewer tokens than Opus 5 alone");
+assert.equal(comparisonSummary(fewer, "Opus 5"), "This prompt: 23% fewer tokens than Opus 5 alone");
 assert.deepEqual(compareWithSingleModel(run, [worker, lead]), fewer, "the lead always goes first");
 
 // More: a short worker only repeats the start context. 5k comes off cacheWrite, 15k off input
@@ -74,7 +81,7 @@ const more = compareWithSingleModel(run, [lead, member("worker", k(25, 5, 0, 1),
 assert.equal(more.team.tokens, 272_000);
 assert.equal(more.single.tokens, 252_000);
 near(more.single.costUsd, 0.9); // 10k + 50k + 20k + 10k = 90k units
-assert.equal(comparisonSummary(more, "Opus 5"), "Estimate: 8% more tokens than Opus 5 alone");
+assert.equal(comparisonSummary(more, "Opus 5"), "This prompt: 8% more tokens than Opus 5 alone");
 
 // A context smaller than the start context never goes below zero
 const small = compareWithSingleModel(run, [lead, member("worker", k(3, 5, 0, 1), 0.1)]);
@@ -95,6 +102,33 @@ assert.equal(past.team.tokens, 613_000);
 assert.equal(past.single.tokens, 793_000);
 near(past.team.costUsd, 1.5);
 near(past.single.costUsd, 1.988); // 1k + 5k + 0.3k + 10k = 16.3k more units
+
+// The current prompt leaves out what earlier requests spent
+assert.deepEqual(
+  compareCurrentPrompt({ ...run, pastUsage: k(1, 4, 3, 2), pastCostUsd: 0.25 }, [lead, worker]),
+  fewer
+);
+
+// The name has the lead's model and effort
+const models = [{ id: "claude-opus-5-6" }];
+const name = leadModelName({ ...lead, effort: "medium" }, models);
+assert.equal(name, "Opus 5.6 Medium");
+assert.equal(leadModelName(lead, models), "Opus 5.6 Default effort");
+assert.equal(comparisonSummary(fewer, name), "This prompt: 23% fewer tokens than Opus 5.6 Medium alone");
+
+// Only the lead spent tokens: one line, with the price when known
+const alone = member("lead", k(0, 100, 190, 10), 1.2);
+assert.equal(
+  leadOnlySummary([alone, member("worker", k(0, 0, 0, 0), 0)], name),
+  "This prompt: 300k tokens · ≈ $1.20, done by Opus 5.6 Medium alone"
+);
+assert.equal(
+  leadOnlySummary([{ ...alone, costUsd: undefined }], name),
+  "This prompt: 300k tokens, done by Opus 5.6 Medium alone"
+);
+assert.equal(leadOnlySummary([alone, worker], name), null);
+assert.equal(leadOnlySummary([worker], name), null);
+assert.equal(leadOnlySummary([], name), null);
 
 // Gemini: a worker has tokens but no price; a lead gives no price to scale from
 const geminiWorker = { ...worker, costUsd: undefined, provider: "gemini", model: "gemini-3-pro" };
@@ -138,7 +172,7 @@ assert.equal(describeDifference(65, 100, "less"), "35% less");
 assert.equal(describeDifference(1, 0, "less"), "about the same");
 assert.equal(
   comparisonSummary({ team: { tokens: 100 }, single: { tokens: 100 } }, "Opus 5"),
-  "Estimate: about the same tokens as Opus 5 alone"
+  "This prompt: about the same tokens as Opus 5 alone"
 );
 
 fs.rmSync(tmp, { recursive: true, force: true });

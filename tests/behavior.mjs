@@ -35,6 +35,10 @@ setTimeout(() => {
   if (step.exit) { process.stderr.write(step.stderr || "boom"); process.exit(step.exit); }
   const text = step.text ?? (role === "verifier" ? "[verified] ok" : "[done] ok");
   for (const input of step.tools || []) out({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input }] } });
+  for (const [name, input] of step.uses || []) {
+    out({ type: "assistant", message: { content: [{ type: "tool_use", name, input }] } });
+    if (name === "Edit") fs.writeFileSync(input.file_path, fs.readFileSync(input.file_path, "utf8").replace(input.old_string, input.new_string));
+  }
   if (!step.subtype) out({ type: "assistant", message: { content: [{ type: "text", text }] } });
   if (step.limits) out({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: step.limits } });
   out({ type: "result", subtype: step.subtype || "success", result: step.subtype ? undefined : text,
@@ -110,6 +114,7 @@ async function load(entry, copy = "") {
 }
 
 const { TeamworkEngine, parallelLimit } = await load("teamwork-engine.ts");
+const { ReadPool } = await load("read-pool.ts");
 const { leanArgs } = await load("economy.ts");
 const gemini = await load("gemini.ts");
 const platform = await load("platform.ts");
@@ -169,6 +174,14 @@ const planWith = (workers, top = {}) => {
     }),
   }];
 };
+
+/** A plan in which the lead keeps the task; `verify` is left out when undefined. */
+const soloPlan = (verify) =>
+  JSON.stringify({
+    summary: "small edit",
+    leadTask: { taskTitle: "Rename the title", ownedFiles: ["a.txt"], verify },
+    verificationCriteria: "check",
+  });
 
 /** The same plan, with the first worker on Gemini. */
 const MIXED = JSON.stringify({
@@ -453,6 +466,57 @@ const tests = {
     assert.doesNotMatch(prompt, /"text 9"|"text 13"|"mine/);
     assert.doesNotMatch(r.calls("w2")[0].prompt, /"text 1/);
   },
+  async "the read pool finds moved code again and ignores what it may not keep"() {
+    const ws = path.join(tmp, "pool");
+    fs.mkdirSync(ws);
+    const file = path.join(ws, "a.ts");
+    const text = Array.from({ length: 10 }, (_, i) => `const a${i + 1} = ${i + 1};`).join("\n");
+    fs.writeFileSync(file, text);
+    fs.writeFileSync(path.join(ws, ".env"), "TOKEN=1");
+    fs.writeFileSync(path.join(tmp, "outside.ts"), "const outside = 1;");
+
+    const pool = new ReadPool(ws);
+    const refs = () => pool.refsForWorker(["w1"], "see a.ts, .env and outside.ts", [".env", "../outside.ts"], []);
+    pool.observe("w1", "Read", { file_path: file, offset: 4, limit: 2 });
+    pool.observe("w1", "Read", { file_path: path.join(ws, ".env") });
+    pool.observe("w1", "Read", { file_path: path.join(tmp, "outside.ts") });
+    pool.observe("w1", "Write", { file_path: ".env", content: "TOKEN=2" });
+    pool.observe("w1", "Write", { file_path: "../outside.ts", content: "const outside = 1;" });
+    assert.deepEqual(refs(), [{ file: "a.ts", from: 4, to: 5, note: "read by @w1" }]);
+    assert.deepEqual(pool.refsForVerifier(), []);
+
+    fs.writeFileSync(file, `// one\n// two\n${text}`);
+    assert.deepEqual(refs(), [{ file: "a.ts", from: 6, to: 7, note: "read by @w1" }]);
+    fs.writeFileSync(file, text.replace("const a4 = 4;", "const a4 = 0;"));
+    assert.deepEqual(refs(), []);
+  },
+  async "later agents get the code already read, and the verifier the changed code"() {
+    const code = (name) => Array.from({ length: 30 }, (_, i) => `const ${name}${i + 1} = "${name} ${i + 1}";`).join("\n");
+    const lead = planWith([
+      {},
+      { dependsOn: ["w1"], ownedFiles: ["own.ts"], instructions: "use api.ts" },
+      { instructions: "use api.ts and base.ts" },
+    ]);
+    const read = (file, offset) => ["Read", { file_path: file, offset, limit: 3 }];
+    const scenario = {
+      lead: [{ ...lead[0], uses: [read("base.ts", 4)] }],
+      w1: [{ uses: [read("api.ts", 10), read("own.ts", 5)] }],
+      w2: [{ uses: [["Edit", { file_path: "own.ts", old_string: 'const mine20 = "mine 20";', new_string: 'const fresh = "by w2";' }]] }],
+    };
+    const files = { "api.ts": code("api"), "base.ts": code("base"), "own.ts": code("mine") };
+    const r = start("readpool", scenario, {}, 1, {}, files);
+    assert.equal((await r.finish()).status, "done");
+    const prompt = (role) => r.calls(role)[0].prompt;
+
+    assert.match(prompt("w2"), /"api 10"[^]*"api 12"/);
+    assert.match(prompt("w2"), /- own\.ts:5-7: read by @w1/);
+    assert.doesNotMatch(prompt("w2"), /"mine 5"|"api 13"|"base 4"/);
+    // w3 does not wait for w1, so it only gets what the lead read
+    assert.match(prompt("w3"), /"base 4"[^]*"base 6"/);
+    assert.doesNotMatch(prompt("w3"), /"api 10"/);
+    assert.match(prompt("verifier"), /current code around the team's changes[^]*"mine 19"[^]*const fresh = "by w2";[^]*"mine 21"/);
+    assert.doesNotMatch(prompt("verifier"), /"api 10"|"base 4"/);
+  },
   async "a worker gets a short goal and the plan, and the verifier the full goal"() {
     const goal = `start ${"x".repeat(1500)} end-of-goal`;
     const lead = planWith([{ ownedFiles: ["a/1.ts"] }, { ownedFiles: ["a/2.ts"], taskTitle: "near" }, { ownedFiles: ["b/3.ts"], taskTitle: "far away" }]);
@@ -463,6 +527,7 @@ const tests = {
     assert.match(prompt, /- @w2: near \(owns: a\/2\.ts\)\n- Others: @w3 \(b\/3\.ts\)/);
     assert.doesNotMatch(prompt, /end-of-goal|far away/);
     assert.match(r.calls("verifier")[0].prompt, /end-of-goal[^]*git diff/);
+    assert.doesNotMatch(r.calls("verifier")[0].prompt, /current code around|pasted above/);
   },
   async "attached files are saved and given to every agent"() {
     const file = (name, text) => ({
@@ -1014,21 +1079,116 @@ const tests = {
       const r = start(`answer-${name}`, { lead: [{ text: PLAN }, { text }], w1: [{ exit: 1, stderr: "disk full" }] });
       const before = await r.finish();
       assert.equal(before.status, "error");
-      const spent = () => r.poll().members.filter((m) => m.role !== "lead").map((m) => [m.usage, m.costUsd]);
-      const first = spent();
+      const others = () => r.poll().members.filter((m) => m.role !== "lead");
+      const total = (past) => [
+        r.poll().members.reduce((sum, m) => sum + (m.usage?.output ?? 0), past.pastUsage?.output ?? 0),
+        r.poll().members.reduce((sum, m) => sum + (m.costUsd ?? 0), past.pastCostUsd ?? 0),
+      ];
+      const [output, cost] = total(before);
       r.say("team", "what color is it?");
       const run = await r.finish();
       assert.equal(run.status, "error");
       assert.equal(run.error, before.error);
       assert.equal(r.poll().members.length, 4);
-      assert.deepEqual(spent(), first);
+      // The old workers hold nothing from the previous request, and the total counts each call once
+      for (const m of others()) assert.deepEqual([m.usage, m.costUsd], [undefined, undefined], m.name);
       assert.equal(r.member("lead").usage.output, 2);
-      assert.equal(run.pastUsage.output, 2);
+      assert.equal(run.pastUsage.output, output);
+      assert.deepEqual(total(run), [output + 2, cost + 0.5]);
       const last = r.poll().board.at(-1);
       assert.equal(last.from, "lead");
       assert.match(last.text, /^@user It is red\./);
       assert.equal(r.calls().length, 5);
     }
+  },
+  async "the lead does a very simple request itself and can skip the verifier"() {
+    const r = start("solo", { lead: [{ text: soloPlan(false) }, { text: "[done] changed the title" }] });
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual(r.calls().map((c) => c.role), ["lead", "lead"]);
+    const [plan, work] = r.calls();
+    assert.match(plan.prompt, /"leadTask"[^]*Never use "leadTask" when the user asks[^]*for a team/);
+    assert.equal(plan.resume, null);
+    assert.equal(flag(plan, "--allowedTools"), "Read,Glob,Grep");
+    assert.equal(work.resume, "s-lead");
+    assert.ok(flag(work, "--allowedTools").split(",").includes("Edit"));
+    assert.deepEqual(r.poll().members.map((m) => [m.name, m.status]), [["lead", "done"], ["verifier", "skipped"]]);
+    assert.match(r.poll().board.at(-1).text, /changed the title/);
+  },
+  async "the verifier checks the lead's own work unless the lead says not to"() {
+    for (const verify of [true, undefined]) {
+      const r = start(`solo-verify-${verify}`, { lead: [{ text: soloPlan(verify) }, {}] });
+      assert.equal((await r.finish()).status, "done");
+      assert.deepEqual(r.calls().map((c) => c.role), ["lead", "lead", "verifier"]);
+      assert.equal(r.member("verifier").status, "done");
+    }
+  },
+  async "a fix for the lead's own work keeps its model and effort and is audited again"() {
+    const r = start(
+      "solo-fix",
+      { lead: [{ text: soloPlan(true) }, {}, { text: "[done] fixed" }], verifier: [{ text: "[fix:@lead] typo" }, {}] },
+      { economy: true, leadModel: "opus" }
+    );
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual(r.calls().map((c) => c.role), ["lead", "lead", "verifier", "lead", "verifier"]);
+    const [, work, fix] = r.calls("lead");
+    assert.match(fix.prompt, /typo/);
+    assert.equal(fix.resume, "s-lead");
+    for (const name of ["--model", "--effort", "--allowedTools"]) assert.equal(flag(fix, name), flag(work, name), name);
+  },
+  async "a failed work turn of the lead ends the run as error"() {
+    const r = start("solo-fail", { lead: [{ text: soloPlan(false) }, { exit: 1, stderr: "disk full" }] });
+    const run = await r.finish();
+    assert.equal(run.status, "error");
+    assert.match(run.error, /lead/);
+    assert.equal(r.member("lead").status, "error");
+    assert.equal(r.calls("verifier").length, 0);
+  },
+  async "a message queued while the lead works is delivered and answered in text"() {
+    const r = start("solo-busy", {
+      lead: [{ text: soloPlan(false) }, { delay: 500 }, { text: "[done] used blue" }],
+    });
+    await r.until(() => r.calls("lead").length === 2, "the lead to work");
+    r.say("lead", "use blue");
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.calls().length, 3);
+    const reply = r.calls()[2];
+    assert.match(reply.prompt, /use blue/);
+    assert.equal(reply.resume, "s-lead");
+    assert.ok(flag(reply, "--allowedTools").split(",").includes("Edit"));
+    assert.match(r.member("lead").summary, /used blue/);
+    assert.equal(r.member("verifier").status, "skipped");
+  },
+  async "follow-ups can switch between a team and the lead alone"() {
+    const r = start("solo-switch", {
+      lead: [{ text: PLAN }, { text: soloPlan(false) }, {}, { text: PLAN }],
+    });
+    await r.finish();
+    r.say("team", "a tiny change");
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual(r.poll().members.map((m) => [m.name, m.status]), [["lead", "done"], ["verifier", "skipped"]]);
+    assert.equal(r.calls("verifier").length, 1);
+    r.say("team", "a big change");
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.calls("w1").length, 2);
+    assert.equal(r.calls("verifier").length, 2);
+    assert.equal(r.member("verifier").status, "done");
+  },
+  async "a first request that is only a question is answered directly, but prose is still planned"() {
+    const asked = start("first-answer", { lead: [{ text: '{"answer": "It is red."}' }] });
+    assert.equal((await asked.finish()).status, "done");
+    assert.equal(asked.calls().length, 1);
+    assert.match(asked.poll().board.at(-1).text, /^@user It is red\./);
+    assert.equal(asked.member("verifier").status, "skipped");
+
+    const prose = start("first-prose", { lead: [{ text: "It is red." }] });
+    assert.equal((await prose.finish()).status, "done");
+    assert.equal(prose.poll().members.filter((m) => m.role === "worker").length, 2);
+    assert.equal(prose.calls("verifier").length, 1);
+  },
+  async "workers win over a leadTask and are always verified"() {
+    const r = start("solo-and-team", { lead: planWith([{}, {}], { leadTask: { verify: false } }) });
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual(r.calls().map((c) => c.role).sort(), ["lead", "verifier", "w1", "w2"]);
   },
   async "a message to the team while it works reaches the workers, and a stopped run can continue"() {
     const r = start("team", { w1: [{ delay: 400 }, {}, { delay: 3000 }, {}], w2: [{ delay: 400 }, {}] });

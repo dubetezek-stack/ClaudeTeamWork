@@ -59,11 +59,16 @@ import {
 } from "./model-name";
 import { QuotaView, createGaugeIcon } from "./quota-view";
 import {
+  compareCurrentPrompt,
   compareWithSingleModel,
   comparisonSummary,
   describeDifference,
+  formatPrice,
   hasUsage,
+  leadModelName,
+  leadOnlySummary,
   usesGemini,
+  type TeamComparison,
 } from "./team-comparison";
 import { AgentPanel, TeamConversation, teamSpending, userPromptText } from "./team-view";
 import { describePlan, describeUsage, formatTokens, totalTokens, usageTooltip } from "./usage-view";
@@ -3687,53 +3692,73 @@ class ClaudeTeamworkUI {
 
   /** The finished run against one model alone. Redrawn only when it changes, so it stays as it is. */
   private renderComparison(run: TeamRunSummary, active: boolean): void {
-    const result = active ? null : compareWithSingleModel(run, this.teamMembers);
     const lead = this.teamMembers.find((m) => m.role === "lead" && hasUsage(m));
-    this.comparisonEl.classList.toggle("is-hidden", !result);
-    if (!result || !lead) return;
+    const model = lead ? leadModelName(lead, this.state.models) : "";
+    const prompt = active || !lead ? null : compareCurrentPrompt(run, this.teamMembers);
+    const line = active || !lead ? null : leadOnlySummary(this.teamMembers, model);
+    this.comparisonEl.classList.toggle("is-hidden", !prompt && !line);
+    if (!prompt && !line) return;
 
-    const model = agentModelName(lead, this.state.models);
+    const hasEarlier = run.pastUsage !== undefined && totalTokens(run.pastUsage) > 0;
+    const whole = prompt && hasEarlier ? compareWithSingleModel(run, this.teamMembers) : null;
     const hasGemini = this.teamMembers.some((m) => hasUsage(m) && usesGemini(m));
-    const signature = JSON.stringify([result, model, hasGemini]);
+    const signature = JSON.stringify([line, prompt, whole, model, hasGemini]);
     if (signature === this.comparisonSignature) return;
     this.comparisonSignature = signature;
 
-    const { team, single } = result;
-    const hasPrice = team.costUsd !== undefined && single.costUsd !== undefined;
-    const price = (cost = 0) => `≈ $${cost.toFixed(cost < 0.1 ? 3 : 2)}`;
-    const row = (cellTag: "th" | "td", name: string, tokens: string, cost: string) => {
-      const tr = el("tr");
-      const head = el("th", "", name) as HTMLTableCellElement;
-      head.scope = cellTag === "th" ? "col" : "row";
-      tr.append(head, el(cellTag, "", tokens));
-      if (hasPrice) tr.append(el(cellTag, "", cost));
-      return tr;
+    // A lead-only prompt has nothing to open
+    this.comparisonEl.classList.toggle("is-line", !prompt);
+    const summary = el("summary", "", prompt ? comparisonSummary(prompt, model) : line!);
+    if (!prompt) {
+      summary.tabIndex = -1;
+      this.comparisonEl.replaceChildren(summary);
+      return;
+    }
+
+    let hasPrice = false;
+    const buildTable = ({ team, single }: TeamComparison, title?: string) => {
+      const priced = team.costUsd !== undefined && single.costUsd !== undefined;
+      hasPrice ||= priced;
+      const row = (cellTag: "th" | "td", name: string, tokens: string, cost: string) => {
+        const tr = el("tr");
+        const head = el("th", "", name) as HTMLTableCellElement;
+        head.scope = cellTag === "th" ? "col" : "row";
+        tr.append(head, el(cellTag, "", tokens));
+        if (priced) tr.append(el(cellTag, "", cost));
+        return tr;
+      };
+      const table = el("table");
+      if (title) table.append(el("caption", "", title));
+      const head = el("thead");
+      head.append(row("th", "", "Tokens", "API price"));
+      const body = el("tbody");
+      body.append(
+        row("td", "Team", formatTokens(team.tokens), formatPrice(team.costUsd)),
+        row("td", `${model} alone`, formatTokens(single.tokens), formatPrice(single.costUsd)),
+        row(
+          "td",
+          "Difference",
+          describeDifference(team.tokens, single.tokens, "fewer"),
+          describeDifference(team.costUsd ?? 0, single.costUsd ?? 0, "less")
+        )
+      );
+      table.append(head, body);
+      return table;
     };
-    const table = el("table");
-    const head = el("thead");
-    head.append(row("th", "", "Tokens", "API price"));
-    const body = el("tbody");
-    body.append(
-      row("td", "Team", formatTokens(team.tokens), price(team.costUsd)),
-      row("td", `${model} alone`, formatTokens(single.tokens), price(single.costUsd)),
-      row(
-        "td",
-        "Difference",
-        describeDifference(team.tokens, single.tokens, "fewer"),
-        describeDifference(team.costUsd ?? 0, single.costUsd ?? 0, "less")
-      )
-    );
-    table.append(head, body);
+    const tables = whole
+      ? [buildTable(prompt, "This prompt"), buildTable(whole, "Whole conversation")]
+      : [buildTable(prompt)];
 
     const notes = [
       "Estimate, not a measurement: assumes the same steps in one conversation. Most tokens are cache reads, which cost much less.",
     ];
+    if (whole) {
+      notes.push(
+        "Earlier prompts count the same on both sides, so the difference for the whole conversation is understated."
+      );
+    }
     if (hasGemini && hasPrice) notes.push("The cost of Gemini agents is not in the team price.");
-    this.comparisonEl.replaceChildren(
-      el("summary", "", comparisonSummary(result, model)),
-      table,
-      ...notes.map((note) => el("p", "", note))
-    );
+    this.comparisonEl.replaceChildren(summary, ...tables, ...notes.map((note) => el("p", "", note)));
   }
 
   /** Redrawn only when it changes, so a click is never lost to an update. */
@@ -4431,10 +4456,11 @@ function describePhase(run: TeamRunSummary, members: TeamMember[]): string {
       return "Checking…";
     case "fixing":
       return "Fixing…";
-    case "done":
-      return members.some((m) => m.role === "verifier" && m.status === "done")
-        ? "Done and checked"
-        : "Done, not checked";
+    case "done": {
+      const verifier = members.find((m) => m.role === "verifier");
+      if (verifier?.status === "done") return "Done and checked";
+      return verifier?.status === "skipped" ? "Done by the lead" : "Done, not checked";
+    }
     case "stopped":
       return "Stopped";
     case "error":

@@ -171,7 +171,8 @@ export type TeamRunStatus =
   | "error";
 
 export type TeamMemberRole = "lead" | "worker" | "verifier";
-export type TeamMemberStatus = "waiting" | "working" | "done" | "stopped" | "error";
+/** "skipped" is for a verifier that the lead did not need. */
+export type TeamMemberStatus = "waiting" | "working" | "done" | "stopped" | "error" | "skipped";
 
 export interface TeamMember {
   name: string;
@@ -226,6 +227,8 @@ export interface TeamRunSummary {
   contextWindow?: ContextWindow;
   verificationCriteria?: string;
   fixRound: number;
+  /** The lead did the last request itself, without workers. */
+  leadWorks?: boolean;
   createdAt: string;
   updatedAt: string;
   error?: string;

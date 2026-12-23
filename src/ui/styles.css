@@ -1888,6 +1888,23 @@ button.cc-tool-main:focus-visible::after {
   font-variant-numeric: tabular-nums;
 }
 
+.cc-team-comparison.is-line > summary {
+  list-style: none;
+  cursor: default;
+  pointer-events: none;
+}
+
+.cc-team-comparison.is-line > summary::-webkit-details-marker {
+  display: none;
+}
+
+.cc-team-comparison caption {
+  padding-top: 4px;
+  text-align: left;
+  font-weight: 600;
+  color: var(--cc-text-primary);
+}
+
 .cc-team-comparison th,
 .cc-team-comparison td {
   padding: 3px 8px 3px 0;
