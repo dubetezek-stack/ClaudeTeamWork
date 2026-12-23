@@ -18,7 +18,7 @@ const require = createRequire(import.meta.url);
 
 /** Bundles the real extension. With `windows`, it sees Windows paths and a fake disk. */
 async function loadExtension(name, { folders, windows = false }) {
-  const seen = { tools: [], opened: [], warnings: [], terminals: [], disk: [], answer: undefined };
+  const seen = { tools: [], opened: [], warnings: [], terminals: [], created: [], shown: 0, disk: [], answer: undefined };
   globalThis.__stub = globalThis.__stub ?? {};
   const disk = (p) => (seen.disk.push(p), p);
   globalThis.__stub[name] = {
@@ -34,9 +34,14 @@ async function loadExtension(name, { folders, windows = false }) {
       workspace: { workspaceFolders: folders.map((fsPath) => ({ uri: { fsPath } })) },
       window: {
         createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
-        onDidCloseTerminal: () => ({ dispose() {} }),
+        onDidCloseTerminal: (handler) => ((seen.closeTerminal = handler), { dispose() {} }),
         registerWebviewViewProvider: (_id, provider) => ((seen.provider = provider), { dispose() {} }),
-        createTerminal: (options) => (seen.terminals.push(options), { show() {} }),
+        createTerminal: (options) => {
+          const terminal = { show: () => void seen.shown++ };
+          seen.terminals.push(options);
+          seen.created.push(terminal);
+          return terminal;
+        },
         showErrorMessage: () => {},
         showWarningMessage: async (...args) => (seen.warnings.push(args), seen.answer),
       },
@@ -101,6 +106,8 @@ async function loadExtension(name, { folders, windows = false }) {
   });
   return {
     seen,
+    replies,
+    remoteControl: (sessionId) => receive({ type: "remoteControl", sessionId }),
     call: async (tool, args = {}) => {
       await receive({ type: "callTool", id: 1, name: tool, args });
       return replies.pop();
@@ -140,6 +147,29 @@ async function testTools(ext) {
   await ext.signIn();
   assert.deepEqual(ext.seen.tools.at(-1), ["app_sign_in", { provider: "claude", action: "login" }]);
   assert.equal(ext.seen.terminals.length, 1);
+}
+
+async function testRemoteControl(ext) {
+  const before = ext.seen.tools.length;
+  assert.equal((await ext.call("app_remote_control", { sessionId: "a", action: "start" })).type, "toolError");
+  assert.equal(ext.seen.tools.length, before, "the panel must not get commands");
+
+  const terminals = ext.seen.terminals.length;
+  await Promise.all([ext.remoteControl("a"), ext.remoteControl("a")]);
+  await ext.remoteControl("a");
+  assert.equal(ext.seen.terminals.length, terminals + 1, "one terminal per chat");
+  assert.equal(ext.seen.terminals.at(-1).name, "Remote Control");
+  assert.deepEqual(ext.seen.tools.slice(before), [["app_remote_control", { sessionId: "a", action: "start" }]]);
+
+  assert.equal((await ext.call("app_chat_send", { sessionId: "a", prompt: "x" })).type, "toolError");
+  assert.equal((await ext.call("app_chat_send", { sessionId: "b", prompt: "x" })).type, "toolResult");
+
+  ext.replies.length = 0;
+  ext.seen.closeTerminal(ext.seen.created.at(-1));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(ext.seen.tools.at(-1), ["app_remote_control", { sessionId: "a", action: "sync" }]);
+  assert.deepEqual(ext.replies, [{ type: "remoteControlFinished", sessionId: "a" }]);
+  assert.equal((await ext.call("app_chat_send", { sessionId: "a", prompt: "x" })).type, "toolResult");
 }
 
 async function testOpenFile(ext, project) {
@@ -263,6 +293,7 @@ try {
   fs.mkdirSync(project);
   const ext = await loadExtension("local", { folders: [project] });
   await testTools(ext);
+  await testRemoteControl(ext);
   await testOpenFile(ext, project);
   await testNetworkPaths();
   await testBridge();

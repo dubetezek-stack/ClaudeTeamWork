@@ -99,10 +99,19 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
     cmd: "/history",
     desc: "Same as /resume",
   },
+  {
+    cmd: "/remote-control",
+    desc: "Follow and answer this chat from your phone",
+  },
+  {
+    cmd: "/rc",
+    desc: "Same as /remote-control",
+  },
 ];
 
 /** Those that also make sense for a team; the others belong to a chat. */
-const TEAM_SLASH_COMMANDS = SLASH_COMMANDS.filter((c) => c.cmd !== "/teamwork").map((c) =>
+const CHAT_ONLY_COMMANDS = ["/teamwork", "/remote-control", "/rc"];
+const TEAM_SLASH_COMMANDS = SLASH_COMMANDS.filter((c) => !CHAT_ONLY_COMMANDS.includes(c.cmd)).map((c) =>
   c.cmd === "/new" ? { ...c, desc: "Start with a new team" } : c
 );
 
@@ -215,6 +224,7 @@ class ClaudeTeamworkUI {
       permissionMode: "edit",
       effort: "default",
       economy: false,
+      splitSimple: true,
       contextWindow: "auto",
       parallelWorkers: 0,
       useNativeAgentTeams: false,
@@ -350,6 +360,7 @@ class ClaudeTeamworkUI {
   private verifierModelSelect!: HTMLSelectElement;
   private parallelSelect!: HTMLSelectElement;
   private nativeTeamsCheckbox!: HTMLInputElement;
+  private splitSimpleCheckbox!: HTMLInputElement;
 
   private teamTitleEl!: HTMLElement;
   private teamHeadEl!: HTMLElement;
@@ -437,6 +448,7 @@ class ClaudeTeamworkUI {
       if (host) {
         host.onOpen = (target) => this.openTarget(target);
         host.onSignInFinished = (provider) => void this.checkSignIn(provider);
+        host.onRemoteControlFinished = (sessionId) => this.reloadAfterRemoteControl(sessionId);
         host.onChanged = () => {
           void this.refreshState();
           if (this.activeTab === "home") void this.loadHomeHistory();
@@ -1159,6 +1171,20 @@ class ClaudeTeamworkUI {
       this.geminiSignInBtn
     );
 
+    const splitLabel = el("label", "cc-checkbox-label");
+    splitLabel.title =
+      "The lead gives simple, independent parts to their own workers on cheaper models, also with Efficiency mode off. Parts of the same feature stay together.";
+    this.splitSimpleCheckbox = document.createElement("input");
+    this.splitSimpleCheckbox.type = "checkbox";
+    this.splitSimpleCheckbox.addEventListener("change", () => {
+      this.state.config.splitSimple = this.splitSimpleCheckbox.checked;
+      void this.saveConfigPatch({ splitSimple: this.splitSimpleCheckbox.checked });
+    });
+    splitLabel.append(
+      this.splitSimpleCheckbox,
+      document.createTextNode("Split simple tasks to cheaper models")
+    );
+
     const nativeLabel = el("label", "cc-checkbox-label");
     this.nativeTeamsCheckbox = document.createElement("input");
     this.nativeTeamsCheckbox.type = "checkbox";
@@ -1181,6 +1207,7 @@ class ClaudeTeamworkUI {
       ),
       grid,
       gemini,
+      splitLabel,
       nativeLabel
     );
     details.addEventListener("toggle", () => {
@@ -1992,6 +2019,7 @@ class ClaudeTeamworkUI {
     this.renderGeminiSelect();
     this.parallelSelect.value = String(config.parallelWorkers);
     this.nativeTeamsCheckbox.checked = Boolean(config.useNativeAgentTeams);
+    this.splitSimpleCheckbox.checked = config.splitSimple;
 
     // Tab running dots
     const isChatRunning = this.activeSession?.status === "running";
@@ -2379,7 +2407,42 @@ class ClaudeTeamworkUI {
         this.openHistory();
         return;
       }
+      case "/remote-control":
+      case "/rc": {
+        this.composer.setText(remainder.trim());
+        this.startRemoteControl();
+        return;
+      }
     }
+  }
+
+  private startRemoteControl(): void {
+    const host = bridge.vscode;
+    const sessionId = this.activeSessionId;
+    if (!host) {
+      this.showToast("Remote Control is only available inside the editor.");
+    } else if (this.activeSession?.status === "running") {
+      this.showToast("Wait for the answer to finish, or stop it, before using Remote Control.");
+    } else if (
+      !sessionId ||
+      !this.activeSession?.claudeSessionId ||
+      !Array.from(this.chatItemsBySeq.values()).some((item) => item.role === "assistant")
+    ) {
+      this.showToast("Remote Control needs a chat that Claude has already answered.");
+    } else {
+      host.remoteControl(sessionId);
+      this.showToast("The link for your phone appears in the terminal.");
+    }
+  }
+
+  private reloadAfterRemoteControl(sessionId: string): void {
+    if (this.activeSessionId !== sessionId) {
+      void this.refreshSessionSummary(sessionId);
+      return;
+    }
+    this.resetChatView(sessionId);
+    this.renderChatChrome();
+    void this.pollChatSession(true);
   }
 
   /** Shows another chat (or none), dropping everything loaded for the current one. */

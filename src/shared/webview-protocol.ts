@@ -15,6 +15,8 @@ export type FromWebview =
   | { type: "openPanel"; target: OpenTarget }
   /** Opens a terminal where the user signs in, or installs the CLI. */
   | { type: "signIn"; provider: SignInProvider; action: "login" | "install" }
+  /** Opens a terminal where this chat can also be followed from a phone. */
+  | { type: "remoteControl"; sessionId: string }
   /** The panel has loaded and can receive `open`. */
   | { type: "ready" };
 
@@ -24,5 +26,7 @@ export type FromHost =
   | { type: "open"; target: OpenTarget }
   /** That terminal was closed, so the sign-in may have changed. */
   | { type: "signInFinished"; provider: SignInProvider }
+  /** That terminal was closed; what was said on the phone is now in the chat, if it synced. */
+  | { type: "remoteControlFinished"; sessionId: string }
   /** Another view started, stopped or removed something. */
   | { type: "changed" };

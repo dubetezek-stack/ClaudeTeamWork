@@ -41,6 +41,7 @@ const REQUIRED_APP_TOOLS = [
   "app_refresh_models",
   "app_update_cli",
   "app_sign_in",
+  "app_remote_control",
   "app_chat_send",
   "app_chat_poll",
   "app_chat_stop",
@@ -1393,7 +1394,7 @@ async function verifyStandaloneMcpAndE2E() {
     }
     recordPass(
       "MCP tools/list metadata",
-      "open_claude_teamwork (aux_pane + global) and all 19 app_* tools (visibility: ['app']) verified"
+      "open_claude_teamwork (aux_pane + global) and all app_* tools (visibility: ['app']) verified"
     );
 
     for (const action of ["get", "clear"]) {
@@ -1911,6 +1912,90 @@ async function verifyStandaloneMcpAndE2E() {
       "Past conversations",
       "app_history_list, app_history_open and app_chat_poll return a Claude Code conversation"
     );
+
+    // Remote Control: only gives the command, then appends what the terminal said
+    const remote = (sessionId, action) =>
+      client.callTool("app_remote_control", { sessionId, action });
+    const refusal = (sessionId) =>
+      remote(sessionId, "start").then(() => "no error", (err) => err.message);
+    const expectRefusal = async (sessionId, expected, name) => {
+      const problem = await refusal(sessionId);
+      assert(expected.test(problem), "@backend", `app_remote_control ${name}`, `Got: ${problem}`);
+    };
+    await expectRefusal("chat_missing", /not found/, "unknown chat");
+    const busy = await client.callTool("app_chat_send", {
+      prompt: "Still answering",
+      model: "sonnet",
+      workspacePath: tmpWorkspace,
+    });
+    await expectRefusal(busy.data.sessionId, /Wait for the answer to finish/, "running chat");
+    await client.callTool("app_chat_delete", { sessionId: busy.data.sessionId });
+    // The fake agy does not exist, so this chat never gets a Claude conversation
+    const noClaude = await client.callTool("app_chat_send", {
+      prompt: "Hello",
+      model: "gemini-4-neon-high",
+      workspacePath: tmpWorkspace,
+    });
+    await expectRefusal(noClaude.data.sessionId, /Send a first message to Claude/, "no conversation");
+    await client.callTool("app_chat_delete", { sessionId: noClaude.data.sessionId });
+
+    const remoteChat = (
+      await client.callTool("app_history_open", {
+        claudeSessionId: nativeSessionId,
+        workspacePath: tmpWorkspace,
+      })
+    ).data;
+    const remoteId = remoteChat.sessionId;
+    const started = (await remote(remoteId, "start")).data;
+    const { model: chatModel } = remoteChat.session;
+    const expectedArgs = [
+      "--resume",
+      nativeSessionId,
+      ...(chatModel === "default" || chatModel.startsWith("gemini") ? [] : ["--model", chatModel]),
+      "--remote-control",
+    ];
+    assert(
+      typeof started?.command === "string" &&
+        [started.command, ...started.args].includes(mockBinPath) &&
+        started.args.slice(started.args.indexOf("--resume")).join(" ") === expectedArgs.join(" ") &&
+        started.cwd === remoteChat.session.workspacePath &&
+        started.env?.PATH &&
+        Object.keys(started.env).length === 1,
+      "@backend",
+      "app_remote_control start",
+      `Unexpected command: ${JSON.stringify({ ...started, env: Object.keys(started?.env ?? {}) })}`
+    );
+    const later = new Date(Date.now() + 1000).toISOString();
+    fs.appendFileSync(
+      path.join(historyDir, `${nativeSessionId}.jsonl`),
+      [
+        { type: "user", message: { role: "user", content: "Question from the phone" } },
+        {
+          type: "assistant",
+          message: { role: "assistant", content: [{ type: "text", text: "Answer to the phone" }] },
+        },
+      ]
+        .map((entry) =>
+          JSON.stringify({ ...entry, sessionId: nativeSessionId, cwd: realWorkspace, timestamp: later })
+        )
+        .join("\n") + "\n",
+      "utf8"
+    );
+    for (const attempt of ["first", "second"]) {
+      const synced = (await remote(remoteId, "sync")).data;
+      const items = (await client.callTool("app_chat_poll", { sessionId: remoteId })).data?.items;
+      const got = (items ?? []).map((it) => `${it.seq} ${it.text}`).join("|");
+      assert(
+        synced?.session?.id === remoteId &&
+          got ===
+            "1 Question from the terminal|2 Answer from the terminal|3 Question from the phone|4 Answer to the phone",
+        "@backend",
+        `app_remote_control ${attempt} sync`,
+        `Unexpected chat: ${got}`
+      );
+    }
+    await client.callTool("app_chat_delete", { sessionId: remoteId });
+    recordPass("app_remote_control", "start command, refusals and append-once sync verified");
 
     // ------------------------------------------------------------------------
     // 6b. End-to-End Multi-Agent Teamwork Engine Check

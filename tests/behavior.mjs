@@ -113,7 +113,7 @@ async function load(entry, copy = "") {
   return import(pathToFileURL(outfile).href);
 }
 
-const { TeamworkEngine, parallelLimit } = await load("teamwork-engine.ts");
+const { TeamworkEngine, parallelLimit, parseLeadPlan } = await load("teamwork-engine.ts");
 const { ReadPool } = await load("read-pool.ts");
 const { leanArgs } = await load("economy.ts");
 const gemini = await load("gemini.ts");
@@ -308,7 +308,7 @@ const tests = {
     assert.deepEqual(used(own, "w2"), [["opus", "medium"]]);
     assert.deepEqual(used(own, "verifier"), [["sonnet", "high"], ["sonnet", "high"]]);
 
-    const off = start("leadchoice-off", scenario, { workerModel: "opus", verifierModel: "opus" });
+    const off = start("leadchoice-off", scenario, { workerModel: "opus", verifierModel: "opus", splitSimple: false });
     await off.finish();
     assert.doesNotMatch(off.calls("lead")[0].prompt, /"model"|"effort"/);
     for (const role of ["w1", "verifier"]) {
@@ -521,7 +521,7 @@ const tests = {
     assert.doesNotMatch(prompt("verifier"), /"api 10"|"base 4"/);
   },
   async "a worker gets a short goal and the plan, and the verifier the full goal"() {
-    const goal = `start ${"x".repeat(1500)} end-of-goal`;
+    const goal = `start ${"x".repeat(9000)} end-of-goal`;
     const lead = planWith([{ ownedFiles: ["a/1.ts"] }, { ownedFiles: ["a/2.ts"], taskTitle: "near" }, { ownedFiles: ["b/3.ts"], taskTitle: "far away" }]);
     const r = start("shortgoal", { lead }, {}, 2, { goal });
     assert.equal((await r.finish()).status, "done");
@@ -531,6 +531,57 @@ const tests = {
     assert.doesNotMatch(prompt, /end-of-goal|far away/);
     assert.match(r.calls("verifier")[0].prompt, /end-of-goal[^]*git diff/);
     assert.doesNotMatch(r.calls("verifier")[0].prompt, /current code around|pasted above/);
+  },
+  async "workers that may touch the same files run one after the other"() {
+    const waits = (a, b) => parseLeadPlan(JSON.stringify({ workers: [{ name: "a", ownedFiles: a }, { name: "b", ownedFiles: b }] }), "g", false, "/w").workers[1].dependsOn.length > 0;
+    for (const [a, b] of [
+      [["src/App.ts"], ["./src/app.ts"]],
+      [["src/ui/"], ["src/ui/main.ts"]],
+      [["src/ui"], ["src/ui/main.ts"]],
+      [["src/ui/*.ts"], ["src/ui/main.ts"]],
+      [["/w/src/a.ts"], ["src/a.ts"]],
+      [[], ["src/a.ts"]],
+    ]) assert.ok(waits(a, b), `${a} and ${b}`);
+    assert.ok(!waits(["src/ui/a.ts"], ["src/ui/b.ts"]));
+    assert.ok(!waits(["src/ui/"], ["src/uix/a.ts"]));
+    // A plan that cannot be read gives two workers with the same goal: never at once
+    assert.deepEqual(parseLeadPlan("no json", "g").workers[1].dependsOn, ["worker-1"]);
+  },
+  async "splitting gives only simple tasks a cheaper model, and fixes them on the workers' own"() {
+    const lead = planWith([{ difficulty: "simple", model: "haiku" }, { difficulty: "normal", model: "haiku" }]);
+    const r = start("splitsimple", { lead, verifier: [{ text: "[fix:@w1] typo" }, {}] }, { workerModel: "opus" });
+    assert.equal((await r.finish()).status, "done");
+    assert.match(r.calls("lead")[0].prompt, /Give a simple part[^]*"model": "haiku \| sonnet"/);
+    const models = (role) => r.calls(role).map((c) => flag(c, "--model"));
+    assert.deepEqual(models("w1"), ["haiku", "opus"]);
+    assert.deepEqual(models("w2"), ["opus"]);
+
+    const off = start("splitsimple-off", { lead }, { workerModel: "opus", splitSimple: false });
+    await off.finish();
+    assert.doesNotMatch(off.calls("lead")[0].prompt, /Give a simple part|"difficulty"/);
+    assert.deepEqual(off.calls("w1").map((c) => flag(c, "--model")), ["opus"]);
+  },
+  async "one audit can send several workers to fix"() {
+    const r = start("twofixes", { verifier: [{ text: "[fix:@w1] [fix:@w2] both wrong" }, {}] });
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.calls("w1").length, 2);
+    assert.equal(r.calls("w2").length, 2);
+    assert.equal(r.calls("verifier").length, 2);
+  },
+  async "the verifier is told about edits outside the owned files, and workers not to discard changes"() {
+    const r = start("stray", { w1: [{ uses: [["Edit", { file_path: "w2.txt", old_string: "a", new_string: "b" }]] }] }, {}, 2, {}, { "w2.txt": "a\n" });
+    assert.equal((await r.finish()).status, "done");
+    assert.match(r.calls("verifier")[0].prompt, /outside the owned files[^]*- @w1: w2\.txt/);
+    assert.match(r.calls("w1")[0].prompt, /Never run `git stash`/);
+  },
+  async "the user is told when a chat is working in the same folder"() {
+    class Busy extends TeamworkEngine {
+      constructor(dir) { super(dir, () => true); }
+    }
+    const r = start("sharedfolder", {}, {}, 2, {}, {}, Busy);
+    const done = await r.finish();
+    assert.equal(done.status, "done");
+    assert.ok(r.poll().board.some((p) => /a Code chat is also working in this folder/.test(p.text)));
   },
   async "attached files are saved and given to every agent"() {
     const file = (name, text) => ({
@@ -1018,7 +1069,7 @@ const tests = {
     assert.match(full, /code around each change[^]*Use Grep[^]*regressions[^]*full typecheck, build and tests/);
     assert.match(full, /\*\*What changed\*\*[^]*\*\*Checks\*\*[^]*\*\*Nothing broken\*\*[^]*\*\*Attention\*\*/);
     assert.match(focused, /Worker reports from before the fix:\n- @w1[^]*- @w2[^]*cover every worker[^]*\*\*What changed\*\*/);
-    assert.match(focused, /Your first report:\n\[fix:@w1\] typo in the title[^]*Fix summary: \[done\] fixed the typo[^]*Check the fix/);
+    assert.match(focused, /Your first report:\n\[fix:@w1\] typo in the title[^]*Fix summary: \[done\] fixed the typo[^]*Check each fix/);
     assert.doesNotMatch(focused, /Worker Deliverables:/);
 
     // w2 is free and starts at once; w1 is busy with the fix, so its message waits in line

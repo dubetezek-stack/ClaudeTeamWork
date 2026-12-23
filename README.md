@@ -30,6 +30,8 @@ Both share the same engine and interface. The extension keeps sessions and runs 
 2. **Teamwork Mode (Parallel Multi-Agent Claude Swarm)**
    - **`@lead` Planner** inspects your workspace and decides how many workers it needs, up to 50, and gives each one files that no other touches (`ownedFiles`, task briefs, and verification criteria).
    - **Parallel `@worker-*` Agents** execute concurrently via your local `claude` CLI while the conversation shows what each one is doing.
+   - **Split simple tasks** (in **Team options**, on by default): `@lead` uses one worker unless parts of the work are independent, and keeps the same feature with one worker. A simple, independent part that is large enough gets its own worker on a cheaper model, also with Efficiency mode off; a failed check sends its fix back to the model of **Workers**. Turned off, the team splits only to run independent parts at the same time.
+   - **No shared files at once**: workers that may touch the same files (same file, folder or pattern, or no files listed) run one after the other. Workers are told not to discard changes with git, `@verifier` is told about edits outside a worker's files and can send more than one worker to fix, and you are warned when another team or a Code chat is working in the same folder.
    - **`@verifier` Auditor** inspects modified files, diffs, and tests against the briefs — automatically triggering a targeted worker fix loop if issues are found before marking `[verified]`. It also checks the code that uses what changed, looks for regressions, runs the project's checks, and ends with a summary of what each worker changed.
    - **Simple requests**: for a very simple request, `@lead` can do the work itself instead of creating workers, and it answers plain questions directly. If your prompt asks to split the work or for a team, it always splits. `@verifier` normally still checks the result; the lead skips it only when it did a trivial task itself and checked it. When workers do the work, `@verifier` always runs. In Efficiency mode, the lead can also do a very simple request on a cheaper model. If your prompt asks not to lower the model, it keeps its own. If `@verifier` finds a problem, the fix runs on the lead's selected model.
    - **One conversation**: the tab works like the **Code** tab, with the same input at the bottom. Your goal, the plan, each agent's result and the final check appear as messages.
@@ -133,6 +135,15 @@ Click **Past conversations** in the **Code** tab, or type `/resume`, to find and
 - Search by title or first message, then click a chat to open it. Your next message continues that same conversation.
 - Removing a chat from the panel does not delete Claude Code's own history. The chat stays available in the terminal.
 
+## Remote Control (follow a chat from your phone)
+
+In the **Code** tab, type `/remote-control` (or `/rc`) to open the current chat in a terminal with Claude Code's Remote Control. The terminal shows a link: open it in the Claude app or at claude.ai/code to follow the chat and answer it. When you close the terminal, the messages exchanged on the phone come back to the panel.
+
+- You must be signed in with a Claude account. It does not work with an API key.
+- The computer must stay on, and the terminal open.
+- It works for chats that Claude has already answered, not for Teamwork runs.
+- While the terminal is open, the panel does not send messages in that chat.
+
 ## The Input Box
 
 The same in the **Code** and **Teamwork** tabs. In Teamwork, attached files are copied to the extension's data folder, outside your project, and the agents read them from there.
@@ -178,7 +189,7 @@ Click the model name to open the menu. Claude and Gemini models are in one list,
 
 - **Effort** sets how much the model thinks. Higher effort spends more tokens. The bar has a dot for each level and changes with the selected AI: Claude goes from Default to Max, and Gemini shows only the levels that the chosen model has. In **Teamwork** with a Gemini model, a second bar sets the effort of the lead and the verifier, which stay on Claude.
 - **Context window** sets the size at which Claude summarizes the conversation: automatic, 200k, 400k, 600k or 1M tokens. A smaller size spends fewer tokens, and it is never more than the model allows. It also applies to the Claude agents of a team, but not to Gemini. **Automatic** follows Claude Code and any size you saved there.
-- **Efficiency mode** saves tokens by using cheaper Claude models where it can. The model you select is the strongest one used. The button shows it, for example `Efficiency (Sonnet 5.6 - Low)`. Choosing cheaper models and efforts happens only in Efficiency mode. With it off, the lead, workers and verifier always use the models selected in **Team options**.
+- **Efficiency mode** saves tokens by using cheaper Claude models where it can. The model you select is the strongest one used. The button shows it, for example `Efficiency (Sonnet 5.6 - Low)`. Choosing cheaper models and efforts happens in Efficiency mode. With it off, the lead, workers and verifier use the models selected in **Team options**, except for simple tasks when **Split simple tasks** is on.
   - In **Teamwork**, the selected model runs the lead. The lead gives simpler tasks to cheaper models, even inside one file. No worker or verifier runs on a stronger model than the selected one.
   - In the **Code** tab, **Plan** uses the selected model. **Edit**, **Auto** and **Full** use Sonnet, or the selected model if it is cheaper.
   - If no Claude model is selected, Opus is the limit.

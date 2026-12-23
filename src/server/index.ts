@@ -180,6 +180,7 @@ class ConfigStore {
       effort: "default",
       contextWindow: "auto",
       economy: false,
+      splitSimple: true,
       parallelWorkers: 0,
       useNativeAgentTeams: false,
       customModelIds: [],
@@ -221,6 +222,7 @@ class ConfigStore {
         contextWindow:
           CONTEXT_WINDOWS.find((c) => c === parsed.contextWindow) ?? defaults.contextWindow,
         economy: parsed.economy === true,
+        splitSimple: parsed.splitSimple !== false,
         parallelWorkers:
           typeof parsed.parallelWorkers === "number"
             ? clampParallel(parsed.parallelWorkers)
@@ -273,6 +275,7 @@ class ConfigStore {
       effort: config.effort,
       contextWindow: config.contextWindow,
       economy: config.economy,
+      splitSimple: config.splitSimple,
       parallelWorkers: config.parallelWorkers,
       useNativeAgentTeams: config.useNativeAgentTeams,
       hasApiKey: Boolean(
@@ -294,6 +297,7 @@ class ConfigStore {
     effort?: EffortSetting;
     contextWindow?: ContextWindow;
     economy?: boolean;
+    splitSimple?: boolean;
     parallelWorkers?: number;
     useNativeAgentTeams?: boolean;
     anthropicApiKey?: string;
@@ -327,6 +331,7 @@ class ConfigStore {
     if (patch.effort) this.config.effort = patch.effort;
     if (patch.contextWindow) this.config.contextWindow = patch.contextWindow;
     if (patch.economy !== undefined) this.config.economy = patch.economy;
+    if (patch.splitSimple !== undefined) this.config.splitSimple = patch.splitSimple;
     if (typeof patch.parallelWorkers === "number" && !Number.isNaN(patch.parallelWorkers)) {
       this.config.parallelWorkers = clampParallel(patch.parallelWorkers);
     }
@@ -380,6 +385,7 @@ const SaveConfigInputSchema = z.object({
   effort: z.enum(EFFORT_SETTINGS).optional(),
   contextWindow: z.enum(CONTEXT_WINDOWS).optional(),
   economy: z.boolean().optional(),
+  splitSimple: z.boolean().optional(),
   permissionMode: PermissionModeSchema.optional(),
   parallelWorkers: z.number().min(0).max(MAX_PARALLEL_WORKERS).optional(),
   useNativeAgentTeams: z.boolean().optional(),
@@ -426,6 +432,11 @@ const PlanUsageInputSchema = z.object({
 const SignInInputSchema = z.object({
   provider: z.enum(["claude", "gemini"]),
   action: z.enum(["login", "install", "check"]),
+});
+
+const RemoteControlInputSchema = z.object({
+  sessionId: z.string().min(1),
+  action: z.enum(["start", "sync"]),
 });
 
 const VoiceInputSchema = z.object({
@@ -518,7 +529,7 @@ async function main(): Promise<void> {
   initPlanLimits(configDir);
   const modelEngine = new ModelDiscoveryEngine(configDir);
   const chatManager = new ChatSessionManager(dataDir);
-  const teamworkEngine = new TeamworkEngine(dataDir);
+  const teamworkEngine = new TeamworkEngine(dataDir, (folder) => chatManager.isWorkingIn(folder));
   const voice = new VoiceInput();
 
   // Trigger non-blocking background refresh on startup if cache > 6 hours old
@@ -579,6 +590,29 @@ async function main(): Promise<void> {
     return { cli, updated: cli.version !== before.version, output };
   };
 
+  /** Only what a terminal needs to find the CLIs; never the API key. */
+  const terminalEnv = () => {
+    const { PATH = "", NoDefaultCurrentDirectoryInExePath: noCwd } = buildEnrichedEnv();
+    return { PATH, ...(noCwd ? { NoDefaultCurrentDirectoryInExePath: noCwd } : {}) };
+  };
+
+  const remoteControl = async ({ sessionId, action }: z.infer<typeof RemoteControlInputSchema>) => {
+    if (action === "sync") return chatManager.syncRemoteControl(sessionId);
+    const { claudeSessionId, model, workspacePath } = chatManager.remoteControlTarget(sessionId);
+    const claude = locateClaudeBinary();
+    if (!claude) throw new Error("Claude Code was not found. Install it first.");
+    const ownModel = model !== "default" && !isGeminiModel(model);
+    const command = buildTerminalCommand(claude, [
+      "--resume",
+      claudeSessionId,
+      ...(ownModel ? ["--model", model] : []),
+      // Last: it takes an optional name
+      "--remote-control",
+    ]);
+    chatManager.markRemoteControlStarted(sessionId);
+    return { ...command, env: terminalEnv(), cwd: workspacePath };
+  };
+
   const signIn = async ({ provider, action }: z.infer<typeof SignInInputSchema>) => {
     if (action === "check") {
       if (provider === "gemini") return { ...(await getGeminiInfo(true)) };
@@ -586,8 +620,7 @@ async function main(): Promise<void> {
       return { cli: await detectClaudeCli(configStore.getRaw().anthropicApiKey, true) };
     }
     // The editor runs these in a terminal, where the user can see and answer them
-    const { PATH = "", NoDefaultCurrentDirectoryInExePath: noCwd } = buildEnrichedEnv();
-    const env = { PATH, ...(noCwd ? { NoDefaultCurrentDirectoryInExePath: noCwd } : {}) };
+    const env = terminalEnv();
     if (action === "install") {
       return { ...buildInstallCommand(process.platform, provider), env };
     }
@@ -729,6 +762,7 @@ async function main(): Promise<void> {
               effort: { type: "string", enum: [...EFFORT_SETTINGS] },
               contextWindow: { type: "string", enum: [...CONTEXT_WINDOWS] },
               economy: { type: "boolean" },
+              splitSimple: { type: "boolean" },
               permissionMode: { type: "string", enum: ["plan", "edit", "auto", "full"] },
               parallelWorkers: { type: "number" },
               useNativeAgentTeams: { type: "boolean" },
@@ -769,6 +803,20 @@ async function main(): Promise<void> {
               action: { type: "string", enum: ["login", "install", "check"] },
             },
             required: ["provider", "action"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_remote_control",
+          description:
+            "start: give the terminal command that opens a chat with Claude Code Remote Control. Starts nothing itself. sync: after that terminal closes, add its messages to the chat.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              sessionId: { type: "string" },
+              action: { type: "string", enum: ["start", "sync"] },
+            },
+            required: ["sessionId", "action"],
           },
           _meta: APP_ONLY_META,
         },
@@ -1064,6 +1112,10 @@ async function main(): Promise<void> {
 
         case "app_sign_in": {
           return formatAppToolResponse(await signIn(SignInInputSchema.parse(args)));
+        }
+
+        case "app_remote_control": {
+          return formatAppToolResponse(await remoteControl(RemoteControlInputSchema.parse(args)));
         }
 
         case "app_chat_send": {

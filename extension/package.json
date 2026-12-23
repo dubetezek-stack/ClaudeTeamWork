@@ -2,7 +2,7 @@
   "name": "claude-teamwork",
   "displayName": "Claude Teamwork",
   "description": "A team of Claude agents working on your project: a lead plans, workers build in parallel, a verifier checks. Runs on your own Claude Code account.",
-  "version": "1.23.0",
+  "version": "1.25.0",
   "publisher": "local",
   "author": { "name": "Eduardo Betezek Monteiro" },
   "private": true,

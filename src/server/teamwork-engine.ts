@@ -77,6 +77,7 @@ import {
   type TeamRunSummary,
   type TokenUsage,
 } from "./types";
+import { filesOverlap, isOwned } from "./file-overlap";
 
 export interface PlannedWorkerSpec {
   name: string;
@@ -137,7 +138,7 @@ function filesSection(files: TeamRunRecord["files"]): string[] {
   return ["", FILES_HEADER, ...files.map((f) => `- ${f.path} (${f.name})`)];
 }
 
-const MAX_WORKER_GOAL_CHARS = 800;
+const MAX_WORKER_GOAL_CHARS = 8_000;
 const MAX_WORKER_PLAN_CHARS = 600;
 
 const LEAD_TASK_RULES = [
@@ -159,12 +160,27 @@ function cheaperLeadRules(models: string[]): string[] {
 
 const ANSWER_FORMAT = `output ONLY {"answer": "<your answer, in Markdown>"} and nothing else`;
 
-const TEAM_SIZE_RULES = [
-  `You decide how many workers the team has, from 1 to ${MAX_TEAM_SIZE}. If the user says how many agents or workers to use, plan that many. Otherwise:`,
-  `- When you plan workers, prefer to split. Separate the work by concern and by difficulty into focused tasks of about 1 to 3 files and few steps, even when they are in the same code or the same file. Every step of an agent sends its whole conversation again, so one long task costs much more than several short ones.`,
-  `- Give the simple parts (texts, renames, styles, docs, small specified edits) to their own worker, so that a cheaper model can do them. When two tasks change the same file, use "dependsOn" to run them one after the other, and give the exact line ranges in "context" so that nobody reads the whole file.`,
-  `- Use a single worker only when the request is too much for "leadTask" but its parts cannot be described separately.`,
-];
+/** How the lead divides the work; `splitSimple` also gives simple parts to cheaper models. */
+function teamSizeRules(splitSimple: boolean): string[] {
+  return [
+    `You decide how many workers the team has, from 1 to ${MAX_TEAM_SIZE}. If the user asks for a team or says how many agents or workers to use, plan that. Otherwise:`,
+    `- Use one worker, unless parts of the work are independent. Never give the same feature or the same piece of code to different workers.`,
+    ...(splitSimple
+      ? [
+          `- Give a simple part (texts, renames, styles, docs, small specified edits) to its own worker when a cheaper model can do it without depending on the rest, and it is large enough to pay for a new conversation. Keep tiny changes with the related work.`,
+        ]
+      : [`- Split only when independent parts are large enough to gain from running at the same time.`]),
+    `- A really large job may still be split into stages that run one after the other with "dependsOn". Give the exact line ranges in "context" so that nobody reads a whole file.`,
+  ];
+}
+
+/** Without efficiency mode, only the simple tasks may go below the workers' model. */
+function splitModelRules(models: string[], workerModel: string): string[] {
+  return [
+    `- Set "difficulty" for each worker: "simple", "normal" or "hard". Only a "simple" one runs on a cheaper model: you may set its "model" to ${models.map((m) => `"${m}"`).join(" or ")}. The others run on "${workerModel}".`,
+    `- If the user asks not to lower or change the model, mark no worker "simple".`,
+  ];
+}
 
 const DEPENDENCY_RULES = [
   `CRITICAL RULE: Workers that run at the same time must NEVER own the same file. Give the same file to two workers only when one depends on the other, directly or through a chain.`,
@@ -234,6 +250,7 @@ const WORKING_RULES = [
   `- Do not read a file again after editing it.`,
   `- Run only the checks that concern your task; @verifier runs the full ones.`,
   `- Stop when the assignment is done. Keep the final report under 900 characters.`,
+  `- Others may be changing this project too. Never run \`git stash\`, \`checkout\`, \`switch\`, \`restore\`, \`reset\` or \`clean\`, or otherwise discard or set aside changes you did not make, unless the user's request asks for it.`,
 ];
 
 const MAX_EARLIER_REQUESTS_CHARS = 3_000;
@@ -321,7 +338,8 @@ function extractJsonSubstring(text: string): unknown | null {
 export function parseLeadPlan(
   rawText: string,
   goal: string,
-  geminiReady = false
+  geminiReady = false,
+  workspacePath = ""
 ): ParsedLeadPlan {
   const parsed = extractJsonSubstring(rawText);
   const usedNames = new Set<string>();
@@ -442,7 +460,8 @@ export function parseLeadPlan(
     (wantedDependencies.get(worker) ?? []).flatMap((raw) => {
       const key = plainName(raw);
       return finalNames.get(key) ?? workers.find((w) => w.name === key)?.name ?? [];
-    })
+    }),
+    workspacePath
   );
   return { workers, verificationCriteria, leadNotes, sharedNotes, verifierChoice };
 }
@@ -507,8 +526,12 @@ function dependencyChain(
   return chain;
 }
 
-/** Fills in dependsOn without circles, and puts workers that share a file one after the other. */
-function linkWorkers(workers: PlannedWorkerSpec[], wanted: (name: string) => string[]): void {
+/** Fills in dependsOn without circles, and puts workers that may share a file one after the other. */
+function linkWorkers(
+  workers: PlannedWorkerSpec[],
+  wanted: (name: string) => string[],
+  root: string
+): void {
   const dependsOn = (a: string, b: string) => dependencyChain(a, workers).has(b);
   for (const worker of workers) {
     for (const name of wanted(worker.name)) {
@@ -516,10 +539,9 @@ function linkWorkers(workers: PlannedWorkerSpec[], wanted: (name: string) => str
       if (!dependsOn(name, worker.name)) worker.dependsOn.push(name);
     }
   }
-  const files = workers.map((w) => new Set(w.ownedFiles.map(plainPath)));
   workers.forEach((later, i) => {
-    workers.slice(0, i).forEach((earlier, j) => {
-      if (![...files[i]].some((f) => files[j].has(f))) return;
+    workers.slice(0, i).forEach((earlier) => {
+      if (!filesOverlap(later.ownedFiles, earlier.ownedFiles, root)) return;
       if (dependsOn(later.name, earlier.name) || dependsOn(earlier.name, later.name)) return;
       later.dependsOn.push(earlier.name);
     });
@@ -544,6 +566,7 @@ export interface StartTeamInput {
   workerModel?: string;
   verifierModel?: string;
   parallelWorkers?: number;
+  splitSimple?: boolean;
   permissionMode?: PermissionMode;
   useNativeAgentTeams?: boolean;
   attachments?: AttachmentInput[];
@@ -562,6 +585,8 @@ export interface TeamDefaults {
   permissionMode: PermissionMode;
   effort?: EffortSetting;
   economy?: boolean;
+  /** Lets the lead give simple, independent parts to cheaper models. On unless turned off. */
+  splitSimple?: boolean;
   contextWindow?: ContextWindow;
   useNativeAgentTeams: boolean;
   anthropicApiKey?: string;
@@ -587,6 +612,7 @@ function resolveTeamSettings(input: Omit<StartTeamInput, "goal">, defaults: Team
         ? capModel(VERIFIER.model, ceiling)
         : claudeOnly(input.verifierModel?.trim() || defaults.verifierModel),
       parallelWorkers: input.parallelWorkers ?? defaults.parallelWorkers ?? 0,
+      splitSimple: input.splitSimple ?? defaults.splitSimple ?? true,
       permissionMode: input.permissionMode || defaults.permissionMode || "edit",
       useNativeAgentTeams: input.useNativeAgentTeams ?? defaults.useNativeAgentTeams ?? false,
       economy,
@@ -618,6 +644,8 @@ interface InternalRunState {
   followUps: Map<Promise<void>, string>;
   /** Counts worker turns started by user messages, so the audit can be repeated. */
   userEdits: number;
+  /** Files each member edited outside its own ones, for @verifier to check. */
+  strayEdits: Map<string, Set<string>>;
   /** Why the run cannot count as successful, apart from failed workers. */
   runProblem?: string;
 }
@@ -686,6 +714,33 @@ function doesWork(run: TeamRunRecord["run"], member: TeamMember): boolean {
   return member.role === "worker" || (member.role === "lead" && Boolean(run.leadWorks));
 }
 
+function noteStrayEdit(
+  state: InternalRunState,
+  member: TeamMember,
+  tool: string,
+  input: Record<string, unknown>
+): void {
+  const file = input.file_path;
+  if (member.role !== "worker" || !["Edit", "MultiEdit", "Write"].includes(tool)) return;
+  if (typeof file !== "string" || member.ownedFiles.length === 0) return;
+  const root = state.record.run.workspacePath;
+  const relative = path.relative(root, path.resolve(root, file));
+  // Outside the project, such as a temporary file
+  if (relative.startsWith("..") || path.isAbsolute(relative)) return;
+  if (isOwned(relative, member.ownedFiles, root)) return;
+  const files = state.strayEdits.get(member.name) ?? new Set<string>();
+  state.strayEdits.set(member.name, files.add(relative));
+}
+
+function strayEditsSection(state: InternalRunState): string[] {
+  if (state.strayEdits.size === 0) return [];
+  return [
+    ``,
+    `Edits outside the owned files (check that they did not break or undo another worker's work):`,
+    ...[...state.strayEdits].map(([name, files]) => `- @${name}: ${[...files].join(", ")}`),
+  ];
+}
+
 /** It stays in the team, because a later request may need it. */
 function skipVerifier(verifier: TeamMember, reason: string): void {
   verifier.status = "skipped";
@@ -713,6 +768,7 @@ function newRunState(record: TeamRunRecord): InternalRunState {
     inbox: new Map(),
     followUps: new Map(),
     userEdits: 0,
+    strayEdits: new Map(),
   };
 }
 
@@ -722,7 +778,11 @@ export class TeamworkEngine {
   public readonly sharedContext: SharedContext;
   private runs = new Map<string, InternalRunState>();
 
-  constructor(dataDir: string) {
+  constructor(
+    dataDir: string,
+    /** Whether a chat is changing this folder now. */
+    private readonly chatBusy: (workspacePath: string) => boolean = () => false
+  ) {
     preparePrivateDataDir(dataDir);
     this.runsFilePath = path.join(dataDir, "team-runs.json");
     this.attachmentsDir = path.resolve(dataDir, "team-attachments");
@@ -934,10 +994,31 @@ export class TeamworkEngine {
       return { runId, status: record.run.status };
     }
 
+    this.warnIfShared(state);
     this.saveRuns();
     void this.orchestrateRun(state, binaryPath, defaults);
 
     return { runId, status: record.run.status };
+  }
+
+  /** Two agents writing in one folder can undo each other, so the user is told. */
+  private warnIfShared(state: InternalRunState): void {
+    const { id, workspacePath } = state.record.run;
+    const otherTeam = [...this.runs.values()].some(
+      ({ record: { run } }) =>
+        run.id !== id &&
+        run.workspacePath === workspacePath &&
+        ["planning", "executing", "verifying", "fixing"].includes(run.status)
+    );
+    const others = [otherTeam && "another team", this.chatBusy(workspacePath) && "a Code chat"].filter(Boolean);
+    if (others.length === 0) return;
+    this.postBoard(
+      state,
+      "lead",
+      "user",
+      "progress",
+      `@user Warning: ${others.join(" and ")} is also working in this folder. Changes to the same files can overwrite each other.`
+    );
   }
 
   private async orchestrateRun(
@@ -971,6 +1052,12 @@ export class TeamworkEngine {
       const models = allowedModels(record.run.leadModel);
       // The verifier is not offered Haiku unless nothing else is allowed
       const verifierModels = models.length > 1 ? models.slice(1) : models;
+      // Outside efficiency mode, the models a simple task may go down to
+      const workerCeiling = ceilingModel(record.run.workerModel);
+      const cheaperWorkers =
+        record.run.splitSimple && !record.run.economy && !allGemini
+          ? allowedModels(workerCeiling).filter((m) => capModel(m, workerCeiling) !== workerCeiling)
+          : [];
       const efforts = (offered: string[]) =>
         allowedEfforts(offered, record.run.leadModel, userEffort).join(" | ");
       const leadPrompt = async () => {
@@ -1001,7 +1088,8 @@ export class TeamworkEngine {
             : [
                 `- In this run you cannot run commands, not even in "leadTask", but @verifier may. So keep "verify" true when the work needs a check, a build or an install.`,
               ]),
-          ...TEAM_SIZE_RULES,
+          ...teamSizeRules(Boolean(record.run.splitSimple)),
+          ...(cheaperWorkers.length > 0 ? splitModelRules(cheaperWorkers, record.run.workerModel) : []),
           ...(record.run.economy ? economyPlanningRules(models, record.run.leadModel, lead.effort!) : []),
           ...(!geminiReady ? [] : allGemini ? ALL_GEMINI_PLANNING_RULES : GEMINI_PLANNING_RULES),
           ...DEPENDENCY_RULES,
@@ -1029,7 +1117,12 @@ export class TeamworkEngine {
                 `      "model": "${models.join(" | ")}",`,
                 `      "effort": "${efforts(models)}",`,
               ]
-            : []),
+            : cheaperWorkers.length > 0
+              ? [
+                  `      "difficulty": "simple | normal | hard",`,
+                  `      "model": "${cheaperWorkers.join(" | ")}",`,
+                ]
+              : []),
           ...(geminiReady && !allGemini ? [`      "agent": "claude | gemini",`] : []),
           `      "dependsOn": ["worker-name"],`,
           `      "context": [{"file": "relative/path.ts", "lines": "120-180", "note": "why it matters"}],`,
@@ -1108,7 +1201,12 @@ export class TeamworkEngine {
         return;
       }
 
-      const plan = parseLeadPlan(leadOut.assistantText, goal, geminiReady);
+      const plan = parseLeadPlan(
+        leadOut.assistantText,
+        goal,
+        geminiReady,
+        record.run.workspacePath
+      );
       this.sharedContext.saveNotes(record.run.workspacePath, lead.name, plan.sharedNotes);
       const access = workerAccess(record.run.permissionMode);
       record.run.leadWorks = Boolean(plan.leadTask);
@@ -1172,7 +1270,17 @@ export class TeamworkEngine {
                   ...chooseForTask(spec.difficulty, userEffort, spec.choice, record.run.leadModel),
                   difficulty: spec.difficulty,
                 }
-              : { model: allGemini ? "default" : record.run.workerModel, effort: lead.effort }),
+              : spec.difficulty === "simple" && cheaperWorkers.length > 0
+                ? {
+                    ...chooseForTask(
+                      "simple",
+                      userEffort,
+                      cheaperWorkers.includes(spec.choice.model ?? "") ? spec.choice : {},
+                      workerCeiling
+                    ),
+                    difficulty: spec.difficulty,
+                  }
+                : { model: allGemini ? "default" : record.run.workerModel, effort: lead.effort }),
           status: "waiting",
           taskTitle: spec.taskTitle,
           ownedFiles: spec.ownedFiles,
@@ -1695,7 +1803,7 @@ export class TeamworkEngine {
     const { record } = state;
     /** The audit that asked for a fix, so that the next one only checks the fix. */
     let firstAudit:
-      | { report: string; reports: string; fixed: TeamMember; edits: number }
+      | { report: string; reports: string; fixed: TeamMember[]; edits: number }
       | undefined;
 
     while (!state.cancelled) {
@@ -1742,14 +1850,16 @@ export class TeamworkEngine {
               `You already audited this work and asked for a fix. Your first report:`,
               firstAudit.report,
               ``,
-              `@${firstAudit.fixed.name} (${firstAudit.fixed.status}) then replied. Owned files: ${firstAudit.fixed.ownedFiles.join(", ") || "(assigned slice)"}`,
-              `Fix summary: ${firstAudit.fixed.summary || "(no summary)"}`,
+              ...firstAudit.fixed.flatMap((fixed) => [
+                `@${fixed.name} (${fixed.status}) then replied. Owned files: ${fixed.ownedFiles.join(", ") || "(assigned slice)"}`,
+                `Fix summary: ${fixed.summary || "(no summary)"}`,
+              ]),
               ``,
               ``,
               `Worker reports from before the fix:`,
               firstAudit.reports,
               ``,
-              `Check the fix and what it can affect, rerun the checks it can affect, and run those your first report did not list as passed. Do not audit the rest again, but your final report must still cover every worker.`,
+              `Check each fix and what it can affect, rerun the checks it can affect, and run those your first report did not list as passed. Do not audit the rest again, but your final report must still cover every worker.`,
             ]
           : [
               ...(record.run.leadWorks
@@ -1757,6 +1867,7 @@ export class TeamworkEngine {
                 : []),
               `Worker Deliverables:`,
               workerReports,
+              ...strayEditsSection(state),
             ];
 
       const changedCode = () =>
@@ -1795,7 +1906,7 @@ export class TeamworkEngine {
         `- Make independent tool calls together in one step, and run each full check once. Do not build new test tools when existing tests cover the change.`,
         `- If everything satisfies the goal and briefs, start your response with "[verified]" followed by the report described below.`,
         record.run.fixRound < 1
-          ? `- If a specific worker introduced a concrete bug or missed a requirement, start your response with "[fix:@<worker-name>]" followed by exact actionable feedback for that worker. List every problem you found, which checks passed, and what you confirmed each worker changed.`
+          ? `- If a specific worker introduced a concrete bug or missed a requirement, start your response with "[fix:@<worker-name>]" followed by exact actionable feedback for that worker. When more than one worker must fix something, start with one tag for each, such as "[fix:@a] [fix:@b]", and say what each one must fix. List every problem you found, which checks passed, and what you confirmed each worker changed.`
           : `- This is the final pass. If a problem remains, start your response with "[failed]" followed by what is still wrong.`,
         `- Your response must start with one of these tags. Never report [verified] if a worker's deliverable is missing or broken.`,
         `- A [verified] or [failed] report is concise, in the language of the user's request (the tag stays as it is). Right after the tag come any steps the project's instructions require in the first line, then:`,
@@ -1842,99 +1953,111 @@ export class TeamworkEngine {
       // The user had a worker change files during the audit, so audit again.
       if (state.userEdits !== editsBefore) continue;
 
-      const fixDirective =
+      const fixes =
         record.run.fixRound < 1
-          ? parseVerifierFixTarget(verRes.assistantText, workerMembers)
-          : null;
+          ? parseVerifierFixTargets(verRes.assistantText, workerMembers)
+          : [];
 
-      if (fixDirective) {
+      if (fixes.length > 0) {
         firstAudit = {
           report: verRes.assistantText.trim(),
           reports: workerReports,
-          fixed: fixDirective.worker,
+          fixed: fixes.map((f) => f.worker),
           edits: editsBefore,
         };
         record.run.fixRound += 1;
         record.run.status = "fixing";
         verifier.status = "waiting";
-        verifier.currentActivity = `Waiting on fix from @${fixDirective.worker.name}`;
+        verifier.currentActivity = `Waiting on fix from ${mentions(fixes.map((f) => f.worker.name))}`;
 
-        this.postBoard(
-          state,
-          "verifier",
-          fixDirective.worker.name,
-          "verify",
-          `@${fixDirective.worker.name} [fix requested] ${fixDirective.feedback}`
-        );
-        this.saveRuns();
-
-        const targetWorker = fixDirective.worker;
-        if (!state.stoppedMembers.has(targetWorker.name) && !state.cancelled) {
-          // A lead that did the work on a cheaper model fixes it on its own one
-          if (targetWorker.role === "lead" && record.run.leadPlan) {
-            const { model, effort } = record.run.leadPlan;
-            Object.assign(targetWorker, { model, effort, activeModel: undefined });
-          }
-          // Gemini workers have one model, and the lead's is the user's choice
-          if (record.run.economy && targetWorker.provider !== "gemini" && targetWorker.role !== "lead") {
-            targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
-            targetWorker.model = strongerModel(targetWorker.model, record.run.leadModel);
-            // The stronger model may be the lead's own, which allows less effort
-            targetWorker.effort = capEffort(
-              targetWorker.effort ?? "medium",
-              targetWorker.model,
-              record.run.leadModel,
-              record.members.find((m) => m.name === "lead")!.effort
-            );
-          }
-          const fixPrompt = [
-            `[TEAMWORK_ROLE: @${targetWorker.name}]`,
-            `@verifier audited your changes and reported an issue to fix:`,
-            fixDirective.feedback,
-            ``,
-            `Fix the issue within your owned files (${targetWorker.ownedFiles.join(", ") || "your assigned scope"}) and reply starting with "[done] <summary of fix>".`,
-          ].join("\n");
-
-          const fixRes = await this.runTurnWithInbox({
+        // One at a time, so that two fixes never write together
+        for (const fixDirective of fixes) {
+          this.postBoard(
             state,
-            member: targetWorker,
-            prompt: fixPrompt,
-            ...access,
-            binaryPath,
-            configuredApiKey,
-            resumeSession: true,
-            textReply: true,
-          });
+            "verifier",
+            fixDirective.worker.name,
+            "verify",
+            `@${fixDirective.worker.name} [fix requested] ${fixDirective.feedback}`
+          );
+          this.saveRuns();
 
-          if (fixRes.stopped) {
-            targetWorker.status = "stopped";
-          } else if (!state.cancelled) {
-            if (fixRes.ok) {
-              targetWorker.status = "done";
-              targetWorker.currentActivity = "Fix applied";
-              targetWorker.summary = extractConciseDoneSummary(
-                fixRes.assistantText,
-                targetWorker.taskTitle
-              );
-              this.postBoard(
-                state,
-                targetWorker.name,
-                "verifier",
-                "done",
-                `@verifier [done] ${targetWorker.summary}`
-              );
-            } else {
-              targetWorker.status = "error";
-              targetWorker.summary = fixRes.error || "Fix attempt failed";
-              this.postBoard(
-                state,
-                targetWorker.name,
-                "verifier",
-                "error",
-                `@verifier Fix attempt failed: ${fixRes.error || "unknown error"}`
+          const targetWorker = fixDirective.worker;
+          if (!state.stoppedMembers.has(targetWorker.name) && !state.cancelled) {
+            // A lead that did the work on a cheaper model fixes it on its own one
+            if (targetWorker.role === "lead" && record.run.leadPlan) {
+              const { model, effort } = record.run.leadPlan;
+              Object.assign(targetWorker, { model, effort, activeModel: undefined });
+            }
+            // Gemini workers have one model, and the lead's is the user's choice
+            if (!record.run.economy && targetWorker.difficulty) {
+              // A simple task on a cheaper model is fixed on the workers' own one
+              Object.assign(targetWorker, {
+                model: record.run.workerModel,
+                effort: record.members.find((m) => m.name === "lead")!.effort,
+                difficulty: undefined,
+                activeModel: undefined,
+              });
+            }
+            if (record.run.economy && targetWorker.provider !== "gemini" && targetWorker.role !== "lead") {
+              targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
+              targetWorker.model = strongerModel(targetWorker.model, record.run.leadModel);
+              // The stronger model may be the lead's own, which allows less effort
+              targetWorker.effort = capEffort(
+                targetWorker.effort ?? "medium",
+                targetWorker.model,
+                record.run.leadModel,
+                record.members.find((m) => m.name === "lead")!.effort
               );
             }
-            this.saveRuns();
+            const fixPrompt = [
+              `[TEAMWORK_ROLE: @${targetWorker.name}]`,
+              `@verifier audited your changes and reported an issue to fix:`,
+              fixDirective.feedback,
+              ``,
+              `Fix what concerns your work, within your owned files (${targetWorker.ownedFiles.join(", ") || "your assigned scope"}) and reply starting with "[done] <summary of fix>".`,
+            ].join("\n");
+
+            const fixRes = await this.runTurnWithInbox({
+              state,
+              member: targetWorker,
+              prompt: fixPrompt,
+              ...access,
+              binaryPath,
+              configuredApiKey,
+              resumeSession: true,
+              textReply: true,
+            });
+
+            if (fixRes.stopped) {
+              targetWorker.status = "stopped";
+            } else if (!state.cancelled) {
+              if (fixRes.ok) {
+                targetWorker.status = "done";
+                targetWorker.currentActivity = "Fix applied";
+                targetWorker.summary = extractConciseDoneSummary(
+                  fixRes.assistantText,
+                  targetWorker.taskTitle
+                );
+                this.postBoard(
+                  state,
+                  targetWorker.name,
+                  "verifier",
+                  "done",
+                  `@verifier [done] ${targetWorker.summary}`
+                );
+              } else {
+                targetWorker.status = "error";
+                targetWorker.summary = fixRes.error || "Fix attempt failed";
+                this.postBoard(
+                  state,
+                  targetWorker.name,
+                  "verifier",
+                  "error",
+                  `@verifier Fix attempt failed: ${fixRes.error || "unknown error"}`
+                );
+              }
+              this.saveRuns();
+            }
           }
         }
         // Loop back for final verification pass
@@ -2082,6 +2205,7 @@ export class TeamworkEngine {
               : {};
           // Now, while an edit is not on disk yet
           state.pool.observe(member.name, name, input);
+          noteStrayEdit(state, member, name, input);
           const { label, command } = describeToolCall(name, input);
           out.addTool(label, command);
           return;
@@ -2655,6 +2779,7 @@ export class TeamworkEngine {
 
     const metas = prepared.map((a) => a.meta);
     this.postBoard(state, "user", "team", "brief", `@team ${request}`, metas);
+    this.warnIfShared(state);
     this.saveRuns();
     void this.orchestrateRun(state, binaryPath, defaults, {
       request: [request, ...filesSection(newFiles)].join("\n"),
@@ -2811,6 +2936,20 @@ function extractConciseDoneSummary(text: string, fallbackTitle: string): string 
     .filter(Boolean);
   const tail = paragraphs[paragraphs.length - 1] || trimmed;
   return tail.slice(0, 900);
+}
+
+/** Every worker the report asks to fix, each with the whole report. */
+function parseVerifierFixTargets(
+  text: string,
+  workers: TeamMember[]
+): Array<{ worker: TeamMember; feedback: string }> {
+  const first = parseVerifierFixTarget(text, workers);
+  if (!first) return [];
+  // Only the tags at the start count: later ones may only quote the format
+  const tags = text.trim().match(/^(?:\[(?:fix|issues?)\s*:\s*@?[a-z0-9_-]+\][\s,]*)+/i)?.[0] ?? "";
+  const named = [...tags.matchAll(/:\s*@?([a-z0-9_-]+)\]/gi)].map((m) => m[1].toLowerCase());
+  const found = workers.filter((w) => named.includes(w.name.toLowerCase()));
+  return (found.length > 0 ? found : [first.worker]).map((worker) => ({ worker, feedback: first.feedback }));
 }
 
 function parseVerifierFixTarget(

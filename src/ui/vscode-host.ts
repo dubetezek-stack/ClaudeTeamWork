@@ -15,6 +15,8 @@ export class VsCodeHost {
   /** The sign-in terminal was closed, which does not mean that the sign-in worked. */
   public onSignInFinished?: (provider: SignInProvider) => void;
 
+  public onRemoteControlFinished?: (sessionId: string) => void;
+
   private nextId = 1;
   private pending = new Map<
     number,
@@ -27,6 +29,7 @@ export class VsCodeHost {
       if (message?.type === "open") return this.onOpen?.(message.target);
       if (message?.type === "changed") return this.onChanged?.();
       if (message?.type === "signInFinished") return this.onSignInFinished?.(message.provider);
+      if (message?.type === "remoteControlFinished") return this.onRemoteControlFinished?.(message.sessionId);
       const call = this.pending.get(message?.id);
       if (!call) return;
       this.pending.delete(message.id);
@@ -59,6 +62,11 @@ export class VsCodeHost {
   /** Opens a terminal where the user signs in, or installs the CLI. */
   public signIn(provider: SignInProvider, action: "login" | "install"): void {
     this.api.postMessage({ type: "signIn", provider, action });
+  }
+
+  /** Opens a terminal where this chat can also be followed from a phone. */
+  public remoteControl(sessionId: string): void {
+    this.api.postMessage({ type: "remoteControl", sessionId });
   }
 
   /** Tells the extension that `onOpen` can be called. */

@@ -4,6 +4,7 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import type { NativeSessionData } from "./claude-history";
+import { loadNativeSession } from "./claude-history";
 import { chooseForChat, contextArgs, leanArgs, modeArgs, modelArgs } from "./economy";
 import { AGY_ENV, geminiArgs, GeminiTurnReader, locateAgyBinary } from "./gemini";
 import {
@@ -546,6 +547,14 @@ export class ChatSessionManager {
     return item;
   }
 
+  /** Whether a chat that may change files is running in this folder. */
+  public isWorkingIn(workspacePath: string): boolean {
+    return [...this.activeProcs.keys()].some((id) => {
+      const session = this.sessions.get(id);
+      return session?.workspacePath === workspacePath && session.permissionMode !== "plan";
+    });
+  }
+
   public sendMessage(
     input: SendChatInput,
     defaults: {
@@ -624,6 +633,8 @@ export class ChatSessionManager {
 
     session.liveText = undefined;
     session.liveThinking = undefined;
+    // This turn goes into the same transcript, so a later sync would append it twice
+    delete session.remoteControlStartedAt;
 
     // A command must stay at the start of the message, so it goes without the context
     const handoff =
@@ -1298,7 +1309,9 @@ export class ChatSessionManager {
     const existing = this.findRecordByClaudeSessionId(data.claudeSessionId);
     if (existing) {
       const isNewer = Date.parse(data.updatedAt) > Date.parse(existing.updatedAt);
-      if (!this.activeProcs.has(existing.id) && existing.origin === "native" && isNewer) {
+      // Replacing the items before the Remote Control sync would make it append them twice
+      const busy = this.activeProcs.has(existing.id) || Boolean(existing.remoteControlStartedAt);
+      if (!busy && existing.origin === "native" && isNewer) {
         existing.items = importedItems();
         existing.title = title;
         existing.updatedAt = data.updatedAt;
@@ -1325,6 +1338,68 @@ export class ChatSessionManager {
     this.sessions.set(session.id, session);
     this.saveSessions();
     return toSessionSummary(session);
+  }
+
+  /** What the Remote Control terminal needs to continue this chat. */
+  public remoteControlTarget(sessionId: string): {
+    claudeSessionId: string;
+    model: string;
+    workspacePath: string;
+  } {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`Chat session not found: ${sessionId}`);
+    if (session.status === "running" || this.activeProcs.has(sessionId)) {
+      throw new Error("Wait for the answer to finish before starting Remote Control.");
+    }
+    if (!session.claudeSessionId) {
+      throw new Error("Send a first message to Claude before starting Remote Control.");
+    }
+    const { claudeSessionId, model, workspacePath } = session;
+    return { claudeSessionId, model, workspacePath };
+  }
+
+  public markRemoteControlStarted(sessionId: string): void {
+    const session = this.sessions.get(sessionId);
+    if (!session) return;
+    // An earlier start that was never synced still has messages to bring back
+    session.remoteControlStartedAt ??= new Date().toISOString();
+    this.saveSessions();
+  }
+
+  /** Appends what was said in the Remote Control terminal. Older items are never replaced. */
+  public async syncRemoteControl(sessionId: string): Promise<{ session: ChatSessionSummary }> {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`Chat session not found: ${sessionId}`);
+    const startedAt = session.remoteControlStartedAt;
+    const data =
+      startedAt && session.claudeSessionId
+        ? await loadNativeSession(session.workspacePath, session.claudeSessionId)
+        : null;
+    // Checked after the read: a turn or another sync may have run in the meantime
+    if (
+      !data ||
+      !startedAt ||
+      session.remoteControlStartedAt !== startedAt ||
+      session.status === "running" ||
+      this.activeProcs.has(sessionId)
+    ) {
+      return { session: toSessionSummary(session) };
+    }
+
+    const since = Date.parse(startedAt);
+    const added = data.items.filter((item) => Date.parse(item.timestamp) > since);
+    // Claude stays up to date only if nothing was waiting to be handed to it
+    const seen = session.seen?.claude;
+    const claudeKnewAll =
+      seen !== undefined && !session.items.some((i) => i.seq > seen && i.kind === "text" && i.text);
+    for (const item of added) {
+      session.items.push({ ...item, seq: this.nextItemSeq(session) });
+    }
+    if (claudeKnewAll) session.seen!.claude = this.nextItemSeq(session) - 1;
+    session.updatedAt = new Date().toISOString();
+    delete session.remoteControlStartedAt;
+    this.saveSessions();
+    return { session: toSessionSummary(session) };
   }
 
   public pollSession(

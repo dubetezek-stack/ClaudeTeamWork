@@ -44,6 +44,8 @@ let pendingTarget: OpenTarget | undefined;
 
 const SIGN_IN_NAMES: Record<SignInProvider, string> = { claude: "Claude", gemini: "Gemini" };
 const signInTerminals = new Map<SignInProvider, vscode.Terminal>();
+/** Chats open in Remote Control, by session. The terminal is missing while it is being opened. */
+const remoteTerminals = new Map<string, vscode.Terminal | undefined>();
 
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Claude Teamwork");
@@ -63,6 +65,11 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     log,
     vscode.window.onDidCloseTerminal((closed) => {
+      for (const [sessionId, terminal] of remoteTerminals) {
+        if (terminal !== closed) continue;
+        remoteTerminals.delete(sessionId);
+        void finishRemoteControl(sessionId);
+      }
       for (const [provider, terminal] of signInTerminals) {
         if (terminal !== closed) continue;
         signInTerminals.delete(provider);
@@ -141,6 +148,10 @@ function connectWebview(
           if (!isAllowedCall(message.name, message.args)) {
             throw new Error(`The panel cannot call ${message.name}.`);
           }
+          // Two processes writing to one conversation would break it
+          if (message.name === "app_chat_send" && remoteTerminals.has(message.args?.sessionId as string)) {
+            throw new Error("This chat is open in Remote Control. Close its terminal to continue here.");
+          }
           const result = await server!.callTool(message.name, message.args);
           reply = { type: "toolResult", id: message.id, result };
         } catch (err) {
@@ -166,6 +177,8 @@ function connectWebview(
         return openFile(message.path, message.cwd);
       case "signIn":
         return signIn(message.provider, message.action);
+      case "remoteControl":
+        return remoteControl(message.sessionId);
       case "openUrl":
         if (/^https?:\/\//i.test(message.url)) {
           await vscode.env.openExternal(vscode.Uri.parse(message.url));
@@ -216,18 +229,67 @@ async function signIn(provider: SignInProvider, action: "login" | "install"): Pr
   }
 }
 
+/** Opens the chat in a terminal with Claude Code's Remote Control. The server gives the command. */
+async function remoteControl(sessionId: string): Promise<void> {
+  if (typeof sessionId !== "string" || !sessionId) return;
+  // Already open, or being opened by an earlier request
+  if (remoteTerminals.has(sessionId)) return remoteTerminals.get(sessionId)?.show();
+  remoteTerminals.set(sessionId, undefined);
+  try {
+    const reply = await server!.callTool("app_remote_control", { sessionId, action: "start" });
+    const { command, args, env, cwd } = readTerminalCommand(reply);
+    const terminal = vscode.window.createTerminal({
+      name: "Remote Control",
+      shellPath: command,
+      shellArgs: args,
+      env,
+      cwd,
+      isTransient: true,
+    });
+    remoteTerminals.set(sessionId, terminal);
+    terminal.show();
+  } catch (err) {
+    remoteTerminals.delete(sessionId);
+    void vscode.window.showErrorMessage(`Could not start Remote Control: ${errorText(err)}`);
+  }
+}
+
+/** Brings the messages from the phone into the chat, then tells the views to reload it. */
+async function finishRemoteControl(sessionId: string): Promise<void> {
+  try {
+    const reply = await server!.callTool("app_remote_control", { sessionId, action: "sync" });
+    const { isError, structuredContent } = reply as {
+      isError?: boolean;
+      structuredContent?: { error?: string };
+    };
+    if (isError) throw new Error(structuredContent?.error || "The server could not read them.");
+  } catch (err) {
+    void vscode.window.showErrorMessage(`Could not bring back the Remote Control messages: ${errorText(err)}`);
+  }
+  for (const webview of webviews) {
+    void webview.postMessage({ type: "remoteControlFinished", sessionId } satisfies FromHost);
+  }
+}
+
 function readTerminalCommand(reply: unknown): {
+  cwd?: string;
   command: string;
   args: string[];
   env: Record<string, string>;
 } {
   const { isError, structuredContent } = reply as {
     isError?: boolean;
-    structuredContent?: { error?: string; command?: string; args?: string[]; env?: Record<string, string> };
+    structuredContent?: {
+      error?: string;
+      command?: string;
+      args?: string[];
+      env?: Record<string, string>;
+      cwd?: string;
+    };
   };
-  const { error, command, args, env } = structuredContent ?? {};
+  const { error, command, args, env, cwd } = structuredContent ?? {};
   if (isError || !command) throw new Error(error || "The server gave no command to run.");
-  return { command, args: args ?? [], env: env ?? {} };
+  return { command, args: args ?? [], env: env ?? {}, cwd };
 }
 
 function isInside(folder: string, file: string): boolean {

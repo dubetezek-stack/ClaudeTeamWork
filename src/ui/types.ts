@@ -53,6 +53,7 @@ export interface AppConfig {
   effort: string;
   contextWindow: string;
   economy: boolean;
+  splitSimple: boolean;
   parallelWorkers: number;
   useNativeAgentTeams: boolean;
   hasApiKey: boolean;
@@ -238,6 +239,7 @@ export interface SaveConfigPayload {
   effort?: string;
   contextWindow?: string;
   economy?: boolean;
+  splitSimple?: boolean;
   parallelWorkers?: number;
   useNativeAgentTeams?: boolean;
   anthropicApiKey?: string;
@@ -431,6 +433,7 @@ export function normalizeConfig(raw: unknown): AppConfig {
     effort: asString(r.effort, "default"),
     contextWindow: asString(r.contextWindow, "auto"),
     economy: asBool(r.economy, false),
+    splitSimple: asBool(r.splitSimple, true),
     parallelWorkers: asNumber(r.parallelWorkers, 0),
     useNativeAgentTeams: asBool(r.useNativeAgentTeams, false),
     hasApiKey: asBool(r.hasApiKey, false),

@@ -63,6 +63,8 @@ export interface StoredConfig {
   effort: EffortSetting;
   contextWindow: ContextWindow;
   economy: boolean;
+  /** Lets a team give simple, independent parts to cheaper models. */
+  splitSimple: boolean;
   parallelWorkers: number;
   useNativeAgentTeams: boolean;
   anthropicApiKey?: string;
@@ -80,6 +82,8 @@ export interface PublicConfig {
   effort: EffortSetting;
   contextWindow: ContextWindow;
   economy: boolean;
+  /** Lets a team give simple, independent parts to cheaper models. */
+  splitSimple: boolean;
   parallelWorkers: number;
   useNativeAgentTeams: boolean;
   hasApiKey: boolean;
@@ -156,6 +160,8 @@ export interface ChatSessionRecord extends ChatSessionSummary {
   geminiConversationId?: string;
   /** The last item each CLI knows. Only set when the chat has used both. */
   seen?: { claude?: number; gemini?: number };
+  /** Set while the chat is open in a Remote Control terminal and not yet synced back. */
+  remoteControlStartedAt?: string;
   items: ChatItem[];
   liveText?: string;
   liveThinking?: string;
@@ -224,6 +230,7 @@ export interface TeamRunSummary {
   permissionMode: PermissionMode;
   useNativeAgentTeams: boolean;
   economy?: boolean;
+  splitSimple?: boolean;
   contextWindow?: ContextWindow;
   verificationCriteria?: string;
   fixRound: number;
