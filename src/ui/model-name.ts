@@ -2,6 +2,11 @@ export function isGeminiModel(id: string | undefined): boolean {
   return /^gemini-/i.test(id ?? "");
 }
 
+/** Google's Orchestrator: its variants are the AI that leads, not effort levels. */
+export function isOrchestrator(id: string | undefined): boolean {
+  return /^gemini-pro-orchestrator(?:-|$)/i.test(id ?? "");
+}
+
 export interface GeminiModelGroup {
   name: string;
   /** `level` is the effort in the ID, and is empty for a model without one. */
@@ -75,6 +80,11 @@ export function agentModelName(
 
 /** "4-carbon-high" -> "Gemini 4 Carbon (High)". The effort is part of a Gemini model's name. */
 function geminiName(rest: string): string {
+  const orchestrator = /^pro-orchestrator(?:-(.+))?$/i.exec(rest);
+  if (orchestrator) {
+    const lead = orchestrator[1]?.split("-").map(capitalize).join(" ");
+    return lead ? `Orchestrator (${lead})` : "Orchestrator";
+  }
   const words = rest.split("-").filter(Boolean);
   const last = (words[words.length - 1] ?? "").toLowerCase();
   const effort = words.length > 1 ? EFFORT_NAMES[last] : undefined;

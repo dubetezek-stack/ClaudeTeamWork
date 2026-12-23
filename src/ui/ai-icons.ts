@@ -2,8 +2,11 @@ const SVG_NS = "http://www.w3.org/2000/svg";
 
 let gradientCount = 0;
 
+export type AiIcon = "claude" | "gemini" | "orchestrator";
+
 /** The symbol of an AI, next to the name of its models. */
-export function createAiIcon(provider: "claude" | "gemini", size: number): SVGSVGElement {
+export function createAiIcon(provider: AiIcon, size: number): SVGSVGElement {
+  if (provider === "orchestrator") return createOrchestratorSvg(size);
   if (provider === "gemini") return createGeminiStarSvg(size);
   return createClaudeSparkSvg(size, "#D97757");
 }
@@ -33,6 +36,22 @@ function createGeminiStarSvg(size: number): SVGSVGElement {
   });
   const svg = createSvg(size);
   svg.append(gradient, star);
+  return svg;
+}
+
+/** Several AIs working together. */
+function createOrchestratorSvg(size: number): SVGSVGElement {
+  const svg = createSvg(size);
+  for (const [cx, cy, fill] of [
+    ["12", "7", "#34A853"],
+    ["7", "15.5", "#EA4335"],
+    ["17", "15.5", "#4285F4"],
+  ]) {
+    svg.appendChild(createSvgPart("circle", { cx, cy, r: "5.6", fill, stroke: "none" }));
+  }
+  svg.appendChild(
+    createSvgPart("circle", { cx: "12", cy: "12.7", r: "2.6", fill: "#FBBC04", stroke: "none" })
+  );
   return svg;
 }
 

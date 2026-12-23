@@ -611,7 +611,21 @@ html[data-host="vscode"] .cc-brand {
   color: var(--cc-text-tertiary);
 }
 
-.cc-model-more[aria-expanded="true"] .cc-model-more-arrow {
+/* The AIs that can lead the Orchestrator, under its row */
+.cc-model-option.is-lead {
+  width: calc(100% - 23px);
+  margin-left: 23px;
+}
+
+.cc-model-option.is-lead.is-selected:not(:hover) {
+  background: transparent;
+}
+
+.cc-model-option.is-lead.is-selected {
+  border-color: transparent;
+}
+
+.cc-model-option[aria-expanded="true"] .cc-model-more-arrow {
   transform: rotate(90deg);
 }
 
@@ -2349,6 +2363,10 @@ button.cc-tool-main:focus-visible::after {
   font-size: 11.5px;
   color: var(--cc-text-secondary);
   cursor: pointer;
+}
+
+.cc-checkbox-label[hidden] {
+  display: none;
 }
 
 /* ==========================================================================

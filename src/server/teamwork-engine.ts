@@ -128,6 +128,13 @@ const CONTEXT_RULES = [
   `"context" is optional: the exact line ranges a worker needs, so that it does not search. Ranges of files it does not own are pasted into its prompt. For files it owns it only gets the range, because it must read a file before editing it.`,
 ];
 
+/** Writing the plan took about half of the planning time, and every worker waits for it. */
+const SHORT_PLAN_RULES = [
+  `Nobody works until your plan is complete, so be quick: read only what you need to split the work and to decide, and write a short plan.`,
+  `- Keep the instructions of each worker under about 1,500 characters. Go over it only for a contract that workers share or a detail that is easy to get wrong.`,
+  `- Say what must be true at the end, the decisions, and the names and paths. Leave out code the worker can write, what "context" already shows, and general advice.`,
+];
+
 const ATTACHMENT_RULE = `Describe in the instructions what matters in each attached file or image, so that workers rarely have to open it.`;
 
 const ECONOMY_PLANNING_RULES = [
@@ -844,6 +851,7 @@ export class TeamworkEngine {
           ...(!geminiReady ? [] : allGemini ? ALL_GEMINI_PLANNING_RULES : GEMINI_PLANNING_RULES),
           ...DEPENDENCY_RULES,
           ...CONTEXT_RULES,
+          ...SHORT_PLAN_RULES,
           ...(record.files?.length ? [ATTACHMENT_RULE] : []),
           ...limitsSection({
             claude: latestPlanLimits(),
@@ -870,7 +878,7 @@ export class TeamworkEngine {
           ...(geminiReady && !allGemini ? [`      "agent": "claude | gemini",`] : []),
           `      "dependsOn": ["worker-name"],`,
           `      "context": [{"file": "relative/path.ts", "lines": "120-180", "note": "why it matters"}],`,
-          `      "instructions": "Detailed self-contained instructions for what this worker owns, must implement, and must not touch."`,
+          `      "instructions": "Short, self-contained instructions for what this worker owns, must implement, and must not touch."`,
           `    }`,
           `  ],`,
           ...(record.run.economy

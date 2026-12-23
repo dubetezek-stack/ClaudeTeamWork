@@ -45,13 +45,14 @@ import {
   type TeamRunSummary,
   normalizePlanLimits,
 } from "./types";
-import { createAiIcon, createClaudeSparkSvg } from "./ai-icons";
+import { createAiIcon, createClaudeSparkSvg, type AiIcon } from "./ai-icons";
 import {
   agentModelName,
   claudeFamily,
   geminiLevel,
   groupGeminiModels,
   isGeminiModel,
+  isOrchestrator,
   shortModelName,
   splitGeminiName,
   type GeminiModelGroup,
@@ -308,6 +309,7 @@ class ClaudeTeamworkUI {
   private olderModelRowsEl!: HTMLElement;
   /** What the model list shows now, so that it is only redrawn when that changes. */
   private modelListSignature = "";
+  private orchestratorOpen = false;
   private contextSelect!: HTMLSelectElement;
   private customModelQuickInput!: HTMLInputElement;
   private syncModelsBtnTop!: HTMLButtonElement;
@@ -345,6 +347,7 @@ class ClaudeTeamworkUI {
   private teamTargetEl!: HTMLElement;
   private teamComposer!: Composer;
   private teamOptionsEl!: HTMLElement;
+  private economyLabelEl!: HTMLElement;
   private economyTextEl!: HTMLElement;
 
   // Settings View refs
@@ -1312,6 +1315,7 @@ class ClaudeTeamworkUI {
     this.modelTriggerBtn.setAttribute("aria-expanded", String(open));
     if (open) {
       this.setMoreModelsOpen(false);
+      this.orchestratorOpen = false;
       this.renderModelPopoverList();
       this.placeModelPopover();
       // Starts the Antigravity CLI, so only now. A failed load is tried again on each opening.
@@ -1597,6 +1601,13 @@ class ClaudeTeamworkUI {
     );
   }
 
+  /** "Gemini Neon", or empty while the list, which has the name, is not loaded. */
+  private orchestratorLead(): string {
+    const { defaultModel } = this.state.config;
+    const variant = this.selectedGeminiGroup()?.variants.find((v) => v.id === defaultModel);
+    return variant?.name ? `Gemini ${variant.name}` : "";
+  }
+
   /** The levels are those of the selected Gemini model, which has the effort in its ID. */
   private renderGeminiEffort(): void {
     const { defaultModel } = this.state.config;
@@ -1646,6 +1657,7 @@ class ClaudeTeamworkUI {
     this.economyCheckbox = checkbox;
     this.economyTextEl = el("span");
     label.append(checkbox, this.economyTextEl);
+    this.economyLabelEl = label;
     return label;
   }
 
@@ -1654,32 +1666,49 @@ class ClaudeTeamworkUI {
     const index = Math.max(0, EFFORTS.findIndex((e) => e.id === effort));
     const name = economy && index === 0 ? "Automatic" : EFFORTS[index].label;
     const gemini = !economy && isGeminiModel(this.state.config.defaultModel);
+    const orchestrator = gemini && isOrchestrator(this.state.config.defaultModel);
+    const lead = orchestrator ? this.orchestratorLead() : "";
     const team = this.activeTab === "teamwork";
     const claudeEffort = {
       levels: EFFORTS.map((e, i) => (i === index ? name : e.label)),
       index,
       title: "Higher effort thinks more and spends more tokens",
     };
-    if (gemini) this.renderGeminiEffort();
+    if (orchestrator) {
+      // agy refuses `--effort` for it, so the row only says why there is nothing to choose
+      this.setEffortSlider(this.effortSlider, {
+        label: "Orchestrator effort (set by Google)",
+        levels: ["Set by Google"],
+        index: 0,
+        title: "The Antigravity CLI does not let you choose the effort of the Orchestrator",
+        disabled: true,
+      });
+    } else if (gemini) this.renderGeminiEffort();
     else this.setEffortSlider(this.effortSlider, { label: `Effort (${name})`, ...claudeEffort });
     // In a team, Gemini only does the workers' part
     this.claudeEffortSlider.row.hidden = !gemini || !team;
     this.setEffortSlider(this.claudeEffortSlider, {
-      label: `Lead and verifier effort (${name})`,
+      label: `Claude lead and verifier effort (${name})`,
       ...claudeEffort,
     });
     this.geminiHintEl.hidden = !gemini;
     this.geminiHintEl.textContent = team
       ? "Gemini does the work of every worker. The lead and the verifier stay on Claude."
-      : "Uses your Google account and its Gemini quota, not your Claude plan.";
+      : `${
+          orchestrator
+            ? `${lead || "The main AI"} leads and decides which AI does each part. `
+            : ""
+        }Uses your Google account and its Gemini quota, not your Claude plan.`;
     this.contextSelect.value = this.state.config.contextWindow;
     // In a team it still counts for the Claude agents
     this.contextSelect.disabled = gemini && !team;
     this.economyCheckbox.checked = economy;
+    // It only chooses between Claude models, so it says nothing to a chat with Gemini
+    this.economyLabelEl.hidden = gemini && !team;
     const economyText =
       this.activeTab === "teamwork"
-        ? "Economy mode: Opus plans and chooses the model of each agent, usually Sonnet to do the work and Opus to check it. You can still set the effort."
-        : "Economy mode: chooses the model (Opus in Plan, Sonnet in Edit, Auto and Full). You can still set the effort.";
+        ? "Economy mode: Opus leads the team and decides which Claude model each agent uses, usually Sonnet to do the work and Opus to check it. You can still set the effort."
+        : "Economy mode: the permission mode decides the Claude model. Plan uses Opus; Edit, Auto and Full use Sonnet. You can still set the effort.";
     this.economyTextEl.textContent = economyText;
     // The workers can still go to Gemini
     for (const select of [this.leadModelSelect, this.verifierModelSelect]) {
@@ -1689,11 +1718,14 @@ class ClaudeTeamworkUI {
 
     const claudeSuffix = index > 0 ? ` · ${EFFORTS[index].label}` : "";
     const split = splitGeminiName(this.state.config.defaultModel);
-    const model = gemini
-      ? split.name
-      : this.modelLabel(this.state.config.defaultModel) || "Model";
-    const effortSuffix = !gemini ? claudeSuffix : split.effort ? ` · ${split.effort}` : "";
-    const provider = gemini ? "gemini" : "claude";
+    const model = orchestrator
+      ? "Orchestrator"
+      : gemini
+        ? split.name
+        : this.modelLabel(this.state.config.defaultModel) || "Model";
+    const geminiDetail = orchestrator ? lead : split.effort;
+    const effortSuffix = !gemini ? claudeSuffix : geminiDetail ? ` · ${geminiDetail}` : "";
+    const provider: AiIcon = orchestrator ? "orchestrator" : gemini ? "gemini" : "claude";
     if (this.modelTriggerIcon.dataset.provider !== provider) {
       this.modelTriggerIcon.dataset.provider = provider;
       this.modelTriggerIcon.replaceChildren(createAiIcon(provider, 13));
@@ -1959,6 +1991,7 @@ class ClaudeTeamworkUI {
       defaultModel,
       economy,
       effort,
+      this.orchestratorOpen,
     ]);
     if (signature === this.modelListSignature) return;
     this.modelListSignature = signature;
@@ -2008,6 +2041,10 @@ class ClaudeTeamworkUI {
         variants.find((v) => v.level === level) ??
         variants.find((v) => v.level === "medium") ??
         variants[0];
+      if (isOrchestrator(target.id)) {
+        rows.push(...this.createOrchestratorRows(name, variants, target.id, Boolean(current)));
+        continue;
+      }
       rows.push(
         this.createModelOptionEl({
           key: `group:${name}`,
@@ -2028,7 +2065,7 @@ class ClaudeTeamworkUI {
       rows.push(
         this.createModelOptionEl({
           key: selected,
-          provider: "gemini",
+          provider: isOrchestrator(selected) ? "orchestrator" : "gemini",
           ...splitGeminiName(selected),
           title: selected,
           selected: true,
@@ -2065,10 +2102,61 @@ class ClaudeTeamworkUI {
     });
   }
 
+  /** The Orchestrator, which opens the list of the AIs that can lead it. */
+  private createOrchestratorRows(
+    name: string,
+    variants: GeminiModelGroup["variants"],
+    leadId: string,
+    selected: boolean
+  ): HTMLElement[] {
+    const leadName = (v: { name: string }) => (v.name ? `Gemini ${v.name}` : "Default");
+    const open = this.orchestratorOpen;
+    const row = el("button", "cc-model-option") as HTMLButtonElement;
+    row.type = "button";
+    row.dataset.key = `group:${name}`;
+    row.title = "One AI leads and decides which AI does each part. Click to choose the one that leads.";
+    row.classList.toggle("is-selected", selected);
+    row.setAttribute("aria-expanded", String(open));
+    const icon = el("span", "cc-ai-icon");
+    icon.appendChild(createAiIcon("orchestrator", 15));
+    const arrow = el("span", "cc-model-more-arrow", "›");
+    arrow.setAttribute("aria-hidden", "true");
+    const lead = variants.find((v) => v.id === leadId)!;
+    row.append(
+      icon,
+      el("span", "cc-model-option-name", name),
+      el("span", "cc-model-option-effort", leadName(lead)),
+      arrow
+    );
+    row.addEventListener("click", () => {
+      this.orchestratorOpen = !this.orchestratorOpen;
+      this.renderModelPopoverList();
+      const leads = this.modelRowsEl.querySelectorAll(".cc-model-option.is-lead");
+      leads[leads.length - 1]?.scrollIntoView({ block: "nearest" });
+    });
+    if (!open) return [row];
+    return [
+      row,
+      ...variants.map((v) => {
+        const option = this.createModelOptionEl({
+          key: v.id,
+          provider: "gemini",
+          name: leadName(v),
+          effort: "",
+          title: v.id,
+          selected: selected && v.id === leadId,
+          modelId: v.id,
+        });
+        option.classList.add("is-lead");
+        return option;
+      }),
+    ];
+  }
+
   private createModelOptionEl(option: {
     /** Finds the same row again after a redraw. */
     key: string;
-    provider: "claude" | "gemini";
+    provider: AiIcon;
     name: string;
     effort: string;
     title: string;

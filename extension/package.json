@@ -2,7 +2,7 @@
   "name": "claude-teamwork",
   "displayName": "Claude Teamwork",
   "description": "A team of Claude agents working on your project: a lead plans, workers build in parallel, a verifier checks. Runs on your own Claude Code account.",
-  "version": "1.11.0",
+  "version": "1.12.1",
   "publisher": "local",
   "private": true,
   "icon": "media/icon.png",
