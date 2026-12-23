@@ -8,16 +8,16 @@
 
 | | Where it runs | How to install |
 |---|---|---|
-| **Editor extension** (recommended for Antigravity IDE) | Own icon in the left bar, next to your code. Does not use Gemini, and only needs Node.js to build it. | Double-click `install-extension.command` (Mac), or see below for Windows and VS Code |
+| **Editor extension** (recommended for Antigravity IDE) | Own icon in the left bar, next to your code. Does not use Gemini, and needs Node.js only to build it from source. | **Install from VSIX...** (see below) |
 | **Antigravity plugin** | Panel inside the Antigravity app | See [Installation & Setup](#installation--setup) |
 
 Both share the same engine and interface. The extension keeps sessions and runs per project, and shares settings between windows.
 
-**Extension on another computer (macOS or Windows):** run `npm run export:extension`, copy `release/claude-teamwork-extension.zip`, extract it and double-click `install-extension.command` (Mac) or `install-extension.cmd` (Windows). It does not need Node.js. You can also run **Extensions: Install from VSIX...** in the command palette. On a Mac, if the system blocks the copied file, choose **Open Anyway** in **System Settings → Privacy & Security**, or run `bash install-extension.command` in Terminal. Claude Code must be installed and signed in there; the panel has buttons for both.
+**Extension on another computer (macOS or Windows):** the `.vsix` file alone is enough. Copy `claude-teamwork.vsix`, press **Cmd/Ctrl+Shift+P**, run **Extensions: Install from VSIX...**, pick the file, then run **Developer: Reload Window**. Details are in [Exporting the Editor Extension](#exporting-the-editor-extension-to-another-computer).
 
-**Visual Studio Code:** the same installers use it when Antigravity IDE is not on the computer. To choose it yourself, run `./install-extension.command --vscode` (Mac) or `install-extension.cmd --vscode` (Windows). Neither the Windows installer nor the sign-in was tried on a real Windows computer yet.
+**Visual Studio Code:** the double-click installers use it when Antigravity IDE is not on the computer. To choose it yourself, run `./install-extension.command --vscode` (Mac) or `install-extension.cmd --vscode` (Windows). Neither the Windows installer nor the sign-in was tried on a real Windows computer yet.
 
-**Sign in:** when Claude or Gemini is not signed in, click **Sign in**. A terminal opens with the official sign-in of `claude` or `agy`, and the panel checks again when it closes. The extension never sees your password.
+**Install and sign in:** Claude Code and the Antigravity CLI (`agy`) are not inside the VSIX. For each one that is missing, the panel has an **Install** button that runs its official installer (needs internet), and then a **Sign in** button. The two accounts are separate, and a CLI already installed and signed in on that computer is reused. The extension never sees your password.
 
 ---
 
@@ -49,7 +49,9 @@ Both share the same engine and interface. The extension keeps sessions and runs 
 
 ## Installation & Setup
 
-### Prerequisites (macOS & Windows)
+The editor extension needs only the `.vsix` file: see [Exporting the Editor Extension](#exporting-the-editor-extension-to-another-computer). The prerequisites and Options A and B below are for the older **Antigravity plugin (MCP App)** only.
+
+### Prerequisites of the plugin (macOS & Windows)
 
 1. **Node.js 18+** (`node -v`)
 2. **Claude Code CLI** signed into your Claude Pro / Max / Team / Console account:
@@ -189,7 +191,7 @@ Open the model menu and choose a Gemini model:
 
 Good to know:
 
-- It needs the Antigravity CLI (`agy`). Click **Sign in** for Gemini, or run `agy login` in a terminal, to sign in with your Google account.
+- Gemini is optional. It needs the Antigravity CLI (`agy`): in the editor extension, click **Install Antigravity CLI** if it is missing, then **Sign in to Gemini** to use your Google account. You can also run `agy login` in a terminal.
 - It uses the Antigravity quota of that account. The extension never reads your Google password or tokens; `agy` handles the sign-in.
 - In a team, only workers can be Gemini. The lead and the verifier are always Claude.
 - With mixed workers, the lead picks Gemini for self-contained tasks. You can also ask for a split in the goal, such as "use Gemini for the texts".
@@ -228,7 +230,21 @@ This plugin is engineered so **Claude and Gemini never collide**:
 npm run export:extension
 ```
 
-Copy `release/claude-teamwork-extension.zip` to the other Mac or Windows PC, extract it and follow `LEIA-ME.txt`: double-click `install-extension.command` (Mac) or `install-extension.cmd` (Windows). Node.js is not needed there. The other computer needs Antigravity IDE or VS Code, and Claude Code signed in. Voice input is included only when the ZIP is built on a Mac.
+**The `.vsix` file alone is enough.** Copy `release/claude-teamwork.vsix` to the other Mac or Windows PC, then:
+
+1. Press **Cmd/Ctrl+Shift+P** and run **Extensions: Install from VSIX...**.
+2. Pick the file.
+3. Run **Developer: Reload Window**.
+
+`release/claude-teamwork-extension.zip` is only a convenience: extract it and double-click `install-extension.command` (Mac) or `install-extension.cmd` (Windows), as `LEIA-ME.txt` explains. On a Mac, if the system blocks the file, choose **Open Anyway** in **System Settings → Privacy & Security**, or run `bash install-extension.command` in Terminal.
+
+On the other computer:
+
+- It needs Antigravity IDE or VS Code. The extension does not need Node.js or Python.
+- Claude Code and the Antigravity CLI (`agy`) are not inside the VSIX. The panel has **Install** (official installer, needs internet) and **Sign in** buttons for each. The accounts are separate, and a CLI already installed and signed in is reused.
+- Teams need Claude. Gemini is optional, and Gemini-only chats work without Claude.
+- Logins, settings and history are not copied.
+- Voice works on macOS only, and is included only when the VSIX is built on a Mac.
 
 ---
 

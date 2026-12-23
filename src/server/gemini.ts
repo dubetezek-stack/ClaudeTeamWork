@@ -48,9 +48,14 @@ export function locateAgyBinary(platform: NodeJS.Platform = process.platform): s
 
   const env = buildEnrichedEnv();
   const names = isWindows(platform) ? ["agy.exe", "agy.cmd", "agy.bat"] : ["agy"];
+  // The official installer's folder may be missing from PATH until the editor restarts
+  const installDir = isWindows(platform)
+    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "agy", "bin")
+    : path.join(os.homedir(), ".local", "bin");
   const dirs = [
     path.join(os.homedir(), ".gemini", "bin"),
     ...absolutePathDirs(env.PATH ?? ""),
+    installDir,
     ...getCandidateBinDirs(platform),
   ];
   return dirs.flatMap((dir) => names.map((name) => path.join(dir, name))).find(isFile) ?? null;
@@ -98,7 +103,7 @@ async function readGeminiInfo(binaryPath: string | null): Promise<GeminiInfo> {
   if (!binaryPath) {
     return {
       ...info,
-      error: `The Antigravity CLI (agy) was not found. Install it, then click Sign in or run \`agy login\` in a terminal.`,
+      error: `The Antigravity CLI (agy) was not found. Click Install, then Sign in or run \`agy login\` in a terminal.`,
     };
   }
   info.installed = true;

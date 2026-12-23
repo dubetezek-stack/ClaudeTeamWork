@@ -1176,11 +1176,21 @@ const tests = {
       authenticated: true, hint: "Signed in via claude.ai (max)",
     });
   },
+  async "agy is installed with Google's official script, or says where to get it"() {
+    const platform = await load("platform.ts", "-install");
+    const script = (system) => platform.buildInstallCommand(system, "gemini").args.at(-1);
+    for (const system of ["darwin", "linux"]) {
+      assert.equal(script(system), "curl -fsSL https://antigravity.google/cli/install.sh | bash");
+    }
+    assert.equal(script("win32"), "irm https://antigravity.google/cli/install.ps1 | iex");
+    assert.throws(() => script("freebsd"), /antigravity\.google\/download/);
+    assert.match(platform.buildInstallCommand("darwin").args.at(-1), /claude\.ai/);
+  },
   async "agy is found under its Windows names, and never by a test with a fake Claude"() {
     const home = path.join(tmp, "agy-home");
     const bin = path.join(home, ".gemini", "bin");
     fs.mkdirSync(bin, { recursive: true });
-    const names = ["HOME", "USERPROFILE", "CLAUDE_TEAMWORK_MOCK_BIN", "CLAUDE_TEAMWORK_MOCK_AGY_BIN"];
+    const names = ["HOME", "USERPROFILE", "LOCALAPPDATA", "CLAUDE_TEAMWORK_MOCK_BIN", "CLAUDE_TEAMWORK_MOCK_AGY_BIN"];
     const before = names.map((name) => [name, process.env[name]]);
     // No await until the variables are back, as other tests run at the same time
     try {
@@ -1193,6 +1203,13 @@ const tests = {
         delete process.env.CLAUDE_TEAMWORK_MOCK_BIN;
         assert.equal(gemini.locateAgyBinary("win32"), path.join(bin, name));
       }
+      // The official installer's folder, which an editor's old PATH does not have
+      fs.rmSync(bin, { recursive: true });
+      process.env.LOCALAPPDATA = path.join(home, "local");
+      const installed = path.join(home, "local", "agy", "bin", "agy.exe");
+      fs.mkdirSync(path.dirname(installed), { recursive: true });
+      fs.writeFileSync(installed, "");
+      assert.equal(gemini.locateAgyBinary("win32"), installed);
     } finally {
       for (const [name, value] of before) {
         if (value === undefined) delete process.env[name];

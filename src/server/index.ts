@@ -584,15 +584,12 @@ async function main(): Promise<void> {
     const { PATH = "", NoDefaultCurrentDirectoryInExePath: noCwd } = buildEnrichedEnv();
     const env = { PATH, ...(noCwd ? { NoDefaultCurrentDirectoryInExePath: noCwd } : {}) };
     if (action === "install") {
-      if (provider === "gemini") {
-        throw new Error("Install the Antigravity CLI (agy) first, then sign in to Gemini.");
-      }
-      return { ...buildInstallCommand(), env };
+      return { ...buildInstallCommand(process.platform, provider), env };
     }
     if (provider === "gemini") {
       const agy = locateAgyBinary();
       if (!agy) {
-        throw new Error("The Antigravity CLI (agy) was not found. Install it first, then sign in.");
+        throw new Error("The Antigravity CLI (agy) was not found. Click Install first, then sign in.");
       }
       return { ...buildTerminalCommand(agy, ["login"]), env };
     }
@@ -759,7 +756,7 @@ async function main(): Promise<void> {
         {
           name: "app_sign_in",
           description:
-            "Give the terminal command that signs in to Claude or Gemini, or installs Claude Code, or check the sign-in again. Starts no sign-in itself.",
+            "Give the terminal command that signs in to Claude or Gemini, or installs Claude Code or the Antigravity CLI (agy), or check the sign-in again. Starts no sign-in itself.",
           inputSchema: {
             type: "object",
             properties: {

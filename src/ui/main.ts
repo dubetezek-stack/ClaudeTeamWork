@@ -789,7 +789,7 @@ class ClaudeTeamworkUI {
       button: usageBtn,
       getPlanLimits: () => this.state.planLimits,
       loadGemini: (refresh) => this.loadGemini(refresh),
-      onSignInGemini: bridge.vscode ? () => this.signIn("gemini") : undefined,
+      createGeminiButton: bridge.vscode ? () => this.createSignInButton("gemini") : undefined,
       onToggle: () => this.placeUsagePanel(),
     });
     this.modelPopover.append(popHead, popBody, usageBtn);
@@ -1186,6 +1186,8 @@ class ClaudeTeamworkUI {
     this.populateRoleModelSelects();
     this.renderSpendingControls();
     this.renderModelPopoverList();
+    this.updateSignInButtons();
+    if (this.setupModalOpen) this.renderSetupModalContent();
   }
 
   /** Why Gemini cannot be used now; empty when it can, or when nobody asked yet. */
@@ -1198,10 +1200,10 @@ class ClaudeTeamworkUI {
     return status.signedIn ? "" : "Sign in to the Antigravity CLI (agy) to use Gemini.";
   }
 
-  /** Only an installed CLI, inside the editor, can be signed in from here. */
-  private canSignInGemini(): boolean {
+  /** Gemini needs an install or a sign-in, and a terminal of the editor can do it. */
+  private canSetUpGemini(): boolean {
     const status = this.geminiStatus;
-    return Boolean(bridge.vscode && status?.installed && !status.signedIn);
+    return Boolean(bridge.vscode && status && !(status.installed && status.signedIn));
   }
 
   /** Every worker is on Gemini, so there is nothing left to mix. */
@@ -1220,7 +1222,7 @@ class ClaudeTeamworkUI {
     select.title = all ? "Every worker already runs on Gemini" : "";
     this.geminiErrorEl.textContent = problem;
     this.geminiErrorEl.hidden = !problem;
-    this.geminiSignInBtn.hidden = !this.canSignInGemini();
+    this.geminiSignInBtn.hidden = !this.canSetUpGemini();
     if (document.activeElement === select) return;
 
     const options: Array<[string, string]> = [["", "Off"]];
@@ -1887,6 +1889,8 @@ class ClaudeTeamworkUI {
         ? "Version of the installed Claude CLI. Click to open setup and update."
         : "Claude is not signed in. Click to sign in.";
 
+    this.updateSignInButtons();
+
     // Workspace input (avoid overwriting while user is actively typing)
     if (document.activeElement !== this.wsInput) {
       this.wsInput.value = config.workspacePath || "";
@@ -1981,13 +1985,14 @@ class ClaudeTeamworkUI {
     const { defaultModel, economy, effort } = this.state.config;
     const versions = this.modelVersions();
     const problem = this.geminiProblem();
-    const canSignIn = this.canSignInGemini();
+    const canSetUp = this.canSetUpGemini();
     const signature = JSON.stringify([
       versions,
       this.geminiStatus?.models,
       Boolean(this.geminiStatus),
       problem,
-      canSignIn,
+      canSetUp,
+      this.geminiStatus?.installed,
       defaultModel,
       economy,
       effort,
@@ -2078,7 +2083,7 @@ class ClaudeTeamworkUI {
     } else if (!this.geminiStatus) {
       rows.push(el("p", "cc-team-options-hint cc-model-list-note", "Loading the Gemini models…"));
     }
-    if (canSignIn) rows.push(this.createSignInButton("gemini"));
+    if (canSetUp) rows.push(this.createSignInButton("gemini"));
 
     // The redraw must not move what the user is looking at, nor take the keyboard focus away
     const scrollers = [this.modelListEl, this.modelListEl.parentElement!];
@@ -3090,11 +3095,10 @@ class ClaudeTeamworkUI {
       el("div", "cc-error-card-text", errText)
     );
 
-    const notInstalled = isGemini
-      ? /not found|not installed/i.test(errText)
-      : this.stateLoaded && !this.state.cli.installed;
-    if (bridge.vscode && !notInstalled && SIGN_IN_ERROR.test(errText)) {
-      card.appendChild(this.createSignInButton(isGemini ? "gemini" : "claude"));
+    const agyMissing = isGemini && /\(agy\) was not found|agy\)? is not installed/i.test(errText);
+    const claudeMissing = !isGemini && this.stateLoaded && !this.state.cli.installed;
+    if (bridge.vscode && (agyMissing || (!claudeMissing && SIGN_IN_ERROR.test(errText)))) {
+      card.appendChild(this.createSignInButton(isGemini ? "gemini" : "claude", false, agyMissing));
     } else if (!isGemini && /claude|install|not found|enoent|login|auth/i.test(errText)) {
       const btn = el("button", "cc-btn-xs cc-sign-in-btn", "Open Claude CLI Setup Guide") as HTMLButtonElement;
       btn.type = "button";
@@ -3111,16 +3115,49 @@ class ClaudeTeamworkUI {
     bridge.vscode?.signIn(provider, action);
   }
 
-  private createSignInButton(provider: SignInProvider, primary = false): HTMLButtonElement {
-    const install = provider === "claude" && !this.state.cli.installed;
+  /** `missing` is what an error said, used until the Gemini status is known. */
+  private createSignInButton(
+    provider: SignInProvider,
+    primary = false,
+    missing = false
+  ): HTMLButtonElement {
     const btn = el(
       "button",
-      `${primary ? "cc-btn-primary" : "cc-btn-xs"} cc-sign-in-btn`,
-      install ? "Install Claude Code" : provider === "claude" ? "Sign in to Claude" : "Sign in to Gemini"
+      `${primary ? "cc-btn-primary" : "cc-btn-xs"} cc-sign-in-btn`
     ) as HTMLButtonElement;
     btn.type = "button";
-    btn.addEventListener("click", () => this.signIn(provider, install ? "install" : "login"));
+    btn.dataset.signIn = provider;
+    if (missing) btn.dataset.missing = "true";
+    this.labelSignInButton(btn);
+    btn.addEventListener("click", () => this.signIn(provider, this.signInAction(btn)));
     return btn;
+  }
+
+  private signInAction(btn: HTMLButtonElement): "login" | "install" {
+    const installed =
+      btn.dataset.signIn === "claude"
+        ? this.state.cli.installed
+        : (this.geminiStatus?.installed ?? !btn.dataset.missing);
+    return installed ? "login" : "install";
+  }
+
+  private labelSignInButton(btn: HTMLButtonElement): void {
+    const claude = btn.dataset.signIn === "claude";
+    const install = this.signInAction(btn) === "install";
+    btn.textContent = install
+      ? claude
+        ? "Install Claude Code"
+        : "Install Antigravity CLI"
+      : claude
+        ? "Sign in to Claude"
+        : "Sign in to Gemini";
+  }
+
+  /** Buttons already on screen follow the current status. */
+  private updateSignInButtons(): void {
+    document.querySelectorAll<HTMLButtonElement>("button[data-sign-in]").forEach((btn) => {
+      this.labelSignInButton(btn);
+    });
   }
 
   /** The terminal was closed. Only the CLI knows whether the sign-in worked. */
@@ -3130,7 +3167,11 @@ class ClaudeTeamworkUI {
         const status = await this.loadGemini(true);
         this.quotaView.reloadGemini();
         this.showToast(
-          status.signedIn ? "Signed in to Gemini" : status.error || "Gemini is not signed in yet."
+          status.installed && status.signedIn
+            ? "Signed in to Gemini"
+            : status.installed
+              ? "Antigravity CLI is installed, but not signed in to Gemini yet."
+              : status.error || "The Antigravity CLI (agy) was not found yet."
         );
         return;
       }
@@ -3148,7 +3189,7 @@ class ClaudeTeamworkUI {
           ? "Claude Code was not found yet."
           : authenticated
             ? "Signed in to Claude"
-            : "Claude is not signed in yet."
+            : "Claude Code is installed, but not signed in yet."
       );
     } catch (err) {
       this.showToast(err instanceof Error ? err.message : "Could not check the sign-in.");
@@ -3173,6 +3214,7 @@ class ClaudeTeamworkUI {
             : "A terminal opens and installs it. Then sign in."
       )
     );
+    if (!installed) text.append(el("span", "", "Gemini chats can be used without Claude."));
     if (bridge.vscode) {
       card.append(text, this.createSignInButton("claude", true));
     } else {
@@ -3804,6 +3846,10 @@ class ClaudeTeamworkUI {
     this.setupModalOpen = true;
     this.renderSetupModalContent();
     this.modalBackdropEl.classList.remove("is-hidden");
+    // Starts the Antigravity CLI, so only when this window opens
+    if (!this.geminiStatus || this.geminiStatus.error) {
+      void this.loadGemini(false).catch(() => {});
+    }
     this.modalBodyEl.focus();
   }
 
@@ -3814,6 +3860,44 @@ class ClaudeTeamworkUI {
     this.setupReturnFocus = null;
   }
 
+  /** State of one account, with its install or sign-in button while it is not ready. */
+  private buildAccountRow(provider: SignInProvider): HTMLElement {
+    const claude = provider === "claude";
+    const status = claude
+      ? this.stateLoaded
+        ? { installed: this.state.cli.installed, signedIn: this.state.cli.authenticated }
+        : null
+      : this.geminiStatus;
+    const ready = Boolean(status?.installed && status.signedIn);
+    let text = !status
+      ? "Checking…"
+      : !status.installed
+        ? "Not installed"
+        : status.signedIn
+          ? "Ready ✓"
+          : "Not signed in";
+    // "Not installed" already says it all
+    const failure =
+      claude || status?.installed === false ? "" : this.geminiFailure || this.geminiStatus?.error;
+    if (failure) text = status ? `${text} · ${failure}` : failure;
+
+    const row = el("div", "cc-card");
+    row.append(el("h3", "", claude ? "Claude" : "Gemini"), el("p", "", text));
+    if (bridge.vscode && status && !ready) {
+      row.append(
+        this.createSignInButton(provider, true),
+        el(
+          "p",
+          "",
+          status.installed
+            ? "A terminal opens, and your browser completes the sign-in. Close the terminal when it is done."
+            : "A terminal opens and runs the install command. Close it when it is done, then sign in."
+        )
+      );
+    }
+    return row;
+  }
+
   private renderSetupModalContent(): void {
     const hadFocus = this.modalBodyEl.contains(document.activeElement);
     this.modalBodyEl.textContent = "";
@@ -3821,7 +3905,7 @@ class ClaudeTeamworkUI {
     const { cli } = this.state;
 
     const head = el("div", "cc-modal-head");
-    head.appendChild(el("h2", "", "Claude Code CLI — macOS & Windows Setup"));
+    head.appendChild(el("h2", "", "Accounts & CLI Setup — Claude and Gemini"));
     const closeBtn = el("button", "cc-btn-xs", "✕ Close") as HTMLButtonElement;
     closeBtn.type = "button";
     closeBtn.addEventListener("click", () => this.closeSetupModal());
@@ -3840,7 +3924,10 @@ class ClaudeTeamworkUI {
       "↻ Re-detect CLI"
     ) as HTMLButtonElement;
     recheckBtn.type = "button";
-    recheckBtn.addEventListener("click", () => void this.fetchFullState());
+    recheckBtn.addEventListener("click", () => {
+      void this.fetchFullState();
+      void this.loadGemini(true).catch(() => {});
+    });
     const actions = el("div", "cc-composer-actions");
     actions.style.alignSelf = "flex-start";
     actions.appendChild(recheckBtn);
@@ -3856,18 +3943,6 @@ class ClaudeTeamworkUI {
       actions.appendChild(updateBtn);
     }
     statusBanner.append(el("div", "", statusText));
-    if (bridge.vscode && !(cli.installed && cli.authenticated)) {
-      statusBanner.append(
-        this.createSignInButton("claude", true),
-        el(
-          "p",
-          "",
-          cli.installed
-            ? "A terminal opens, and your browser completes the sign-in. Close the terminal when it is done."
-            : "A terminal opens and runs the install command. Close it when it is done, then sign in."
-        )
-      );
-    }
     statusBanner.append(actions);
 
     // Step 1A: macOS / Linux
@@ -3929,6 +4004,8 @@ class ClaudeTeamworkUI {
 
     this.modalBodyEl.append(
       head,
+      this.buildAccountRow("claude"),
+      this.buildAccountRow("gemini"),
       statusBanner,
       macSection,
       winSection,

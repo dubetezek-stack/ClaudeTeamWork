@@ -2,9 +2,11 @@
 
 A team of Claude agents inside the editor. A lead plans the work, workers build in parallel, and a verifier checks the result. It uses your own Claude Code account.
 
-**Needs:** Claude Code. If it is missing or not signed in, use the **Install** and **Sign in** buttons in the panel. They open a terminal with the official installer or sign-in.
+**Needs:** Antigravity IDE or Visual Studio Code. Node.js and Python are not needed.
 
-Works in Antigravity IDE and Visual Studio Code.
+- **Claude Code** (needed for teams) and the **Antigravity CLI** (`agy`, optional, for Gemini) are not inside the extension. The panel has an **Install** button for each, which runs the official installer (needs internet), and then a **Sign in** button.
+- The two accounts are separate. A CLI already installed and signed in on this computer is reused.
+- Gemini-only chats work without Claude.
 
 1. Open your project folder.
 2. Click the **Claude Teamwork** icon in the left bar.
@@ -71,7 +73,7 @@ Open the model menu and choose a Gemini model:
 
 Good to know:
 
-- It needs the Antigravity CLI (`agy`). Click **Sign in** for Gemini, or run `agy login` in a terminal, to sign in with your Google account.
+- It needs the Antigravity CLI (`agy`). Click **Install Antigravity CLI** if it is missing, then **Sign in to Gemini** to use your Google account. You can also run `agy login` in a terminal.
 - It uses the Antigravity quota of that account. The extension never reads your Google password or tokens; `agy` handles the sign-in.
 - In a team, only workers can be Gemini. The lead and the verifier are always Claude.
 - With mixed workers, the lead picks Gemini for self-contained tasks. You can also ask for a split in the goal, such as "use Gemini for the texts".
@@ -94,4 +96,4 @@ The lead also points to the exact lines each worker needs. Code from files that 
 
 To give the panel more room, drag it to the other side bar or use **Open in Editor Tab** at the top of the panel.
 
-To pass this extension to another computer, copy the `claude-teamwork-extension` folder and double-click the installer inside it (`.command` on a Mac, `.cmd` on Windows). It uses Antigravity IDE, or Visual Studio Code when Antigravity is not there or when you pass `--vscode`. You can also run **Extensions: Install from VSIX...** from the command palette and pick the `.vsix` file.
+To use this extension on another computer, the `.vsix` file alone is enough: press **Cmd/Ctrl+Shift+P**, run **Extensions: Install from VSIX...**, pick the file, then run **Developer: Reload Window**. The ZIP with double-click installers (`.command` on a Mac, `.cmd` on Windows) is only a convenience. Logins, settings and history are not copied. Voice works on macOS only.

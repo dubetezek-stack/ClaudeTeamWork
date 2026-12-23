@@ -7,8 +7,8 @@ export interface QuotaViewOptions {
   button: HTMLButtonElement;
   getPlanLimits: () => PlanLimits | undefined;
   loadGemini: (refresh: boolean) => Promise<GeminiStatus>;
-  /** Absent where a terminal cannot be opened. */
-  onSignInGemini?: () => void;
+  /** Install or sign-in button; absent where a terminal cannot be opened. */
+  createGeminiButton?: () => HTMLButtonElement;
   /** Called after the panel opens or closes, so the caller can place it. */
   onToggle: (open: boolean) => void;
 }
@@ -126,12 +126,9 @@ export class QuotaView {
             : "");
       if (problem) rows.push(note(problem, true));
       else if (rows.length === 0) rows.push(note("No quota was reported."));
-      const { onSignInGemini } = this.options;
-      if (onSignInGemini && status.installed && !status.signedIn) {
-        const signIn = make("button", "cc-btn-xs cc-sign-in-btn", "Sign in to Gemini") as HTMLButtonElement;
-        signIn.type = "button";
-        signIn.addEventListener("click", onSignInGemini);
-        rows.push(signIn);
+      const { createGeminiButton } = this.options;
+      if (createGeminiButton && !(status.installed && status.signedIn)) {
+        rows.push(createGeminiButton());
       }
     } catch (err) {
       rows = [note(err instanceof Error ? err.message : "Could not reach Gemini.", true)];

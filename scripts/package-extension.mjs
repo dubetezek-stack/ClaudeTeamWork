@@ -30,6 +30,8 @@ const RUNTIME_FILES = [
 const LEIA_ME = `CLAUDE TEAMWORK - COMO INSTALAR
 
 Antes: o Antigravity IDE (ou o Visual Studio Code) precisa estar instalado.
+Não precisa de Node.js nem de Python.
+Só o arquivo claude-teamwork.vsix já basta (veja "Manual"); os instaladores são uma comodidade.
 Extraia o ZIP inteiro antes de abrir qualquer arquivo.
 
 Mac
@@ -46,13 +48,18 @@ Manual (qualquer sistema)
 
 Depois
   Rode "Developer: Reload Window" e clique no ícone Claude Teamwork na barra esquerda.
-  O Claude Code precisa estar instalado e com login feito (a sua conta). O painel tem os
-  botões Install e Sign in para isso.
+  O Claude Code e o Antigravity CLI (agy) não vêm dentro do VSIX. No painel, use o botão
+  Install (instalador oficial, precisa de internet) e depois Sign in, em cada um. São contas
+  separadas; o que já estiver instalado e com login é aproveitado.
+  Equipes precisam do Claude. O Gemini é opcional, e chats só com Gemini funcionam sem Claude.
+  Logins, configurações e histórico não são copiados. A voz funciona só no macOS.
 
 
 CLAUDE TEAMWORK - HOW TO INSTALL
 
 First: Antigravity IDE (or Visual Studio Code) must be installed.
+Node.js and Python are not needed.
+The claude-teamwork.vsix file alone is enough (see "Manual"); the installers are a convenience.
 Extract the whole ZIP before opening any file.
 
 Mac
@@ -69,8 +76,11 @@ Manual (any system)
 
 Then
   Run "Developer: Reload Window" and click the Claude Teamwork icon in the left bar.
-  Claude Code must be installed and signed in (your own account). The panel has
-  Install and Sign in buttons for that.
+  Claude Code and the Antigravity CLI (agy) are not inside the VSIX. In the panel, use
+  Install (official installer, needs internet), then Sign in, for each one. The accounts are
+  separate; a CLI already installed and signed in is reused.
+  Teams need Claude. Gemini is optional, and Gemini-only chats work without Claude.
+  Logins, settings and history are not copied. Voice works on macOS only.
 `;
 
 export function listZip(file) {

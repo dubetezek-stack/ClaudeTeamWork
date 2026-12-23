@@ -1443,6 +1443,15 @@ async function verifyStandaloneMcpAndE2E() {
       "app_sign_in claude install",
       `Unexpected command: ${JSON.stringify(install?.args)}`
     );
+    const agyInstall = (await signIn("gemini", "install")).data;
+    assert(
+      typeof agyInstall?.command === "string" &&
+        /antigravity\.google\/cli\/install\./.test(agyInstall.args?.at(-1) ?? "") &&
+        agyInstall.env?.PATH,
+      "@backend",
+      "app_sign_in gemini install",
+      `Unexpected command: ${JSON.stringify(agyInstall?.args)}`
+    );
     const checkedClaude = (await signIn("claude", "check")).data;
     const checkedGemini = (await signIn("gemini", "check")).data;
     assert(
@@ -1453,7 +1462,6 @@ async function verifyStandaloneMcpAndE2E() {
     );
     for (const [provider, action, expected] of [
       ["gemini", "login", /agy\) was not found/],
-      ["gemini", "install", /Install the Antigravity CLI/],
       ["other", "login", /provider/],
       ["claude", "logout", /action/],
     ]) {

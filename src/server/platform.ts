@@ -11,6 +11,13 @@ export const INSTALL_COMMANDS: InstallCommands = {
   linux: "curl -fsSL https://claude.ai/install.sh | bash",
 };
 
+/** From https://antigravity.google/download. Installs to ~/.local/bin, or %LOCALAPPDATA%\agy\bin. */
+const AGY_INSTALL_COMMANDS: Partial<Record<NodeJS.Platform, string>> = {
+  darwin: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+  linux: "curl -fsSL https://antigravity.google/cli/install.sh | bash",
+  win32: "irm https://antigravity.google/cli/install.ps1 | iex",
+};
+
 const activeChildren = new Set<ChildProcess>();
 
 const DATA_FILES = [
@@ -495,18 +502,30 @@ export function buildTerminalCommand(
   return { command: binaryPath, args };
 }
 
-/** How a terminal runs the official Claude Code installer on `platform`. */
+/** How a terminal runs the official installer of Claude Code or of agy on `platform`. */
 export function buildInstallCommand(
-  platform: NodeJS.Platform = process.platform
+  platform: NodeJS.Platform = process.platform,
+  provider: "claude" | "gemini" = "claude"
 ): TerminalCommand {
+  let script: string | undefined;
+  if (provider === "gemini") {
+    script = AGY_INSTALL_COMMANDS[platform];
+    if (!script) {
+      throw new Error(
+        "There is no official install command of the Antigravity CLI (agy) for this system. See https://antigravity.google/download."
+      );
+    }
+  } else {
+    const { mac, windows, linux } = INSTALL_COMMANDS;
+    script = isWindows(platform) ? windows : platform === "darwin" ? mac : (linux ?? mac);
+  }
   if (isWindows(platform)) {
     return {
       command: "powershell.exe",
-      args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", INSTALL_COMMANDS.windows],
+      args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", script],
     };
   }
-  const { mac, linux } = INSTALL_COMMANDS;
-  return { command: "/bin/bash", args: ["-c", platform === "darwin" ? mac : (linux ?? mac)] };
+  return { command: "/bin/bash", args: ["-c", script] };
 }
 
 /**
