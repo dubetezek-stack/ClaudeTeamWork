@@ -68,9 +68,11 @@ export function compareWithSingleModel(
 
   const team: ComparisonSide = { tokens: totalTokens(spent.usage) };
   const single: ComparisonSide = { tokens: totalTokens(singleUsage) };
-  if (lead.costUsd && !usesGemini(lead)) {
+  // A lowered lead's totals mix two models, so the rate comes from its planning alone
+  const rated = run.leadPlan ? { ...lead, ...run.leadPlan } : lead;
+  if (rated.costUsd && hasUsage(rated) && !usesGemini(rated)) {
     team.costUsd = spent.costUsd;
-    single.costUsd = (lead.costUsd / priceWeight(lead.usage)) * priceWeight(singleUsage);
+    single.costUsd = (rated.costUsd / priceWeight(rated.usage)) * priceWeight(singleUsage);
   }
   return { team, single };
 }
@@ -81,6 +83,13 @@ export function compareCurrentPrompt(
   members: TeamMember[]
 ): TeamComparison | null {
   return compareWithSingleModel({ ...run, pastUsage: undefined, pastCostUsd: undefined }, members);
+}
+
+/** The lead with the model the user selected, also when a cheaper one did the task. */
+export function selectedLead(run: TeamRunSummary, lead: TeamMember): TeamMember {
+  if (!run.leadPlan) return lead;
+  const { model, activeModel, effort } = run.leadPlan;
+  return { ...lead, model, activeModel, effort };
 }
 
 /** The lead's model with its effort, for example "Opus 5.6 Medium". */
@@ -96,12 +105,20 @@ export function formatPrice(cost = 0): string {
   return `≈ $${cost.toFixed(cost < 0.1 ? 3 : 2)}`;
 }
 
-/** The line for a prompt the lead did by itself; null when others spent tokens too. */
-export function leadOnlySummary(members: TeamMember[], model: string): string | null {
+/**
+ * The line for a prompt the lead did by itself; null when others spent tokens too.
+ * `doneBy` is the cheaper model that did the task after `model` planned it.
+ */
+export function leadOnlySummary(
+  members: TeamMember[],
+  model: string,
+  doneBy?: string
+): string | null {
   const [lead, ...others] = members.filter(hasUsage);
   if (!lead || lead.role !== "lead" || others.length > 0) return null;
   const price = lead.costUsd && !usesGemini(lead) ? ` · ${formatPrice(lead.costUsd)}` : "";
-  return `This prompt: ${formatTokens(totalTokens(lead.usage))} tokens${price}, done by ${model} alone`;
+  const by = doneBy ? `planned by ${model}, done by ${doneBy}` : `done by ${model} alone`;
+  return `This prompt: ${formatTokens(totalTokens(lead.usage))} tokens${price}, ${by}`;
 }
 
 /** For example "35% fewer", "12% more" or "about the same". */

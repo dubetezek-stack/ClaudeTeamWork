@@ -229,6 +229,14 @@ export interface TeamRunSummary {
   fixRound: number;
   /** The lead did the last request itself, without workers. */
   leadWorks?: boolean;
+  /** The lead right after planning, kept when its own task runs on a cheaper model. */
+  leadPlan?: {
+    model: string;
+    activeModel?: string;
+    effort?: EffortSetting;
+    usage?: TokenUsage;
+    costUsd?: number;
+  };
   createdAt: string;
   updatedAt: string;
   error?: string;

@@ -36,6 +36,7 @@ const {
   describeDifference,
   leadModelName,
   leadOnlySummary,
+  selectedLead,
 } = (
   await import(pathToFileURL(outfile).href)
 ).default;
@@ -129,6 +130,25 @@ assert.equal(
 assert.equal(leadOnlySummary([alone, worker], name), null);
 assert.equal(leadOnlySummary([worker], name), null);
 assert.equal(leadOnlySummary([], name), null);
+
+// A lead lowered for a simple task: the selected model gives the name and the price rate
+const cheap = member("lead", lead.usage, 0.3, { model: "haiku", effort: "low" });
+// Weight 20k + 5 * 1k = 25k for $0.50, so $0.00002 per unit
+const leadPlan = { model: "opus", effort: "medium", usage: k(0, 16, 0, 1), costUsd: 0.5 };
+const lowered = compareWithSingleModel({ ...run, leadPlan }, [cheap, worker]);
+near(lowered.team.costUsd, 0.8);
+near(lowered.single.costUsd, 3.65); // 182.5k units
+assert.equal(lowered.single.tokens, 783_000);
+assert.equal(leadModelName(selectedLead({ ...run, leadPlan }, cheap), models), "Opus 5.6 Medium");
+assert.equal(selectedLead(run, cheap), cheap);
+for (const missing of [{ costUsd: undefined }, { usage: undefined }]) {
+  const unpriced = compareWithSingleModel({ ...run, leadPlan: { ...leadPlan, ...missing } }, [cheap, worker]);
+  assert.deepEqual(unpriced, { team: { tokens: 603_000 }, single: { tokens: 783_000 } });
+}
+assert.equal(
+  leadOnlySummary([alone], name, "Haiku 4.5 Low"),
+  "This prompt: 300k tokens · ≈ $1.20, planned by Opus 5.6 Medium, done by Haiku 4.5 Low"
+);
 
 // Gemini: a worker has tokens but no price; a lead gives no price to scale from
 const geminiWorker = { ...worker, costUsd: undefined, provider: "gemini", model: "gemini-3-pro" };

@@ -31,7 +31,7 @@ Both share the same engine and interface. The extension keeps sessions and runs 
    - **`@lead` Planner** inspects your workspace and decides how many workers it needs, up to 50, and gives each one files that no other touches (`ownedFiles`, task briefs, and verification criteria).
    - **Parallel `@worker-*` Agents** execute concurrently via your local `claude` CLI while the conversation shows what each one is doing.
    - **`@verifier` Auditor** inspects modified files, diffs, and tests against the briefs — automatically triggering a targeted worker fix loop if issues are found before marking `[verified]`. It also checks the code that uses what changed, looks for regressions, runs the project's checks, and ends with a summary of what each worker changed.
-   - **Simple requests**: for a very simple request, `@lead` can do the work itself instead of creating workers, and it answers plain questions directly. If your prompt asks to split the work or for a team, it always splits. `@verifier` normally still checks the result; the lead skips it only when it did a trivial task itself and checked it. When workers do the work, `@verifier` always runs.
+   - **Simple requests**: for a very simple request, `@lead` can do the work itself instead of creating workers, and it answers plain questions directly. If your prompt asks to split the work or for a team, it always splits. `@verifier` normally still checks the result; the lead skips it only when it did a trivial task itself and checked it. When workers do the work, `@verifier` always runs. In Efficiency mode, the lead can also do a very simple request on a cheaper model. If your prompt asks not to lower the model, it keeps its own. If `@verifier` finds a problem, the fix runs on the lead's selected model.
    - **One conversation**: the tab works like the **Code** tab, with the same input at the bottom. Your goal, the plan, each agent's result and the final check appear as messages.
    - **Agents at the top**: click one in the graph to see its task, files, tokens and live output, to stop it, or to write only to it. While the lead is planning, the drawing shows an animation instead of workers, until the team is decided.
    - **Live User Steering**: write while the team works. A busy agent gets the message as soon as it finishes its current step, before its work is audited.
@@ -178,7 +178,7 @@ Click the model name to open the menu. Claude and Gemini models are in one list,
 
 - **Effort** sets how much the model thinks. Higher effort spends more tokens. The bar has a dot for each level and changes with the selected AI: Claude goes from Default to Max, and Gemini shows only the levels that the chosen model has. In **Teamwork** with a Gemini model, a second bar sets the effort of the lead and the verifier, which stay on Claude.
 - **Context window** sets the size at which Claude summarizes the conversation: automatic, 200k, 400k, 600k or 1M tokens. A smaller size spends fewer tokens, and it is never more than the model allows. It also applies to the Claude agents of a team, but not to Gemini. **Automatic** follows Claude Code and any size you saved there.
-- **Efficiency mode** saves tokens by using cheaper Claude models where it can. The model you select is the strongest one used. The button shows it, for example `Efficiency (Sonnet 5.6 - Low)`.
+- **Efficiency mode** saves tokens by using cheaper Claude models where it can. The model you select is the strongest one used. The button shows it, for example `Efficiency (Sonnet 5.6 - Low)`. Choosing cheaper models and efforts happens only in Efficiency mode. With it off, the lead, workers and verifier always use the models selected in **Team options**.
   - In **Teamwork**, the selected model runs the lead. The lead gives simpler tasks to cheaper models, even inside one file. No worker or verifier runs on a stronger model than the selected one.
   - In the **Code** tab, **Plan** uses the selected model. **Edit**, **Auto** and **Full** use Sonnet, or the selected model if it is cheaper.
   - If no Claude model is selected, Opus is the limit.
@@ -198,7 +198,7 @@ Open the model menu and choose a Gemini model:
 
 - In the **Code** tab, Gemini answers the chat. You can change between Claude and Gemini in the same chat: the one that takes over gets the text of the messages it missed (the latest 16,000 characters), but not the files or tool results.
 - **Orchestrator** is Google's own team of AIs. Click it to choose the Gemini that leads; that one decides which AI does each part. Google sets its effort, and the Antigravity CLI does not let you change it. In **Teamwork**, the effort slider is for the Claude lead and verifier.
-- In **Teamwork**, every worker runs on Gemini. You can also set this in **Workers**, under **Team options**, and it works together with Efficiency mode.
+- In **Teamwork**, every worker runs on Gemini. You can also set this in **Workers**, under **Team options**. With Efficiency mode on, the menu shows the Claude models only for information, since the lead chooses among them for each task. A Gemini model can still be selected there, and then it does the work of every worker.
 - To use both kinds of workers, keep a Claude model and choose a Gemini one in **Mix in Gemini workers**, under **Team options**. The lead then decides who does each task.
 
 Good to know:

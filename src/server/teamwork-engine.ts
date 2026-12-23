@@ -99,6 +99,10 @@ export interface LeadTask {
   ownedFiles: string[];
   /** False when the lead checks its own work and @verifier does not run. */
   verify: boolean;
+  /** Efficiency mode: the model and effort the lead asks for its own work turn. */
+  choice: Partial<ModelChoice>;
+  /** What that turn needs when it runs on a cheaper model, without the planning conversation. */
+  instructions: string;
 }
 
 export interface ParsedLeadPlan {
@@ -143,6 +147,15 @@ const LEAD_TASK_RULES = [
   `- "verify" says whether @verifier checks your work after it. Usually keep it true. Set it to false only for trivial, low-risk work that you can fully check yourself.`,
   `- With "workers", @verifier always runs.`,
 ];
+
+/** Efficiency mode: the lead may do its own simple task on a cheaper model. */
+function cheaperLeadRules(models: string[]): string[] {
+  return [
+    `- With "leadTask" you may set "model" and "effort" for your own work turn. Choose the cheapest model that can surely do the task, or leave "model" out to keep your own.`,
+    `- "instructions" is required with a cheaper model: that turn starts a new conversation which does not see this planning, so write there all it needs (paths, exact changes, decisions).`,
+    `- If the user asks not to lower or change the model, never lower it: leave "model" out of "leadTask", and set the "model" of every worker to "${models[models.length - 1]}", which is yours.`,
+  ];
+}
 
 const ANSWER_FORMAT = `output ONLY {"answer": "<your answer, in Markdown>"} and nothing else`;
 
@@ -444,11 +457,13 @@ function readFileNames(value: unknown): string[] {
 function readLeadTask(parsed: unknown): LeadTask | null {
   const task = (parsed as Record<string, unknown> | null)?.leadTask;
   if (!task || typeof task !== "object" || Array.isArray(task)) return null;
-  const { taskTitle, ownedFiles, verify } = task as Record<string, unknown>;
+  const { taskTitle, ownedFiles, verify, instructions } = task as Record<string, unknown>;
   return {
     taskTitle: (typeof taskTitle === "string" && taskTitle.trim()) || "Do the request",
     ownedFiles: readFileNames(ownedFiles),
     verify: verify !== false,
+    choice: readLeadChoice(task),
+    instructions: typeof instructions === "string" ? instructions.trim() : "",
   };
 }
 
@@ -930,9 +945,14 @@ export class TeamworkEngine {
     binaryPath: string,
     { anthropicApiKey: configuredApiKey, geminiWorkerModel, effort: userEffort }: TeamDefaults,
     /** A new request on a finished run; without it, the run's goal is planned. */
-    followUp?: { request: string; previous: Pick<TeamRunSummary, "status" | "error"> }
+    followUp?: {
+      request: string;
+      previous: Pick<TeamRunSummary, "status" | "error"> & { leadLowered: boolean };
+    }
   ): Promise<void> {
     const { record } = state;
+    // What the user says from here on belongs to this request
+    const boardStart = record.board.length;
     const goal = followUp
       ? `${followUp.request}\n(Follow-up request. What the team was first asked, for context only: ${record.run.goal})`
       : record.run.goal;
@@ -945,7 +965,8 @@ export class TeamworkEngine {
     try {
       // ================= PHASE 1: @lead PLANNING =================
       // Resuming sends the whole old conversation again, so efficiency mode starts a new one.
-      const resumeLead = !(followUp && record.run.economy);
+      // After a cheaper work turn, the last conversation is not the planning one.
+      const resumeLead = !(followUp && (record.run.economy || followUp.previous.leadLowered));
       let geminiReady = false;
       const models = allowedModels(record.run.leadModel);
       // The verifier is not offered Haiku unless nothing else is allowed
@@ -974,6 +995,7 @@ export class TeamworkEngine {
             ? []
             : [`If the request is only a question that needs no file changes and no team, ${ANSWER_FORMAT}.`]),
           ...LEAD_TASK_RULES,
+          ...(record.run.economy && models.length > 1 ? cheaperLeadRules(models) : []),
           ...(canRunCommands(record.run.permissionMode)
             ? []
             : [
@@ -1021,7 +1043,11 @@ export class TeamworkEngine {
           `  "sharedContext": [{"file": "relative/path.ts or null", "note": "Fact useful to other agents, with line numbers"}]`,
           `}`,
           `To do a very simple request yourself, replace "workers" with "leadTask" and keep the other fields:`,
-          `  "leadTask": {"taskTitle": "Short imperative task title", "ownedFiles": ["relative/path.ts"], "verify": true},`,
+          `  "leadTask": {"taskTitle": "Short imperative task title", "ownedFiles": ["relative/path.ts"], "verify": true${
+            record.run.economy && models.length > 1
+              ? `, "model": "${models.join(" | ")}", "effort": "${efforts(models)}", "instructions": "All that a cheaper model needs to do the task"`
+              : ""
+          }},`,
           `"sharedContext" is optional, with at most 8 notes: only facts that took effort to discover and are not already in the instructions.`,
         ].join("\n");
       };
@@ -1088,11 +1114,22 @@ export class TeamworkEngine {
       record.run.leadWorks = Boolean(plan.leadTask);
       if (plan.leadTask) {
         this.prepareVerifier(state, plan, userEffort);
-        const verify = await this.runLeadTask(state, plan, plan.leadTask, lead, verifier, {
-          ...access,
-          binaryPath,
-          configuredApiKey,
-        });
+        const verify = await this.runLeadTask(
+          state,
+          plan,
+          plan.leadTask,
+          lead,
+          verifier,
+          { ...access, binaryPath, configuredApiKey },
+          {
+            request: goal,
+            messages: record.board
+              .slice(boardStart)
+              .filter((p) => p.from === "user" && ["lead", "team", "all"].includes(p.to))
+              .map((p) => p.text),
+            userEffort,
+          }
+        );
         if (verify) {
           await this.runVerificationLoop(
             state,
@@ -1297,7 +1334,8 @@ export class TeamworkEngine {
   }
 
   /**
-   * The lead does a simple request itself, in the conversation where it planned.
+   * The lead does a simple request itself, in the conversation where it planned, or in a new
+   * one when efficiency mode moves it to a cheaper model.
    * Returns whether @verifier has to check it; otherwise the run has already ended.
    */
   private async runLeadTask(
@@ -1309,7 +1347,8 @@ export class TeamworkEngine {
     turn: Pick<
       MemberTurnOptions,
       "allowedTools" | "permissionMode" | "binaryPath" | "configuredApiKey"
-    >
+    >,
+    current: { request: string; messages: string[]; userEffort: EffortSetting | undefined }
   ): Promise<boolean> {
     const { record } = state;
     const { run } = record;
@@ -1320,12 +1359,30 @@ export class TeamworkEngine {
     lead.ownedFiles = task.ownedFiles;
     lead.status = "working";
     lead.summary = plan.leadNotes || task.taskTitle;
+    // A new conversation knows nothing of the planning, so it is not lowered without instructions
+    const choice =
+      run.economy && task.choice.model && task.instructions
+        ? chooseForTask("simple", current.userEffort, task.choice, run.leadModel)
+        : null;
+    const lowered = choice !== null && choice.model !== run.leadModel;
+    if (lowered) {
+      const { model, activeModel, effort, usage, costUsd } = lead;
+      run.leadPlan = {
+        model: model!,
+        activeModel,
+        effort,
+        usage: usage && { ...usage },
+        costUsd,
+      };
+      // Resuming on another model would lose the prompt cache
+      Object.assign(lead, choice, { activeModel: undefined, claudeSessionId: null });
+    }
     this.postBoard(
       state,
       "lead",
       "all",
       "progress",
-      `@all This is simple, so I will do it myself: ${lead.summary}\n${
+      `@all This is simple, so I will do it myself${lowered ? ` on ${lead.model}` : ""}: ${lead.summary}\n${
         task.verify
           ? `Verification criteria: ${plan.verificationCriteria}`
           : "I will check the result myself, without @verifier."
@@ -1333,11 +1390,25 @@ export class TeamworkEngine {
     );
     this.saveRuns();
 
-    const prompt = [
+    const workPrompt = (context: string[]) => [
       `[TEAMWORK_ROLE: @lead]`,
-      `Your plan was accepted: you do this request yourself now, without workers. This turn is no longer planning, so use the tools you have now to do the work, and reply in text, not in JSON.`,
+      ...(lowered
+        ? [
+            `You planned this request in another conversation, which you do not see here. Now you do it yourself, without workers. Use your tools to do the work, and reply in text, not in JSON.`,
+            `Workspace directory: ${run.workspacePath}`,
+            `User Goal: ${current.request}`,
+            ...(current.messages.length > 0
+              ? [``, `Messages the user sent after it (follow them):`, toBullets(current.messages)]
+              : []),
+          ]
+        : [
+            `Your plan was accepted: you do this request yourself now, without workers. This turn is no longer planning, so use the tools you have now to do the work, and reply in text, not in JSON.`,
+          ]),
       `Your Task: ${task.taskTitle}`,
       `Files: ${task.ownedFiles.join(", ") || "(only what the request needs)"}`,
+      ...(lowered
+        ? [``, `Instructions:`, task.instructions, ...filesSection(record.files), ...context]
+        : []),
       ``,
       ...(task.verify
         ? WORKING_RULES
@@ -1370,8 +1441,13 @@ export class TeamworkEngine {
       ...turn,
       state,
       member: lead,
-      prompt,
-      resumeSession: true,
+      prompt: lowered
+        ? async () =>
+            workPrompt(
+              await this.contextSection(record, lead, `${current.request}\n${task.instructions}`)
+            )
+        : workPrompt([]),
+      resumeSession: !lowered,
       textReply: true,
     });
     if (state.cancelled) return false;
@@ -1794,6 +1870,11 @@ export class TeamworkEngine {
 
         const targetWorker = fixDirective.worker;
         if (!state.stoppedMembers.has(targetWorker.name) && !state.cancelled) {
+          // A lead that did the work on a cheaper model fixes it on its own one
+          if (targetWorker.role === "lead" && record.run.leadPlan) {
+            const { model, effort } = record.run.leadPlan;
+            Object.assign(targetWorker, { model, effort, activeModel: undefined });
+          }
           // Gemini workers have one model, and the lead's is the user's choice
           if (record.run.economy && targetWorker.provider !== "gemini" && targetWorker.role !== "lead") {
             targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
@@ -2556,7 +2637,9 @@ export class TeamworkEngine {
     Object.assign(lead, { model: run.leadModel, effort: settings.leadEffort });
     Object.assign(verifier, { model: run.verifierModel, effort: settings.verifierEffort });
 
-    const previous = { status: run.status, error: run.error };
+    const previous = { status: run.status, error: run.error, leadLowered: Boolean(run.leadPlan) };
+    if (run.leadPlan) lead.activeModel = undefined;
+    run.leadPlan = undefined;
     state.cancelled = false;
     state.stoppedMembers.clear();
     state.inbox.clear();

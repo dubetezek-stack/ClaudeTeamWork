@@ -67,6 +67,7 @@ import {
   hasUsage,
   leadModelName,
   leadOnlySummary,
+  selectedLead,
   usesGemini,
   type TeamComparison,
 } from "./team-comparison";
@@ -1574,6 +1575,20 @@ class ClaudeTeamworkUI {
     };
   }
 
+  /** The Claude models the lead can pick: the newest of each family up to the ceiling. */
+  private efficiencyModels(): ClaudeModelInfo[] {
+    const ceiling = this.efficiencyCeiling();
+    const versions = this.modelVersions();
+    const families = ["haiku", "sonnet", "opus"];
+    const top = families.indexOf(ceiling.family);
+    const models = families
+      .slice(0, top < 0 ? families.length : top + 1)
+      .flatMap((family) => versions.find((m) => claudeFamily(m.id) === family) ?? []);
+    const exact = versions.find((m) => m.id === ceiling.id);
+    if (exact && !models.includes(exact)) models.push(exact);
+    return models;
+  }
+
   /** Effort slider and Efficiency mode, at the bottom of the model menu. */
   private buildSpendingControls(): HTMLElement {
     const box = el("div", "cc-spending");
@@ -1783,7 +1798,7 @@ class ClaudeTeamworkUI {
       ? `Efficiency mode: Plan uses ${ceiling.label}; Edit, Auto and Full use ${cheaper}. You can still set the effort.`
       : ceiling.family === "haiku"
         ? `Efficiency mode: every agent of the team uses ${ceiling.label}, at the lead's effort or lower.`
-        : `Efficiency mode: ${ceiling.label} leads the team and is the strongest model it uses. The lead gives simpler tasks to cheaper models. Its model runs at its effort or lower; cheaper ones up to High, or its effort if higher.`;
+        : `Efficiency mode: ${ceiling.label} leads the team and is the strongest model it uses. The lead gives simpler tasks to cheaper models, and can also use one itself for a very simple request. Its model runs at its effort or lower; cheaper ones up to High, or its effort if higher.`;
     this.economyTextEl.textContent = economyText;
     // The workers can still go to Gemini
     this.verifierModelSelect.disabled = economy;
@@ -2283,18 +2298,26 @@ class ClaudeTeamworkUI {
       const isWorker = sel === this.workerModelSelect;
       inheritOpt.textContent =
         isWorker && economy
-          ? "Chosen by Efficiency mode"
+          ? `Chosen by the lead (up to ${this.efficiencyCeiling().label})`
           : !isWorker && isGeminiModel(defaultModel)
             ? "Claude's default model"
             : defaultLabel;
       sel.appendChild(inheritOpt);
 
-      for (const m of isWorker && economy ? [] : versions) {
+      // The workers' menu also has Gemini, so each AI gets a heading
+      const claude: HTMLElement = isWorker ? document.createElement("optgroup") : sel;
+      if (claude instanceof HTMLOptGroupElement) {
+        claude.label = economy ? "Claude, chosen by the lead for each task" : "Claude";
+        sel.appendChild(claude);
+      }
+      for (const m of isWorker && economy ? this.efficiencyModels() : versions) {
         const opt = document.createElement("option");
         opt.value = m.id;
         const newTag = m.isNew ? " [NEW]" : "";
         opt.textContent = `${m.label}${newTag} (${formatSourceLabel(m.source)})`;
-        sel.appendChild(opt);
+        // With Efficiency mode on they only inform: the lead picks
+        opt.disabled = isWorker && economy;
+        claude.appendChild(opt);
       }
       if (isWorker) {
         const models = [...(this.geminiStatus?.models ?? [])];
@@ -2316,7 +2339,7 @@ class ClaudeTeamworkUI {
         const opt = document.createElement("option");
         opt.value = val;
         opt.textContent = val;
-        sel.appendChild(opt);
+        claude.appendChild(opt);
       }
       sel.value = val || "";
     }
@@ -3693,9 +3716,10 @@ class ClaudeTeamworkUI {
   /** The finished run against one model alone. Redrawn only when it changes, so it stays as it is. */
   private renderComparison(run: TeamRunSummary, active: boolean): void {
     const lead = this.teamMembers.find((m) => m.role === "lead" && hasUsage(m));
-    const model = lead ? leadModelName(lead, this.state.models) : "";
+    const model = lead ? leadModelName(selectedLead(run, lead), this.state.models) : "";
+    const doneBy = lead && run.leadPlan ? leadModelName(lead, this.state.models) : undefined;
     const prompt = active || !lead ? null : compareCurrentPrompt(run, this.teamMembers);
-    const line = active || !lead ? null : leadOnlySummary(this.teamMembers, model);
+    const line = active || !lead ? null : leadOnlySummary(this.teamMembers, model, doneBy);
     this.comparisonEl.classList.toggle("is-hidden", !prompt && !line);
     if (!prompt && !line) return;
 

@@ -149,9 +149,13 @@ export interface TeamRunSummary {
   updatedAt?: string | number;
   pastUsage?: TokenUsage;
   pastCostUsd?: number;
+  /** The lead right after planning; present only when its model was lowered for a simple task. */
+  leadPlan?: LeadPlan;
   /** Sent with the app state, not with the team poll. */
   members?: TeamMemberBrief[];
 }
+
+export type LeadPlan = Pick<TeamMember, "model" | "activeModel" | "effort" | "usage" | "costUsd">;
 
 export type TeamMemberBrief = Pick<TeamMember, "name" | "role" | "status" | "taskTitle">;
 
@@ -334,6 +338,19 @@ export function normalizeSessionSummary(raw: unknown): ChatSessionSummary {
   };
 }
 
+function normalizeLeadPlan(raw: unknown): LeadPlan | undefined {
+  const r = asRecord(raw);
+  const model = asString(r.model);
+  if (!model) return undefined;
+  return {
+    model,
+    activeModel: typeof r.activeModel === "string" ? r.activeModel : undefined,
+    effort: typeof r.effort === "string" ? r.effort : undefined,
+    usage: normalizeUsage(r.usage),
+    costUsd: typeof r.costUsd === "number" ? r.costUsd : undefined,
+  };
+}
+
 export function normalizeTeamRunSummary(raw: unknown): TeamRunSummary {
   const r = asRecord(raw);
   const id = asString(r.id) || asString(r.runId) || "run";
@@ -354,6 +371,7 @@ export function normalizeTeamRunSummary(raw: unknown): TeamRunSummary {
     error: typeof r.error === "string" ? r.error : undefined,
     pastUsage: normalizeUsage(r.pastUsage),
     pastCostUsd: typeof r.pastCostUsd === "number" ? r.pastCostUsd : undefined,
+    leadPlan: normalizeLeadPlan(r.leadPlan),
     createdAt:
       typeof r.createdAt === "string" || typeof r.createdAt === "number"
         ? r.createdAt

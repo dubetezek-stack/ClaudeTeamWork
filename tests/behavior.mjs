@@ -176,12 +176,15 @@ const planWith = (workers, top = {}) => {
 };
 
 /** A plan in which the lead keeps the task; `verify` is left out when undefined. */
-const soloPlan = (verify) =>
+const soloPlan = (verify, extra = {}) =>
   JSON.stringify({
     summary: "small edit",
-    leadTask: { taskTitle: "Rename the title", ownedFiles: ["a.txt"], verify },
+    leadTask: { taskTitle: "Rename the title", ownedFiles: ["a.txt"], verify, ...extra },
     verificationCriteria: "check",
   });
+
+/** What a lead writes in "leadTask" to do it on a cheaper model. */
+const CHEAPER = { model: "haiku", effort: "low", instructions: "Change the title in a.txt" };
 
 /** The same plan, with the first worker on Gemini. */
 const MIXED = JSON.stringify({
@@ -1134,6 +1137,81 @@ const tests = {
     assert.match(fix.prompt, /typo/);
     assert.equal(fix.resume, "s-lead");
     for (const name of ["--model", "--effort", "--allowedTools"]) assert.equal(flag(fix, name), flag(work, name), name);
+  },
+  async "economy mode runs the lead's simple task on a cheaper model, and fixes it on its own"() {
+    const r = start(
+      "solo-cheaper",
+      {
+        lead: [{ text: soloPlan(true, CHEAPER) }, {}, { text: "[done] fixed" }],
+        verifier: [{ text: "[fix:@lead] typo" }, {}],
+      },
+      { economy: true, leadModel: "opus" }
+    );
+    const run = await r.finish();
+    assert.equal(run.status, "done");
+    const [plan, work, fix] = r.calls("lead");
+    assert.match(plan.prompt, /"instructions" is required[^]*never lower it[^]*"leadTask": \{.*"model": "haiku \| sonnet \| opus"/);
+    assert.deepEqual([work.resume, flag(work, "--model"), flag(work, "--effort")], [null, "haiku", "low"]);
+    for (const part of [/Workspace directory: /, /User Goal: goal/, /Change the title in a\.txt/]) {
+      assert.match(work.prompt, part);
+    }
+    assert.ok(flag(work, "--allowedTools").split(",").includes("Edit"));
+    assert.deepEqual([fix.resume, flag(fix, "--model"), flag(fix, "--effort")], ["s-lead", "opus", "medium"]);
+    const { leadPlan } = run;
+    assert.deepEqual(
+      [leadPlan.model, leadPlan.activeModel, leadPlan.effort, leadPlan.usage.output, leadPlan.costUsd],
+      ["opus", "claude-test-opus", "medium", 2, 0.5]
+    );
+    assert.equal(r.member("lead").model, "opus");
+    assert.equal(r.member("lead").usage.output, 6);
+  },
+  async "the lead keeps its model and conversation when nothing cheaper applies"() {
+    const cases = {
+      "no-model": [{ effort: "low", instructions: "x" }, true],
+      "own-model": [{ model: "opus", effort: "low", instructions: "x" }, true],
+      "no-instructions": [{ model: "haiku" }, true],
+      "economy-off": [CHEAPER, false],
+    };
+    for (const [name, [extra, economy]] of Object.entries(cases)) {
+      const r = start(`solo-kept-${name}`, { lead: [{ text: soloPlan(false, extra) }, {}] }, { economy, leadModel: "opus" });
+      const run = await r.finish();
+      assert.equal(run.status, "done", name);
+      const [plan, work] = r.calls("lead");
+      assert.equal(/"instructions" is required/.test(plan.prompt), economy, name);
+      assert.equal(work.resume, "s-lead", name);
+      for (const f of ["--model", "--effort"]) assert.equal(flag(work, f), flag(plan, f), name);
+      assert.equal(run.leadPlan, undefined, name);
+    }
+  },
+  async "a request after a cheaper work turn is planned on the lead's model, in a new conversation"() {
+    for (const economy of [true, false]) {
+      const r = start(
+        `solo-cheaper-next-${economy}`,
+        { lead: [{ text: soloPlan(false, CHEAPER) }, {}, { text: '{"answer": "ok"}' }] },
+        { economy: true, leadModel: "opus" }
+      );
+      assert.equal((await r.finish()).leadPlan.model, "opus");
+      assert.equal(r.member("lead").activeModel, "claude-test-haiku");
+      r.say("team", "a question", { economy });
+      const run = await r.finish();
+      const next = r.calls("lead")[2];
+      assert.deepEqual([next.resume, flag(next, "--model")], [null, "opus"]);
+      assert.equal(run.leadPlan, undefined);
+      assert.equal(r.member("lead").model, "opus");
+    }
+  },
+  async "what the user told the lead while it planned reaches the cheaper model"() {
+    const r = start(
+      "solo-cheaper-message",
+      { lead: [{ delay: 500, text: soloPlan(false, CHEAPER) }, { text: "ok" }, {}] },
+      { economy: true, leadModel: "opus" }
+    );
+    await r.until(() => r.calls("lead").length === 1, "the lead to plan");
+    r.say("lead", "use blue");
+    assert.equal((await r.finish()).status, "done");
+    const work = r.calls("lead")[2];
+    assert.equal(flag(work, "--model"), "haiku");
+    assert.match(work.prompt, /use blue/);
   },
   async "a failed work turn of the lead ends the run as error"() {
     const r = start("solo-fail", { lead: [{ text: soloPlan(false) }, { exit: 1, stderr: "disk full" }] });
