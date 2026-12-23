@@ -299,7 +299,14 @@ export interface AgentTurnOutput {
   setUsage(usage: TokenUsage, costUsd: number): void;
 }
 
+/** What the user typed before, oldest first. */
+export interface RecentPrompts {
+  chat: string[];
+  team: string[];
+}
+
 export interface AppStatePayload {
+  recentPrompts?: RecentPrompts;
   cli: CliInfo;
   config: PublicConfig;
   models: DiscoveredModel[];

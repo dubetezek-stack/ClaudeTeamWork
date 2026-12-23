@@ -199,6 +199,8 @@ export interface BackendAppState {
   sessions: ChatSessionSummary[];
   teamRuns: TeamRunSummary[];
   planLimits?: PlanLimits;
+  /** Prompts of earlier conversations, oldest first. */
+  recentPrompts: { chat: string[]; team: string[] };
 }
 
 export interface GeminiModel {
@@ -468,7 +470,15 @@ export function normalizeAppState(raw: unknown): BackendAppState | null {
     sessions,
     teamRuns,
     planLimits: normalizePlanLimits(r.planLimits),
+    recentPrompts: {
+      chat: asTexts(asRecord(r.recentPrompts).chat),
+      team: asTexts(asRecord(r.recentPrompts).team),
+    },
   };
+}
+
+function asTexts(raw: unknown): string[] {
+  return Array.isArray(raw) ? raw.filter((t): t is string => typeof t === "string") : [];
 }
 
 export function normalizeChatItem(raw: unknown, fallbackSeq: number): ChatStreamItem {

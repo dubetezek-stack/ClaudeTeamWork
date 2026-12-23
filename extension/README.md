@@ -36,6 +36,8 @@ In the **Code** and **Teamwork** tabs you can paste, drop, or attach images, PDF
 
 Type `@` to mention a file and `/` for commands. Press `Shift+Tab` to change the permission mode.
 
+With an empty input, **↑** brings back your earlier prompts, also after a reload, and **↓** goes forward again. Each message you sent has a **Copy** button.
+
 ### Permission modes
 
 | Mode | What Claude can do |
@@ -59,7 +61,13 @@ Click the model name to open the menu. Claude and Gemini models are in one list,
 
 - **Effort** sets how much the model thinks. Higher effort spends more tokens. The bar has a dot for each level and changes with the selected AI: Claude goes from Default to Max, and Gemini shows only the levels that the chosen model has. In **Teamwork** with a Gemini model, a second bar sets the effort of the lead and the verifier, which stay on Claude.
 - **Context window** sets the size at which Claude summarizes the conversation: automatic, 200k, 400k, 600k or 1M tokens. A smaller size spends fewer tokens, and it is never more than the model allows. It also applies to the Claude agents of a team, but not to Gemini. **Automatic** follows Claude Code and any size you saved there.
-- **Economy mode** picks Claude models for you. In the **Code** tab, the permission mode decides, by a fixed rule: Opus answers in Plan mode and Sonnet works in Edit, Auto and Full. It is not shown there while a Gemini model is chosen. In **Teamwork**, the lead decides: Opus plans and chooses the model and effort of each agent: usually Sonnet does the work and checks it, with Haiku for simple edits and Opus for hard or risky ones. Work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort, and then it is used for every Claude agent; with **Default** the lead chooses it. Picking a model by hand turns the mode off.
+- **Efficiency mode** saves tokens by using cheaper Claude models where it can. The model you select is the strongest one used. The button shows it, for example `Efficiency (Sonnet 5.6 - Low)`.
+  - In **Teamwork**, the selected model runs the lead. The lead gives simpler tasks to cheaper models, even inside one file. No worker or verifier runs on a stronger model than the selected one.
+  - In the **Code** tab, **Plan** uses the selected model. **Edit**, **Auto** and **Full** use Sonnet, or the selected model if it is cheaper.
+  - If no Claude model is selected, Opus is the limit.
+  - Claude starts without connectors (MCP) and skills, except when your message starts with `/`.
+  - You can still choose the effort. It is then used for every Claude agent; with **Default**, the lead chooses it.
+  - Picking another Claude model keeps the mode on. Picking a Gemini model turns it off.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The count of an agent covers the current request only; earlier requests stay in the team total. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
 - **View Usage**, in the model menu, opens when the mouse is over it, and a click keeps it open. It shows how much is left of your Claude plan (5-hour and weekly limits) and of your Gemini quota, and when each resets. The Claude numbers are read when the panel opens, without sending a message or spending tokens, and are also updated with each answer; with an older CLI they appear after the first message. They are kept after a restart, and the panel shows when they were read.
@@ -71,7 +79,7 @@ Open the model menu and choose a Gemini model:
 
 - In the **Code** tab, Gemini answers the chat. You can change between Claude and Gemini in the same chat: the one that takes over gets the text of the messages it missed (the latest 16,000 characters), but not the files or tool results.
 - **Orchestrator** is Google's own team of AIs. Click it to choose the Gemini that leads; that one decides which AI does each part. Google sets its effort, and the Antigravity CLI does not let you change it. In **Teamwork**, the effort slider is for the Claude lead and verifier.
-- In **Teamwork**, every worker runs on Gemini. You can also set this in **Workers**, under **Team options**, and it works together with economy mode.
+- In **Teamwork**, every worker runs on Gemini. You can also set this in **Workers**, under **Team options**, and it works together with Efficiency mode.
 - To use both kinds of workers, keep a Claude model and choose a Gemini one in **Mix in Gemini workers**, under **Team options**. The lead then decides who does each task.
 
 Good to know:

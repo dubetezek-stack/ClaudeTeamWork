@@ -12,8 +12,12 @@ import {
   promptArg,
   readOnlyArgs,
   savedPermissionMode,
+  latestPrompts,
 } from "./chat-runner";
 import {
+  allowedModels,
+  capModel,
+  ceilingModel,
   chooseForTask,
   chooseForVerifier,
   contextArgs,
@@ -77,7 +81,7 @@ export interface PlannedWorkerSpec {
   ownedFiles: string[];
   instructions: string;
   difficulty: TaskDifficulty;
-  /** What the lead chose; used in economy mode only. */
+  /** What the lead chose; used in efficiency mode only. */
   choice: Partial<ModelChoice>;
   agent: "claude" | "gemini";
   /** Names of other workers in the plan, never in a circle. */
@@ -121,8 +125,9 @@ const MAX_WORKER_PLAN_CHARS = 600;
 
 const TEAM_SIZE_RULES = [
   `You decide how many workers the team has, from 1 to ${MAX_TEAM_SIZE}. If the user says how many agents or workers to use, plan that many. Otherwise:`,
-  `- Prefer focused tasks: about 1 to 3 files, one concern, few steps. Split a big task by file or concern. Every step of an agent sends its whole conversation again, so one long task costs much more than several short ones.`,
-  `- Do not split when two workers would have to read the same large code, or for tiny edits, because each worker has a fixed starting cost.`,
+  `- This is a team, so prefer to split. Separate the work by concern and by difficulty into focused tasks of about 1 to 3 files and few steps, even when they are in the same code or the same file. Every step of an agent sends its whole conversation again, so one long task costs much more than several short ones.`,
+  `- Give the simple parts (texts, renames, styles, docs, small specified edits) to their own worker, so that a cheaper model can do them. When two tasks change the same file, use "dependsOn" to run them one after the other, and give the exact line ranges in "context" so that nobody reads the whole file.`,
+  `- Use a single worker only when the whole request is one small edit, or when its parts cannot be described separately.`,
 ];
 
 const DEPENDENCY_RULES = [
@@ -144,12 +149,22 @@ const SHORT_PLAN_RULES = [
 
 const ATTACHMENT_RULE = `Describe in the instructions what matters in each attached file or image, so that workers rarely have to open it.`;
 
-const ECONOMY_PLANNING_RULES = [
-  `Spend as few tokens as possible. You decide the model and effort of each worker and of the verifier:`,
-  `- Usual choice: "sonnet" for workers and for the verifier, with "medium" effort.`,
-  `- "haiku" for mechanical, fully specified edits; "opus" for a worker only when its task is really subtle; "opus" for the verifier only when the change is subtle or risky.`,
-  `- "difficulty" decides the model of a worker only when you leave its "model" out.`,
-];
+/** Efficiency mode: only the models up to the ceiling are offered. */
+function economyPlanningRules(models: string[]): string[] {
+  const choice = !models.includes("sonnet")
+    ? [`- Use "haiku" for every worker and for the verifier, with "medium" effort.`]
+    : [
+        `- Usual choice: "sonnet" for workers and for the verifier, with "medium" effort.`,
+        models.includes("opus")
+          ? `- "haiku" for mechanical, fully specified edits; "opus" for a worker only when its task is really subtle; "opus" for the verifier only when the change is subtle or risky.`
+          : `- "haiku" for mechanical, fully specified edits. No model above "sonnet" is available.`,
+      ];
+  return [
+    `Spend as few tokens as possible. You decide the model and effort of each worker and of the verifier:`,
+    ...choice,
+    `- "difficulty" decides the model of a worker only when you leave its "model" out.`,
+  ];
+}
 
 const ALL_GEMINI_PLANNING_RULES = [
   `Every worker runs on Gemini, which does not see this conversation. Give each one clear, complete and self-contained instructions, with paths and decisions.`,
@@ -504,15 +519,16 @@ function resolveTeamSettings(input: Omit<StartTeamInput, "goal">, defaults: Team
   const workerModel = input.workerModel?.trim() || defaults.workerModel;
   const economy = defaults.economy ?? false;
   const effort = defaults.effort ?? "default";
+  const ceiling = ceilingModel(input.leadModel?.trim() || defaults.leadModel || defaults.defaultModel);
   return {
     run: {
       leadModel: economy
-        ? PLANNER.model
+        ? ceiling
         : claudeOnly(input.leadModel?.trim() || defaults.leadModel),
-      // Economy mode replaces the default model, but not a Gemini chosen for the workers
+      // Efficiency mode replaces the default model, but not a Gemini chosen for the workers
       workerModel: workerModel || (economy ? claudeModel : fallbackModel),
       verifierModel: economy
-        ? VERIFIER.model
+        ? capModel(VERIFIER.model, ceiling)
         : claudeOnly(input.verifierModel?.trim() || defaults.verifierModel),
       parallelWorkers: input.parallelWorkers ?? defaults.parallelWorkers ?? 0,
       permissionMode: input.permissionMode || defaults.permissionMode || "edit",
@@ -636,6 +652,21 @@ export class TeamworkEngine {
     if (fs.existsSync(this.attachmentsDir)) ensurePrivateDir(this.attachmentsDir);
     this.loadRuns();
     this.removeOldAttachments();
+  }
+
+  public recentPrompts(): string[] {
+    return latestPrompts(
+      [...this.runs.values()].flatMap(({ record }) =>
+        record.board
+          .filter((p) => p.from === "user" && p.kind === "brief")
+          .map((p) => ({
+            at: p.timestamp,
+            // The engine adds "@name ", and "Goal: " on the first post of a run
+            text: withoutFiles(p.text.replace(/^@[\w-]+ (Goal: )?/, "")),
+          }))
+          .filter((p) => p.text !== FILES_ONLY_TEXT)
+      )
+    );
   }
 
   /** Deletes the files of runs that are no longer saved. */
@@ -850,9 +881,12 @@ export class TeamworkEngine {
 
     try {
       // ================= PHASE 1: @lead PLANNING =================
-      // Resuming sends the whole old conversation again, so economy mode starts a new one.
+      // Resuming sends the whole old conversation again, so efficiency mode starts a new one.
       const resumeLead = !(followUp && record.run.economy);
       let geminiReady = false;
+      const models = allowedModels(record.run.leadModel);
+      // The verifier is not offered Haiku unless nothing else is allowed
+      const verifierModels = models.length > 1 ? models.slice(1) : models;
       const leadPrompt = async () => {
         let geminiQuota: GeminiQuota[] | null = null;
         if (geminiModel) {
@@ -871,7 +905,7 @@ export class TeamworkEngine {
           ``,
           `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into worker tasks.`,
           ...TEAM_SIZE_RULES,
-          ...(record.run.economy ? ECONOMY_PLANNING_RULES : []),
+          ...(record.run.economy ? economyPlanningRules(models) : []),
           ...(!geminiReady ? [] : allGemini ? ALL_GEMINI_PLANNING_RULES : GEMINI_PLANNING_RULES),
           ...DEPENDENCY_RULES,
           ...CONTEXT_RULES,
@@ -895,7 +929,7 @@ export class TeamworkEngine {
           ...(record.run.economy && !(geminiReady && allGemini)
             ? [
                 `      "difficulty": "simple | normal | hard",`,
-                `      "model": "haiku | sonnet | opus",`,
+                `      "model": "${models.join(" | ")}",`,
                 `      "effort": "low | medium | high | xhigh | max",`,
               ]
             : []),
@@ -906,7 +940,7 @@ export class TeamworkEngine {
           `    }`,
           `  ],`,
           ...(record.run.economy
-            ? [`  "verifier": {"model": "sonnet | opus", "effort": "low | medium | high | xhigh | max"},`]
+            ? [`  "verifier": {"model": "${verifierModels.join(" | ")}", "effort": "low | medium | high | xhigh | max"},`]
             : []),
           `  "verificationCriteria": "Concrete checks @verifier should run to confirm correctness",`,
           `  "sharedContext": [{"file": "relative/path.ts or null", "note": "Fact useful to other agents, with line numbers"}]`,
@@ -991,7 +1025,7 @@ export class TeamworkEngine {
             ? { provider: "gemini" as const, model: geminiModel }
             : record.run.economy
               ? {
-                  ...chooseForTask(spec.difficulty, userEffort, spec.choice),
+                  ...chooseForTask(spec.difficulty, userEffort, spec.choice, record.run.leadModel),
                   difficulty: spec.difficulty,
                 }
               : { model: allGemini ? "default" : record.run.workerModel, effort: lead.effort }),
@@ -1007,7 +1041,7 @@ export class TeamworkEngine {
       });
 
       if (record.run.economy) {
-        Object.assign(verifier, chooseForVerifier(userEffort, plan.verifierChoice));
+        Object.assign(verifier, chooseForVerifier(userEffort, plan.verifierChoice, record.run.leadModel));
         record.run.verifierModel = verifier.model;
       }
 
@@ -1472,7 +1506,7 @@ export class TeamworkEngine {
           // Gemini workers have one model
           if (record.run.economy && targetWorker.provider !== "gemini") {
             targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
-            targetWorker.model = strongerModel(targetWorker.model);
+            targetWorker.model = strongerModel(targetWorker.model, record.run.leadModel);
           }
           const fixPrompt = [
             `[TEAMWORK_ROLE: @${targetWorker.name}]`,

@@ -1022,7 +1022,11 @@ async function main(): Promise<void> {
 
         case "app_get_state": {
           const state = await buildAppState();
-          return formatAppToolResponse({ ...state });
+          const recentPrompts = {
+            chat: chatManager.recentPrompts(),
+            team: teamworkEngine.recentPrompts(),
+          };
+          return formatAppToolResponse({ ...state, recentPrompts });
         }
 
         case "app_save_config": {

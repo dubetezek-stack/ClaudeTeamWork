@@ -128,8 +128,10 @@ export class Composer {
   private searchedQuery: string | null = null;
 
   private sentTexts: string[] = [];
-  /** Position in `sentTexts` while recalling with the arrow keys. */
-  private recallIndex: number | null = null;
+  /** Earlier prompts, oldest first, from before this panel or other conversations. */
+  private history: string[] = [];
+  /** While recalling with the arrow keys. The list is fixed, so updates cannot move the position. */
+  private recall: { texts: string[]; index: number } | null = null;
 
   constructor(private readonly options: ComposerOptions) {
     const id = `cc-cmp-${nextComposerId++}`;
@@ -243,12 +245,17 @@ export class Composer {
   }
 
   public setText(text: string): void {
-    this.recallIndex = null;
+    this.recall = null;
     this.replaceText(text);
   }
 
   public setPlaceholder(text: string): void {
     this.textarea.placeholder = text;
+  }
+
+  /** Prompts the arrow keys can bring back besides those sent here, oldest first. */
+  public setHistory(texts: string[]): void {
+    this.history = texts.filter((text) => text !== "");
   }
 
   public focus(): void {
@@ -369,7 +376,7 @@ export class Composer {
     if (this.textarea.value === value) return;
     this.textarea.value = value;
     this.textarea.setSelectionRange(head.length, head.length);
-    this.recallIndex = null;
+    this.recall = null;
     this.resizeText();
     this.updateSendButton();
     this.textarea.scrollTop = after ? this.textarea.scrollTop : this.textarea.scrollHeight;
@@ -528,7 +535,7 @@ export class Composer {
      ------------------------------------------------------------------------ */
 
   private handleInput(): void {
-    this.recallIndex = null;
+    this.recall = null;
     this.resizeText();
     this.updateSendButton();
     this.syncPopup();
@@ -584,21 +591,29 @@ export class Composer {
 
     if (ev.key === "ArrowUp") {
       const onFirstLine = !value.slice(0, selectionStart).includes("\n");
-      if (value !== "" && !(this.recallIndex !== null && onFirstLine)) return false;
-      const index = (this.recallIndex ?? this.sentTexts.length) - 1;
+      if (value !== "" && !(this.recall && onFirstLine)) return false;
+      const texts = this.recall?.texts ?? this.recallTexts();
+      const index = (this.recall?.index ?? texts.length) - 1;
       if (index < 0) return false;
-      this.recallIndex = index;
-      this.replaceText(this.sentTexts[index]);
+      this.recall = { texts, index };
+      this.replaceText(texts[index]);
       return true;
     }
-    if (ev.key === "ArrowDown" && this.recallIndex !== null) {
+    if (ev.key === "ArrowDown" && this.recall) {
       if (value.slice(selectionStart).includes("\n")) return false;
-      const index = this.recallIndex + 1;
-      this.recallIndex = index < this.sentTexts.length ? index : null;
-      this.replaceText(this.sentTexts[index] ?? "");
+      const { texts } = this.recall;
+      const index = this.recall.index + 1;
+      this.recall = index < texts.length ? { texts, index } : null;
+      this.replaceText(texts[index] ?? "");
       return true;
     }
     return false;
+  }
+
+  /** History, then what was sent here, each text once at its latest position. */
+  private recallTexts(): string[] {
+    const latestFirst = [...this.history, ...this.sentTexts].reverse();
+    return [...new Set(latestFirst)].reverse();
   }
 
   private replaceText(text: string): void {

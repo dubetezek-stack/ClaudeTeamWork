@@ -206,6 +206,17 @@ function assertNoPositionalPrompt(args) {
 }
 
 const tests = {
+  async "recent prompts are the latest unique chat messages, oldest first"() {
+    const c = chat("recent");
+    const long = "x".repeat(8001);
+    let sessionId;
+    for (const prompt of ["one", "two", long, "one"]) {
+      sessionId = c.send({ prompt, sessionId });
+      await c.finish(sessionId);
+    }
+    assert.deepEqual(c.manager.recentPrompts(), ["two", "one"]);
+  },
+
   // --- History ---
   async "history lists the newest conversation first and respects the limit"() {
     const ws = workspace("order");
@@ -572,6 +583,20 @@ const tests = {
       { model: "sonnet", effort: "medium", lean: true },
       { model: "sonnet", effort: "medium", lean: false },
     ]);
+  },
+  async "in economy mode the selected model is the ceiling of the chat"() {
+    for (const [model, plan, edit] of [
+      ["claude-sonnet-5-6", "claude-sonnet-5-6", "claude-sonnet-5-6"],
+      ["haiku", "haiku", "haiku"],
+      ["fable", "fable", "sonnet"],
+    ]) {
+      const c = chat(`ceiling-${model}`, { economy: true, model });
+      const id = c.send({ prompt: "one", permissionMode: "plan" });
+      await c.finish(id);
+      c.send({ prompt: "two", permissionMode: "edit", sessionId: id });
+      await c.finish(id);
+      assert.deepEqual(c.calls().map(({ args }) => args[args.indexOf("--model") + 1]), [plan, edit]);
+    }
   },
   async "the chosen effort and model reach the CLI"() {
     const c = chat("effort", { effort: "xhigh" });

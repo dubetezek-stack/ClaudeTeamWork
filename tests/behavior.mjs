@@ -303,6 +303,38 @@ const tests = {
     assert.deepEqual(used("w1"), ["sonnet", "medium"]);
     assert.deepEqual(used("verifier"), ["sonnet", "medium"]);
   },
+  async "the selected model is the ceiling for workers, verifier and fix rounds"() {
+    const lead = planWith(
+      [{ model: "opus" }, { model: "haiku" }, { difficulty: "hard" }],
+      { verifier: { model: "opus" } }
+    );
+    const top = "claude-sonnet-5-6";
+    const r = start(
+      "ceiling-sonnet",
+      { lead, verifier: [{ text: "[fix:@w2] typo" }, {}] },
+      { economy: true, defaultModel: top }
+    );
+    assert.equal((await r.finish()).status, "done");
+    const models = (run, role) => run.calls(role).map((c) => flag(c, "--model"));
+    assert.deepEqual(models(r, "lead"), [top]);
+    assert.deepEqual(models(r, "w1"), [top]);
+    assert.deepEqual(models(r, "w2"), ["haiku", top]);
+    assert.deepEqual(models(r, "w3"), [top]);
+    assert.ok(models(r, "verifier").every((m) => m === top));
+    const [{ prompt }] = r.calls("lead");
+    assert.match(prompt, /"model": "haiku \| sonnet",[^]*"verifier": \{"model": "sonnet",/);
+    assert.doesNotMatch(prompt, /opus/);
+
+    const low = start(
+      "ceiling-haiku",
+      { lead, verifier: [{ text: "[fix:@w1] typo" }, {}] },
+      { economy: true, leadModel: "haiku", defaultModel: "opus" }
+    );
+    assert.equal((await low.finish()).status, "done");
+    assert.ok(low.calls().every((c) => flag(c, "--model") === "haiku"));
+    assert.match(low.calls("lead")[0].prompt, /"model": "haiku",[^]*"verifier": \{"model": "haiku",/);
+    assert.doesNotMatch(low.calls("lead")[0].prompt, /opus|sonnet/);
+  },
   async "a worker starts after those it depends on, and gets their reports"() {
     const lead = planWith([
       { name: "Last One", dependsOn: ["@API Server", "w3", "nobody", "Last One"] },

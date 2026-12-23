@@ -1020,6 +1020,19 @@ html[data-host="vscode"] .cc-brand {
   margin-bottom: 3px;
 }
 
+/* Copy button at the top right of a prompt: discreet until hovered or focused */
+.cc-msg-user-copy {
+  margin-left: auto;
+  opacity: 0.45;
+  user-select: none;
+}
+
+.cc-msg-user:hover .cc-msg-user-copy,
+.cc-msg-user-copy:hover,
+.cc-msg-user-copy:focus-visible {
+  opacity: 1;
+}
+
 .cc-msg-attachments {
   display: flex;
   flex-wrap: wrap;
@@ -1562,6 +1575,11 @@ button.cc-tool-main:focus-visible::after {
   .cc-composer-dock .cc-model-trigger {
     max-width: 168px;
   }
+}
+
+/* Efficiency mode shows the model and the effort in full: the mode button wraps when it must */
+.cc-composer-dock .cc-model-trigger.is-efficiency {
+  max-width: 100%;
 }
 
 .cc-mode-cycle {
@@ -2603,7 +2621,7 @@ button.cc-tool-main:focus-visible::after {
   to { stroke-dashoffset: -22; }
 }
 
-/* Effort, economy mode and token counts */
+/* Effort, Efficiency mode and token counts */
 .cc-spending {
   display: flex;
   flex-direction: column;
@@ -2840,6 +2858,11 @@ button.cc-tool-main:focus-visible::after {
 .cc-model-trigger-effort {
   flex-shrink: 0;
   white-space: nowrap;
+}
+
+/* Would still take a gap, from a label that is already short of room */
+.cc-model-trigger-effort:empty {
+  display: none;
 }
 
 /* ==========================================================================

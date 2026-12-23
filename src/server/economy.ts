@@ -1,6 +1,7 @@
 /**
- * Economy mode: a strong model plans, cheaper ones execute, and agents start
- * without the tools they are not allowed to use anyway.
+ * Efficiency mode (`economy` in code and settings): the selected model plans and
+ * is the ceiling, cheaper ones execute, and agents start without the tools they
+ * are not allowed to use anyway.
  */
 import {
   EFFORT_SETTINGS,
@@ -20,6 +21,8 @@ export const VERIFIER: ModelChoice = { model: "sonnet", effort: "medium" };
 
 /** The models the lead can choose from, weakest first. */
 const LEAD_MODELS = ["haiku", "sonnet", "opus"];
+/** Every Claude family, weakest first. */
+const FAMILIES = [...LEAD_MODELS, "fable"];
 
 /** Used for what the lead leaves open. */
 const WORKER_CHOICE: Record<TaskDifficulty, ModelChoice> = {
@@ -28,9 +31,31 @@ const WORKER_CHOICE: Record<TaskDifficulty, ModelChoice> = {
   hard: { model: "opus", effort: "medium" },
 };
 
-/** The effort the user chose wins; `default` keeps the economy one. */
+/** The effort the user chose wins; `default` keeps the efficiency one. */
 export function withEffort(choice: ModelChoice, effort: EffortSetting = "default"): ModelChoice {
   return effort === "default" ? choice : { ...choice, effort };
+}
+
+/** The family's place in FAMILIES, also inside full IDs; -1 when unknown. */
+function rank(model: string): number {
+  const id = model.toLowerCase();
+  return FAMILIES.findIndex((family) => id.includes(family));
+}
+
+/** The strongest model the team may use: the selected one, or Opus if it is no known Claude. */
+export function ceilingModel(selected: string | undefined): string {
+  const model = selected?.trim() ?? "";
+  return rank(model) < 0 ? "opus" : model;
+}
+
+/** At or above the ceiling's family it becomes the exact ceiling; a weaker one stays. */
+export function capModel(model: string, ceiling: string): string {
+  return rank(model) >= rank(ceiling) ? ceiling : model;
+}
+
+/** The aliases the lead may choose from under this ceiling, weakest first. */
+export function allowedModels(ceiling: string): string[] {
+  return LEAD_MODELS.slice(0, rank(ceiling) + 1);
 }
 
 /** Reads the model and effort the lead wrote in its plan; anything unknown is left out. */
@@ -42,20 +67,24 @@ export function readLeadChoice(value: unknown): Partial<ModelChoice> {
   return { ...(model && { model }), ...(effort && { effort }) };
 }
 
-/** `userEffort` is the user's own setting, not one already filled in by economy mode. */
+/** `userEffort` is the user's own setting, not one already filled in by efficiency mode. */
 export function chooseForTask(
   difficulty: TaskDifficulty,
   userEffort?: EffortSetting,
-  lead: Partial<ModelChoice> = {}
+  lead: Partial<ModelChoice> = {},
+  ceiling = PLANNER.model
 ): ModelChoice {
-  return withEffort({ ...WORKER_CHOICE[difficulty], ...lead }, userEffort);
+  const choice = { ...WORKER_CHOICE[difficulty], ...lead };
+  return withEffort({ ...choice, model: capModel(choice.model, ceiling) }, userEffort);
 }
 
 export function chooseForVerifier(
   userEffort?: EffortSetting,
-  lead: Partial<ModelChoice> = {}
+  lead: Partial<ModelChoice> = {},
+  ceiling = PLANNER.model
 ): ModelChoice {
-  return withEffort({ ...VERIFIER, ...lead }, userEffort);
+  const choice = { ...VERIFIER, ...lead };
+  return withEffort({ ...choice, model: capModel(choice.model, ceiling) }, userEffort);
 }
 
 /** One step up, for a worker whose result did not pass the audit. */
@@ -63,13 +92,23 @@ export function harder(difficulty: TaskDifficulty): TaskDifficulty {
   return difficulty === "simple" ? "normal" : "hard";
 }
 
-export function strongerModel(model: string): string {
+export function strongerModel(model: string, ceiling = PLANNER.model): string {
   const index = LEAD_MODELS.indexOf(model);
-  return index < 0 ? model : LEAD_MODELS[Math.min(index + 1, LEAD_MODELS.length - 1)];
+  const next = index < 0 ? model : LEAD_MODELS[Math.min(index + 1, LEAD_MODELS.length - 1)];
+  return capModel(next, ceiling);
 }
 
-export function chooseForChat(mode: PermissionMode, effort?: EffortSetting): ModelChoice {
-  return withEffort(mode === "plan" ? PLANNER : WORKER_CHOICE.normal, effort);
+export function chooseForChat(
+  mode: PermissionMode,
+  effort?: EffortSetting,
+  selected?: string
+): ModelChoice {
+  const ceiling = ceilingModel(selected);
+  const choice =
+    mode === "plan"
+      ? { ...PLANNER, model: ceiling }
+      : { ...WORKER_CHOICE.normal, model: capModel(WORKER_CHOICE.normal.model, ceiling) };
+  return withEffort(choice, effort);
 }
 
 /**

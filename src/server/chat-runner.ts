@@ -429,6 +429,17 @@ function handoffText(items: ChatItem[], seen: number): string {
   ].join("\n\n");
 }
 
+/** Sorts by time and keeps the latest copy of each text, for the recall of old prompts. */
+export function latestPrompts(prompts: { at: string; text: string }[]): string[] {
+  const unique = new Set<string>();
+  for (const { text } of [...prompts].sort((a, b) => a.at.localeCompare(b.at))) {
+    if (!text.trim() || text.length > 8000) continue;
+    unique.delete(text);
+    unique.add(text);
+  }
+  return [...unique].slice(-30);
+}
+
 export class ChatSessionManager {
   private readonly attachmentsDir: string;
   private readonly sessionsFilePath: string;
@@ -442,6 +453,16 @@ export class ChatSessionManager {
     if (fs.existsSync(this.attachmentsDir)) ensurePrivateDir(this.attachmentsDir);
     this.loadSessions();
     this.removeOldAttachments();
+  }
+
+  public recentPrompts(): string[] {
+    return latestPrompts(
+      [...this.sessions.values()].flatMap((session) =>
+        session.items
+          .filter((item) => item.role === "user" && item.kind === "text")
+          .map((item) => ({ at: item.timestamp, text: item.text ?? "" }))
+      )
+    );
   }
 
   private attachmentsDirOf(sessionId: string): string {
@@ -553,7 +574,7 @@ export class ChatSessionManager {
       input.permissionMode || session?.permissionMode || defaults.permissionMode || "edit";
     const economy = defaults.economy ?? false;
     const { model, effort } = economy
-      ? chooseForChat(permissionMode, defaults.effort)
+      ? chooseForChat(permissionMode, defaults.effort, defaults.model)
       : {
           model: input.model?.trim() || session?.model || defaults.model || "default",
           effort: defaults.effort ?? "default",

@@ -65,7 +65,7 @@ import {
   hasUsage,
   usesGemini,
 } from "./team-comparison";
-import { AgentPanel, TeamConversation, teamSpending } from "./team-view";
+import { AgentPanel, TeamConversation, teamSpending, userPromptText } from "./team-view";
 import { describePlan, describeUsage, formatTokens, totalTokens, usageTooltip } from "./usage-view";
 
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
@@ -219,6 +219,7 @@ class ClaudeTeamworkUI {
     lastModelsSync: null,
     sessions: [],
     teamRuns: [],
+    recentPrompts: { chat: [], team: [] },
   };
 
   private activeTab: ActiveTab = "home";
@@ -491,6 +492,8 @@ class ClaudeTeamworkUI {
       this.renderChatStream(false);
     }
     this.renderTeam(false);
+    this.feedChatHistory();
+    this.feedTeamHistory();
     this.renderSettingsView();
     if (this.setupModalOpen) {
       this.renderSetupModalContent();
@@ -523,6 +526,11 @@ class ClaudeTeamworkUI {
     this.state.teamRuns = next.teamRuns;
     this.state.cli = next.cli;
     this.state.planLimits = next.planLimits ?? this.state.planLimits;
+    if (JSON.stringify(next.recentPrompts) !== JSON.stringify(this.state.recentPrompts)) {
+      this.state.recentPrompts = next.recentPrompts;
+      this.feedChatHistory();
+      this.feedTeamHistory();
+    }
     this.renderAllStaticControls();
     this.renderChatChrome();
     this.renderTeam(false);
@@ -1093,6 +1101,9 @@ class ClaudeTeamworkUI {
     const modelSelect = (key: "leadModel" | "workerModel" | "verifierModel") => {
       const select = el("select", "cc-select") as HTMLSelectElement;
       select.addEventListener("change", () => {
+        // In Efficiency mode the lead's model is in the trigger label and in the menu
+        this.state.config[key] = select.value;
+        if (key === "leadModel") this.renderAllStaticControls();
         void this.saveConfigPatch({ [key]: select.value });
       });
       return select;
@@ -1525,9 +1536,8 @@ class ClaudeTeamworkUI {
     this.modeMenuMore.hidden = menu.scrollHeight - menu.scrollTop - menu.clientHeight < 4;
   }
 
-  /** Picking a model by hand turns economy mode off, which would override it. */
   private async selectDefaultModel(modelId: string): Promise<void> {
-    const patch: SaveConfigPayload = { defaultModel: modelId, economy: false };
+    const patch = this.modelPickPatch(modelId);
     // In a team, Gemini can only do the workers' part, so an older choice for them must not win
     if (this.activeTab === "teamwork" && isGeminiModel(modelId)) patch.workerModel = "";
     Object.assign(this.state.config, patch);
@@ -1535,7 +1545,31 @@ class ClaudeTeamworkUI {
     await this.saveConfigPatch(patch);
   }
 
-  /** Effort slider and economy mode, at the bottom of the model menu. */
+  /** Efficiency mode stays on with a Claude model, its new ceiling. Gemini turns it off. */
+  private modelPickPatch(modelId: string): SaveConfigPayload {
+    const patch: SaveConfigPayload = { defaultModel: modelId };
+    if (isGeminiModel(modelId)) patch.economy = false;
+    // The team's ceiling is the lead's model, which must not win over this pick
+    else if (this.state.config.economy && this.activeTab === "teamwork") patch.leadModel = "";
+    return patch;
+  }
+
+  /** The strongest model of Efficiency mode. Its ID is empty while the list is not loaded. */
+  private efficiencyCeiling(): { id: string; label: string; family: string } {
+    const { leadModel, defaultModel } = this.state.config;
+    const chosen = (this.activeTab === "teamwork" && leadModel) || defaultModel;
+    const model = !chosen || chosen === "default" || isGeminiModel(chosen) ? "opus" : chosen;
+    const alias = EVERGREEN_ALIAS_IDS.has(model);
+    const family = alias ? /^[a-z]*/i.exec(model)![0].toLowerCase() : claudeFamily(model);
+    const versions = this.modelVersions();
+    return {
+      id: alias ? (versions.find((m) => claudeFamily(m.id) === family)?.id ?? "") : model,
+      label: alias ? agentModelName({ model: family }, versions) : this.modelLabel(model),
+      family,
+    };
+  }
+
+  /** Effort slider and Efficiency mode, at the bottom of the model menu. */
   private buildSpendingControls(): HTMLElement {
     const box = el("div", "cc-spending");
 
@@ -1727,16 +1761,20 @@ class ClaudeTeamworkUI {
     this.economyCheckbox.checked = economy;
     // It only chooses between Claude models, so it says nothing to a chat with Gemini
     this.economyLabelEl.hidden = gemini && !team;
-    const economyText =
-      this.activeTab === "teamwork"
-        ? "Economy mode: Opus leads the team and decides which Claude model each agent uses, usually Sonnet to do the work and Opus to check it. You can still set the effort."
-        : "Economy mode: the permission mode decides the Claude model. Plan uses Opus; Edit, Auto and Full use Sonnet. You can still set the effort.";
+    const ceiling = this.efficiencyCeiling();
+    const cheaper =
+      ceiling.family === "haiku"
+        ? ceiling.label
+        : agentModelName({ model: "sonnet" }, this.modelVersions());
+    const economyText = !team
+      ? `Efficiency mode: Plan uses ${ceiling.label}; Edit, Auto and Full use ${cheaper}. You can still set the effort.`
+      : ceiling.family === "haiku"
+        ? `Efficiency mode: every agent of the team uses ${ceiling.label}. You can still set the effort.`
+        : `Efficiency mode: ${ceiling.label} leads the team and is the strongest model it uses. The lead gives simpler tasks to cheaper models. You can still set the effort.`;
     this.economyTextEl.textContent = economyText;
     // The workers can still go to Gemini
-    for (const select of [this.leadModelSelect, this.verifierModelSelect]) {
-      select.disabled = economy;
-      select.title = economy ? "Chosen by economy mode" : "";
-    }
+    this.verifierModelSelect.disabled = economy;
+    this.verifierModelSelect.title = economy ? "Chosen by Efficiency mode" : "";
 
     const claudeSuffix = index > 0 ? ` · ${EFFORTS[index].label}` : "";
     const split = splitGeminiName(this.state.config.defaultModel);
@@ -1752,12 +1790,16 @@ class ClaudeTeamworkUI {
       this.modelTriggerIcon.dataset.provider = provider;
       this.modelTriggerIcon.replaceChildren(createAiIcon(provider, 13));
     }
-    this.modelTriggerLabel.textContent = economy ? "Economy" : model;
-    this.modelTriggerEffort.textContent = effortSuffix;
+    const ceilingEffort = index > 0 ? ` - ${EFFORTS[index].label}` : "";
+    const triggerLabel = economy ? `Efficiency (${ceiling.label}${ceilingEffort})` : model;
+    this.modelTriggerLabel.textContent = triggerLabel;
+    this.modelTriggerBtn.classList.toggle("is-efficiency", economy);
+    // Efficiency mode has the effort inside the parentheses
+    this.modelTriggerEffort.textContent = economy ? "" : effortSuffix;
     const plan = describePlan(this.state.planLimits);
     this.modelTriggerWarning.hidden = !plan.low;
     const title = economy
-      ? `${economyText}${effortSuffix}`
+      ? `${triggerLabel}\n${economyText}`
       : gemini && team
         ? `Workers: ${model}${effortSuffix}. The lead and the verifier use Claude${claudeSuffix}`
         : `Model: ${model}${effortSuffix}`;
@@ -1782,11 +1824,7 @@ class ClaudeTeamworkUI {
     const customId = this.customModelQuickInput.value.trim();
     if (!customId) return;
     this.customModelQuickInput.value = "";
-    await this.saveConfigPatch({
-      customModelId: customId,
-      defaultModel: customId,
-      economy: false,
-    });
+    await this.saveConfigPatch({ customModelId: customId, ...this.modelPickPatch(customId) });
     this.showToast(`Added custom model: ${customId}`);
   }
 
@@ -2003,6 +2041,7 @@ class ClaudeTeamworkUI {
   private renderModelPopoverList(): void {
     if (!this.modelPopoverOpen) return;
     const { defaultModel, economy, effort } = this.state.config;
+    const selected = economy ? this.efficiencyCeiling().id : defaultModel;
     const versions = this.modelVersions();
     const problem = this.geminiProblem();
     const canSetUp = this.canSetUpGemini();
@@ -2013,15 +2052,13 @@ class ClaudeTeamworkUI {
       problem,
       canSetUp,
       this.geminiStatus?.installed,
-      defaultModel,
-      economy,
+      selected,
       effort,
       this.orchestratorOpen,
     ]);
     if (signature === this.modelListSignature) return;
     this.modelListSignature = signature;
 
-    const selected = economy ? "" : defaultModel;
     const families = new Set<string>();
     const rows: HTMLElement[] = [];
     const olderRows: HTMLElement[] = [];
@@ -2233,7 +2270,7 @@ class ClaudeTeamworkUI {
       const isWorker = sel === this.workerModelSelect;
       inheritOpt.textContent =
         isWorker && economy
-          ? "Chosen by economy mode"
+          ? "Chosen by Efficiency mode"
           : !isWorker && isGeminiModel(defaultModel)
             ? "Claude's default model"
             : defaultLabel;
@@ -2322,6 +2359,26 @@ class ClaudeTeamworkUI {
     this.chatLiveThinking = "";
     this.expandedThinkingKeys.clear();
     this.expandedToolOutputKeys.clear();
+    this.feedChatHistory();
+  }
+
+  /** What ↑ brings back: recent prompts, then those of the open chat. */
+  private feedChatHistory(): void {
+    const own = Array.from(this.chatItemsBySeq.values())
+      .filter((item) => item.role === "user")
+      .sort((a, b) => a.seq - b.seq)
+      .map((item) => item.text ?? "");
+    this.composer.setHistory([...this.state.recentPrompts.chat, ...own]);
+  }
+
+  private feedTeamHistory(): void {
+    const own = Array.from(this.teamBoardBySeq.values())
+      .filter((post) => stripAt(post.from) === "user" && post.kind === "brief")
+      .sort((a, b) => a.seq - b.seq)
+      .map(userPromptText)
+      // Written by the server when only files were sent
+      .filter((text) => text !== "See the attached files.");
+    this.teamComposer.setHistory([...this.state.recentPrompts.team, ...own]);
   }
 
   private startNewChatSession(): void {
@@ -2555,13 +2612,16 @@ class ClaudeTeamworkUI {
       }
 
       if (Array.isArray(raw.items)) {
+        let newPrompts = false;
         raw.items.forEach((it, idx) => {
           const norm = normalizeChatItem(it, this.chatHighestSeq + idx + 1);
+          if (norm.role === "user" && !this.chatItemsBySeq.has(norm.seq)) newPrompts = true;
           this.chatItemsBySeq.set(norm.seq, norm);
           if (norm.seq > this.chatHighestSeq) {
             this.chatHighestSeq = norm.seq;
           }
         });
+        if (newPrompts) this.feedChatHistory();
       }
 
       this.chatLiveText = typeof raw.liveText === "string" ? raw.liveText : "";
@@ -2692,6 +2752,16 @@ class ClaudeTeamworkUI {
           el("span", "", "You"),
           el("span", "", formatTimeShort(item.timestamp))
         );
+        if (item.text) {
+          const copy = el("button", "cc-btn-xs cc-msg-user-copy", "Copy") as HTMLButtonElement;
+          copy.type = "button";
+          copy.title = "Copy this prompt";
+          copy.setAttribute("aria-label", "Copy this prompt");
+          copy.addEventListener("click", async () => {
+            if (await copyTextSafe(item.text || "")) this.showToast("Copied prompt");
+          });
+          meta.appendChild(copy);
+        }
         bubble.appendChild(meta);
         if (item.attachments?.length) {
           bubble.appendChild(buildMessageAttachments(item.attachments));
@@ -3313,6 +3383,7 @@ class ClaudeTeamworkUI {
     this.graphSignature = "";
     this.comparisonEl.open = false;
     this.teamConversation.clear();
+    this.feedTeamHistory();
     this.setTeamTarget("team");
     this.renderTeam(true);
   }
@@ -3450,13 +3521,16 @@ class ClaudeTeamworkUI {
       }
 
       if (Array.isArray(raw.board)) {
+        let newPrompts = false;
         raw.board.forEach((post, idx) => {
           const normPost = normalizeBoardPost(post, this.teamHighestSeq + idx + 1);
+          if (normPost.from === "user" && !this.teamBoardBySeq.has(normPost.seq)) newPrompts = true;
           this.teamBoardBySeq.set(normPost.seq, normPost);
           if (normPost.seq > this.teamHighestSeq) {
             this.teamHighestSeq = normPost.seq;
           }
         });
+        if (newPrompts) this.feedTeamHistory();
       }
 
       const active = this.activeRun

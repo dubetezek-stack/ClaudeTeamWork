@@ -135,10 +135,19 @@ export class TeamConversation {
 
   private addUserMessage(post: TeamBoardPost, to: string): void {
     const bubble = make("div", "cc-msg-user");
-    if (to !== "team" && post.seq > 1) {
-      bubble.appendChild(make("div", "cc-msg-user-meta", to === "all" ? "To all workers" : `To @${to}`));
+    const text = userPromptText(post);
+    const showTo = to !== "team" && post.seq > 1;
+    if (showTo || text) {
+      const meta = make("div", "cc-msg-user-meta");
+      if (showTo) meta.appendChild(make("span", "", to === "all" ? "To all workers" : `To @${to}`));
+      if (text) {
+        const copy = button("cc-btn-xs cc-msg-user-copy", "Copy", () => this.options.onCopy(text));
+        copy.title = "Copy this prompt";
+        copy.setAttribute("aria-label", "Copy this prompt");
+        meta.appendChild(copy);
+      }
+      bubble.appendChild(meta);
     }
-    const text = post.seq === 1 ? post.text.replace(/^@lead Goal:\s*/, "") : withoutHandle(post.text);
     if (post.attachments) bubble.appendChild(this.options.buildAttachments(post.attachments));
     // Files may be sent without any text
     if (text) bubble.appendChild(make("div", "cc-msg-user-text", text));
@@ -438,6 +447,11 @@ function button(className: string, text: string, onClick: () => void): HTMLButto
 
 function bare(name: string): string {
   return name.replace(/^@+/, "");
+}
+
+/** What the user wrote in a "brief" board post of theirs. */
+export function userPromptText(post: TeamBoardPost): string {
+  return post.seq === 1 ? post.text.replace(/^@lead Goal:\s*/, "") : withoutHandle(post.text);
 }
 
 /** Board texts start with the handle of whom they are for. */
