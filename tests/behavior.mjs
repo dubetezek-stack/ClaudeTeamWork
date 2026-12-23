@@ -254,7 +254,7 @@ const tests = {
       assert.ok(call.args.includes("--strict-mcp-config"));
     }
   },
-  async "economy mode uses the chosen effort, also in the fix round"() {
+  async "the lead's effort is the default of the team, not forced on weaker models"() {
     const plan = JSON.parse(PLAN);
     plan.workers[0].difficulty = "simple";
     const r = start(
@@ -263,7 +263,9 @@ const tests = {
       { economy: true, effort: "high" }
     );
     assert.equal((await r.finish()).status, "done");
-    assert.ok(r.calls().every((c) => flag(c, "--effort") === "high"));
+    const efforts = (role) => r.calls(role).map((c) => flag(c, "--effort"));
+    assert.deepEqual(efforts("lead"), ["high"]);
+    for (const role of ["w1", "w2", "verifier"]) assert.ok(efforts(role).every((e) => e === "medium"));
     assert.deepEqual(r.calls("w1").map((c) => flag(c, "--model")), ["haiku", "sonnet"]);
     assert.deepEqual(r.calls("w2").map((c) => flag(c, "--model")), ["sonnet"]);
   },
@@ -285,8 +287,10 @@ const tests = {
 
     const own = start("leadchoice-effort", scenario, { economy: true, effort: "max" });
     await own.finish();
-    assert.ok(own.calls().every((c) => flag(c, "--effort") === "max"));
-    assert.deepEqual(own.calls("w1").map((c) => flag(c, "--model")), ["haiku", "sonnet"]);
+    assert.deepEqual(used(own, "lead"), [["opus", "max"]]);
+    assert.deepEqual(used(own, "w1"), [["haiku", "low"], ["sonnet", "low"]]);
+    assert.deepEqual(used(own, "w2"), [["opus", "medium"]]);
+    assert.deepEqual(used(own, "verifier"), [["sonnet", "high"], ["sonnet", "high"]]);
 
     const off = start("leadchoice-off", scenario, { workerModel: "opus", verifierModel: "opus" });
     await off.finish();
@@ -302,6 +306,28 @@ const tests = {
     const used = (role) => [flag(r.calls(role)[0], "--model"), flag(r.calls(role)[0], "--effort")];
     assert.deepEqual(used("w1"), ["sonnet", "medium"]);
     assert.deepEqual(used("verifier"), ["sonnet", "medium"]);
+  },
+  async "the lead's model and effort are the ceiling, also in the fix round"() {
+    const lead = planWith(
+      [{ model: "sonnet", effort: "high" }, { model: "opus", effort: "high" }, { model: "haiku", effort: "max" }],
+      { verifier: { model: "opus", effort: "xhigh" } }
+    );
+    const scenario = { lead, verifier: [{ text: "[fix:@w1] typo" }, {}] };
+    const used = (r, role) => r.calls(role).map((c) => [flag(c, "--model"), flag(c, "--effort")]);
+    const r = start("effort-ceiling", scenario, { economy: true });
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual(used(r, "w1"), [["sonnet", "high"], ["opus", "medium"]]);
+    assert.deepEqual(used(r, "w2"), [["opus", "medium"]]);
+    assert.deepEqual(used(r, "w3"), [["haiku", "high"]]);
+    assert.ok(used(r, "verifier").every(([m, e]) => m === "opus" && e === "medium"));
+    const [{ prompt }] = r.calls("lead");
+    assert.match(prompt, /You run on "opus" with "medium" effort/);
+    assert.match(prompt, /"effort": "low \| medium \| high",[^]*"verifier": \{[^}]*"effort": "low \| medium \| high"\}/);
+
+    const low = start("effort-ceiling-low", scenario, { economy: true, leadModel: "haiku", effort: "low" });
+    await low.finish();
+    assert.ok(low.calls().every((c) => flag(c, "--effort") === "low"));
+    assert.match(low.calls("lead")[0].prompt, /"effort": "low",/);
   },
   async "the selected model is the ceiling for workers, verifier and fix rounds"() {
     const lead = planWith(
@@ -921,6 +947,9 @@ const tests = {
     assert.equal((await r.finish()).status, "done");
     const [full, focused] = r.calls("verifier").map((c) => c.prompt);
     assert.match(full, /Worker Deliverables:/);
+    assert.match(full, /code around each change[^]*Use Grep[^]*regressions[^]*full typecheck, build and tests/);
+    assert.match(full, /\*\*What changed\*\*[^]*\*\*Checks\*\*[^]*\*\*Nothing broken\*\*[^]*\*\*Attention\*\*/);
+    assert.match(focused, /Worker reports from before the fix:\n- @w1[^]*- @w2[^]*cover every worker[^]*\*\*What changed\*\*/);
     assert.match(focused, /Your first report:\n\[fix:@w1\] typo in the title[^]*Fix summary: \[done\] fixed the typo[^]*Check the fix/);
     assert.doesNotMatch(focused, /Worker Deliverables:/);
 

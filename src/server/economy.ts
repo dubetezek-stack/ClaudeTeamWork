@@ -1,6 +1,6 @@
 /**
- * Efficiency mode (`economy` in code and settings): the selected model plans and
- * is the ceiling, cheaper ones execute, and agents start without the tools they
+ * Efficiency mode (`economy` in code and settings): the selected model plans and,
+ * with its effort, is the ceiling, cheaper ones execute, and agents start without the tools they
  * are not allowed to use anyway.
  */
 import {
@@ -67,24 +67,61 @@ export function readLeadChoice(value: unknown): Partial<ModelChoice> {
   return { ...(model && { model }), ...(effort && { effort }) };
 }
 
-/** `userEffort` is the user's own setting, not one already filled in by efficiency mode. */
+/** Efforts, weakest first. */
+const EFFORTS: EffortSetting[] = ["low", "medium", "high", "xhigh", "max"];
+
+/**
+ * The highest effort a model may run with: the lead's on the ceiling model, and
+ * on a weaker one the higher of `high` and the lead's.
+ */
+function maxEffort(model: string, ceiling: string, leadEffort: EffortSetting = "default"): EffortSetting {
+  const lead = withEffort(PLANNER, leadEffort).effort;
+  const weaker = rank(model) < rank(ceiling);
+  return weaker && EFFORTS.indexOf(lead) < EFFORTS.indexOf("high") ? "high" : lead;
+}
+
+/** Lowers an effort that is above what the lead's model and effort allow. */
+export function capEffort(
+  effort: EffortSetting,
+  model: string,
+  ceiling: string,
+  leadEffort?: EffortSetting
+): EffortSetting {
+  const max = maxEffort(model, ceiling, leadEffort);
+  return EFFORTS.indexOf(effort) > EFFORTS.indexOf(max) ? max : effort;
+}
+
+/** The efforts that at least one of these models may run with. */
+export function allowedEfforts(
+  models: string[],
+  ceiling: string,
+  leadEffort?: EffortSetting
+): EffortSetting[] {
+  const top = Math.max(...models.map((m) => EFFORTS.indexOf(maxEffort(m, ceiling, leadEffort))));
+  return EFFORTS.slice(0, top + 1);
+}
+
+function capChoice(choice: ModelChoice, ceiling: string, leadEffort?: EffortSetting): ModelChoice {
+  const model = capModel(choice.model, ceiling);
+  return { model, effort: capEffort(choice.effort, model, ceiling, leadEffort) };
+}
+
+/** `leadEffort` is the user's own setting; it is the lead's effort and limits the others. */
 export function chooseForTask(
   difficulty: TaskDifficulty,
-  userEffort?: EffortSetting,
+  leadEffort?: EffortSetting,
   lead: Partial<ModelChoice> = {},
   ceiling = PLANNER.model
 ): ModelChoice {
-  const choice = { ...WORKER_CHOICE[difficulty], ...lead };
-  return withEffort({ ...choice, model: capModel(choice.model, ceiling) }, userEffort);
+  return capChoice({ ...WORKER_CHOICE[difficulty], ...lead }, ceiling, leadEffort);
 }
 
 export function chooseForVerifier(
-  userEffort?: EffortSetting,
+  leadEffort?: EffortSetting,
   lead: Partial<ModelChoice> = {},
   ceiling = PLANNER.model
 ): ModelChoice {
-  const choice = { ...VERIFIER, ...lead };
-  return withEffort({ ...choice, model: capModel(choice.model, ceiling) }, userEffort);
+  return capChoice({ ...VERIFIER, ...lead }, ceiling, leadEffort);
 }
 
 /** One step up, for a worker whose result did not pass the audit. */

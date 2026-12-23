@@ -2,7 +2,7 @@
 
 Created by Eduardo Betezek Monteiro
 
-A team of Claude agents inside the editor. A lead plans the work, workers build in parallel, and a verifier checks the result. It uses your own Claude Code account.
+A team of Claude agents inside the editor. A lead plans the work, workers build in parallel, and a verifier checks the result. The verifier also checks the code that uses what changed, looks for regressions, runs the project's checks, and ends with a summary of what each worker changed. It uses your own Claude Code account.
 
 **Needs:** Antigravity IDE or Visual Studio Code. Node.js and Python are not needed.
 
@@ -66,7 +66,7 @@ Click the model name to open the menu. Claude and Gemini models are in one list,
   - In the **Code** tab, **Plan** uses the selected model. **Edit**, **Auto** and **Full** use Sonnet, or the selected model if it is cheaper.
   - If no Claude model is selected, Opus is the limit.
   - Claude starts without connectors (MCP) and skills, except when your message starts with `/`.
-  - You can still choose the effort. It is then used for every Claude agent; with **Default**, the lead chooses it.
+  - The effort you choose is the lead's, and it is also the limit. **Default** means Medium. Agents on the lead's model use the same effort or lower. Agents on cheaper models can use up to High, or the lead's effort if that is higher. The lead picks by what the task needs first, then by cost. Example: with the lead on Opus 5.6 Medium, a worker can be Opus 5.6 Medium or Low, or Sonnet High, Medium or Low. In a chat, the effort you choose is used as it is.
   - Picking another Claude model keeps the mode on. Picking a Gemini model turns it off.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The count of an agent covers the current request only; earlier requests stay in the team total. The dollar value is the API price; with a Claude plan it counts toward your limit instead.

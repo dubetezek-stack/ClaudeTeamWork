@@ -30,6 +30,8 @@ import {
   strongerModel,
   VERIFIER,
   withEffort,
+  allowedEfforts,
+  capEffort,
   type ModelChoice,
 } from "./economy";
 import {
@@ -149,18 +151,21 @@ const SHORT_PLAN_RULES = [
 
 const ATTACHMENT_RULE = `Describe in the instructions what matters in each attached file or image, so that workers rarely have to open it.`;
 
-/** Efficiency mode: only the models up to the ceiling are offered. */
-function economyPlanningRules(models: string[]): string[] {
+/** Efficiency mode: only the models and efforts up to the lead's own are offered. */
+function economyPlanningRules(models: string[], ceiling: string, effort: EffortSetting): string[] {
+  const medium = (model: string) => capEffort("medium", model, ceiling, effort);
   const choice = !models.includes("sonnet")
-    ? [`- Use "haiku" for every worker and for the verifier, with "medium" effort.`]
+    ? [`- Use "haiku" for every worker and for the verifier, with "${medium("haiku")}" effort.`]
     : [
-        `- Usual choice: "sonnet" for workers and for the verifier, with "medium" effort.`,
+        `- Usual choice: "sonnet" for workers and for the verifier, with "${medium("sonnet")}" effort.`,
         models.includes("opus")
           ? `- "haiku" for mechanical, fully specified edits; "opus" for a worker only when its task is really subtle; "opus" for the verifier only when the change is subtle or risky.`
           : `- "haiku" for mechanical, fully specified edits. No model above "sonnet" is available.`,
       ];
   return [
     `Spend as few tokens as possible. You decide the model and effort of each worker and of the verifier:`,
+    `- You run on "${ceiling}" with "${effort}" effort, which is the ceiling: on your own model use at most "${effort}" effort; on a weaker model at most "${allowedEfforts(["haiku"], "opus", effort).pop()}". Higher efforts are lowered.`,
+    `- Choose first by whether the model is capable of the task, then by cost: a cheaper model with a higher effort is often better than a stronger one.`,
     ...choice,
     `- "difficulty" decides the model of a worker only when you leave its "model" out.`,
   ];
@@ -537,7 +542,7 @@ function resolveTeamSettings(input: Omit<StartTeamInput, "goal">, defaults: Team
       contextWindow: defaults.contextWindow,
     },
     leadEffort: economy ? withEffort(PLANNER, effort).effort : effort,
-    verifierEffort: economy ? withEffort(VERIFIER, effort).effort : effort,
+    verifierEffort: economy ? chooseForVerifier(effort, {}, ceiling).effort : effort,
   };
 }
 
@@ -887,6 +892,8 @@ export class TeamworkEngine {
       const models = allowedModels(record.run.leadModel);
       // The verifier is not offered Haiku unless nothing else is allowed
       const verifierModels = models.length > 1 ? models.slice(1) : models;
+      const efforts = (offered: string[]) =>
+        allowedEfforts(offered, record.run.leadModel, userEffort).join(" | ");
       const leadPrompt = async () => {
         let geminiQuota: GeminiQuota[] | null = null;
         if (geminiModel) {
@@ -905,7 +912,7 @@ export class TeamworkEngine {
           ``,
           `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into worker tasks.`,
           ...TEAM_SIZE_RULES,
-          ...(record.run.economy ? economyPlanningRules(models) : []),
+          ...(record.run.economy ? economyPlanningRules(models, record.run.leadModel, lead.effort!) : []),
           ...(!geminiReady ? [] : allGemini ? ALL_GEMINI_PLANNING_RULES : GEMINI_PLANNING_RULES),
           ...DEPENDENCY_RULES,
           ...CONTEXT_RULES,
@@ -930,7 +937,7 @@ export class TeamworkEngine {
             ? [
                 `      "difficulty": "simple | normal | hard",`,
                 `      "model": "${models.join(" | ")}",`,
-                `      "effort": "low | medium | high | xhigh | max",`,
+                `      "effort": "${efforts(models)}",`,
               ]
             : []),
           ...(geminiReady && !allGemini ? [`      "agent": "claude | gemini",`] : []),
@@ -940,7 +947,7 @@ export class TeamworkEngine {
           `    }`,
           `  ],`,
           ...(record.run.economy
-            ? [`  "verifier": {"model": "${verifierModels.join(" | ")}", "effort": "low | medium | high | xhigh | max"},`]
+            ? [`  "verifier": {"model": "${verifierModels.join(" | ")}", "effort": "${efforts(verifierModels)}"},`]
             : []),
           `  "verificationCriteria": "Concrete checks @verifier should run to confirm correctness",`,
           `  "sharedContext": [{"file": "relative/path.ts or null", "note": "Fact useful to other agents, with line numbers"}]`,
@@ -1361,7 +1368,9 @@ export class TeamworkEngine {
   ): Promise<void> {
     const { record } = state;
     /** The audit that asked for a fix, so that the next one only checks the fix. */
-    let firstAudit: { report: string; fixed: TeamMember; edits: number } | undefined;
+    let firstAudit:
+      | { report: string; reports: string; fixed: TeamMember; edits: number }
+      | undefined;
 
     while (!state.cancelled) {
       // Never audit files that a worker is still changing on the user's request.
@@ -1408,7 +1417,11 @@ export class TeamworkEngine {
               `@${firstAudit.fixed.name} (${firstAudit.fixed.status}) then replied. Owned files: ${firstAudit.fixed.ownedFiles.join(", ") || "(assigned slice)"}`,
               `Fix summary: ${firstAudit.fixed.summary || "(no summary)"}`,
               ``,
-              `Check the fix, rerun the checks it can affect, and run those your first report did not list as passed. Do not audit the rest again.`,
+              ``,
+              `Worker reports from before the fix:`,
+              firstAudit.reports,
+              ``,
+              `Check the fix and what it can affect, rerun the checks it can affect, and run those your first report did not list as passed. Do not audit the rest again, but your final report must still cover every worker.`,
             ]
           : [`Worker Deliverables:`, workerReports];
 
@@ -1429,15 +1442,24 @@ export class TeamworkEngine {
         )),
         ``,
         `Inspect the modified files/diffs and run read-only or test checks as needed (do NOT edit code yourself).`,
-        `- In a git repository, start with \`git status\` and \`git diff --stat\`, then diff only the files of this request. Read only the changed parts, and new files.`,
+        `- In a git repository, start with \`git status\` and \`git diff --stat\`, then diff only the files of this request. Read new files, and the code around each change, not only the changed lines.`,
+        `- Use Grep to find who uses each changed function, type, setting, message or style, and check that those callers still work.`,
+        `- Check that the workers' parts fit together and that every point of the user's request is met.`,
+        `- Look for regressions: existing behavior removed or changed by accident, edge cases, and saved data or settings from older versions.`,
+        `- Run the project's full typecheck, build and tests when they exist. Tell failures caused by this work from older ones, without discarding or stashing changes.`,
         `- Cut long command output (e.g. \`| tail -n 40\`) but keep the exit status (\`set -o pipefail\`).`,
         `- Make independent tool calls together in one step, and run each full check once. Do not build new test tools when existing tests cover the change.`,
-        `- Keep the report short.`,
-        `- If everything satisfies the goal and briefs, start your response with "[verified]" followed by a concise verification report.`,
+        `- If everything satisfies the goal and briefs, start your response with "[verified]" followed by the report described below.`,
         record.run.fixRound < 1
-          ? `- If a specific worker introduced a concrete bug or missed a requirement, start your response with "[fix:@<worker-name>]" followed by exact actionable feedback for that worker. List every problem you found and which checks passed.`
+          ? `- If a specific worker introduced a concrete bug or missed a requirement, start your response with "[fix:@<worker-name>]" followed by exact actionable feedback for that worker. List every problem you found, which checks passed, and what you confirmed each worker changed.`
           : `- This is the final pass. If a problem remains, start your response with "[failed]" followed by what is still wrong.`,
         `- Your response must start with one of these tags. Never report [verified] if a worker's deliverable is missing or broken.`,
+        `- A [verified] or [failed] report is concise, in the language of the user's request (the tag stays as it is). Right after the tag come any steps the project's instructions require in the first line, then:`,
+        `  1. One or two sentences with the result.`,
+        `  2. **What changed**: one bullet per worker (@name: what changed and in which files), confirmed in the code, not copied from the worker's report.`,
+        `  3. **Checks**: what you ran and its result.`,
+        `  4. **Nothing broken**: the existing behavior you reviewed.`,
+        `  5. **Attention**: only if something is pending.`,
         `- Only if you learned something lasting and not obvious that other agents need, add this block at the very end of your response:`,
         ...NOTES_FORMAT,
       ].join("\n");
@@ -1484,6 +1506,7 @@ export class TeamworkEngine {
       if (fixDirective) {
         firstAudit = {
           report: verRes.assistantText.trim(),
+          reports: workerReports,
           fixed: fixDirective.worker,
           edits: editsBefore,
         };
@@ -1507,6 +1530,13 @@ export class TeamworkEngine {
           if (record.run.economy && targetWorker.provider !== "gemini") {
             targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
             targetWorker.model = strongerModel(targetWorker.model, record.run.leadModel);
+            // The stronger model may be the lead's own, which allows less effort
+            targetWorker.effort = capEffort(
+              targetWorker.effort ?? "medium",
+              targetWorker.model,
+              record.run.leadModel,
+              record.members.find((m) => m.name === "lead")!.effort
+            );
           }
           const fixPrompt = [
             `[TEAMWORK_ROLE: @${targetWorker.name}]`,

@@ -2475,6 +2475,17 @@ button.cc-tool-main:focus-visible::after {
   color: var(--cc-text-secondary);
 }
 
+/* The settings list scrolls: the card must not shrink, and its title may wrap in a narrow panel */
+.cc-author-card {
+  flex-shrink: 0;
+  gap: 4px;
+  padding: 8px 12px;
+}
+
+.cc-author-card h3 {
+  flex-wrap: wrap;
+}
+
 .cc-gemini-callout {
   border-color: var(--cc-accent-border);
   background: var(--cc-accent-soft);

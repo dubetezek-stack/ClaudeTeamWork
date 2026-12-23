@@ -7,7 +7,7 @@ import { formatBytes, type OutgoingAttachment } from "./attachments";
 import { bridge, copyTextSafe } from "./bridge";
 import { Composer, type VoiceAction, type VoiceStatus } from "./composer";
 import { classifyMemberStatus, renderPipelineGraph, updateGraphUsage } from "./graph";
-import { APP_VERSION } from "./app-version";
+import { APP_VERSION, APP_VERSION_LABEL, APP_VERSION_TOOLTIP } from "./app-version";
 import { ContextView, createContextIcon } from "./context-view";
 import { HistoryPanel, type NativeHistoryEntry } from "./history-panel";
 import type { OpenTarget, SignInProvider } from "../shared/webview-protocol";
@@ -1740,7 +1740,15 @@ class ClaudeTeamworkUI {
         disabled: true,
       });
     } else if (gemini) this.renderGeminiEffort();
-    else this.setEffortSlider(this.effortSlider, { label: `Effort (${name})`, ...claudeEffort });
+    else if (economy && team) {
+      // In a team with Efficiency mode this is the lead's effort, which also limits the others
+      this.setEffortSlider(this.effortSlider, {
+        ...claudeEffort,
+        label: `Lead effort (${name})`,
+        title:
+          "The effort of the lead (Automatic means Medium). Agents on the lead's model use this effort or lower; cheaper models can go up to High, or the lead's effort if higher.",
+      });
+    } else this.setEffortSlider(this.effortSlider, { label: `Effort (${name})`, ...claudeEffort });
     // In a team, Gemini only does the workers' part
     this.claudeEffortSlider.row.hidden = !gemini || !team;
     this.setEffortSlider(this.claudeEffortSlider, {
@@ -1769,8 +1777,8 @@ class ClaudeTeamworkUI {
     const economyText = !team
       ? `Efficiency mode: Plan uses ${ceiling.label}; Edit, Auto and Full use ${cheaper}. You can still set the effort.`
       : ceiling.family === "haiku"
-        ? `Efficiency mode: every agent of the team uses ${ceiling.label}. You can still set the effort.`
-        : `Efficiency mode: ${ceiling.label} leads the team and is the strongest model it uses. The lead gives simpler tasks to cheaper models. You can still set the effort.`;
+        ? `Efficiency mode: every agent of the team uses ${ceiling.label}, at the lead's effort or lower.`
+        : `Efficiency mode: ${ceiling.label} leads the team and is the strongest model it uses. The lead gives simpler tasks to cheaper models. Its model runs at its effort or lower; cheaper ones up to High, or its effort if higher.`;
     this.economyTextEl.textContent = economyText;
     // The workers can still go to Gemini
     this.verifierModelSelect.disabled = economy;
@@ -3791,6 +3799,18 @@ class ClaudeTeamworkUI {
     wrap.textContent = "";
     const { cli, config, lastModelsSync } = this.state;
     const models = this.modelVersions();
+
+    // Author and version, first so it shows without scrolling
+    const authorCard = el("div", "cc-card cc-author-card");
+    const authorHead = el("h3", "");
+    authorHead.appendChild(el("span", "", "Claude Code + Teamwork"));
+    if (APP_VERSION !== "dev") {
+      const version = el("span", "cc-app-version", APP_VERSION_LABEL);
+      version.title = APP_VERSION_TOOLTIP;
+      authorHead.appendChild(version);
+    }
+    authorCard.append(authorHead, el("p", "", "Created by Eduardo Betezek Monteiro"));
+    wrap.appendChild(authorCard);
 
     // 1. Gemini / Claude Separation Reminder Card
     const geminiCard = el("div", "cc-card cc-gemini-callout");
