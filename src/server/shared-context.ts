@@ -6,6 +6,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { writePrivateFile } from "./platform";
 import type { SharedNote, TeamContextPayload, TeamMemberRole } from "./types";
 import { isBroadFolder, listAllWorkspaceFiles, SKIPPED_NAMES } from "./workspace-files";
 
@@ -621,7 +622,7 @@ export class SharedContext {
   private writeStore(store: Record<string, StoredNote[]>): void {
     const temporary = `${this.filePath}.${process.pid}-${crypto.randomUUID().slice(0, 8)}.tmp`;
     try {
-      fs.writeFileSync(temporary, JSON.stringify({ workspaces: store }, null, 2), "utf8");
+      writePrivateFile(temporary, JSON.stringify({ workspaces: store }, null, 2));
       fs.renameSync(temporary, this.filePath);
     } catch {
       fs.rmSync(temporary, { force: true });

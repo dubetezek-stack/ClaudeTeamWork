@@ -7,7 +7,7 @@
  */
 import os from "node:os";
 import path from "node:path";
-import { buildEnrichedEnv, getCandidateBinDirs, isFile, isWindows, runClaudeQuickCommand } from "./platform";
+import { absolutePathDirs, buildEnrichedEnv, getCandidateBinDirs, isFile, isWindows, runClaudeQuickCommand } from "./platform";
 import { describeToolCall } from "./tool-label";
 import type {
   AgentTurnOutput,
@@ -50,7 +50,7 @@ export function locateAgyBinary(platform: NodeJS.Platform = process.platform): s
   const names = isWindows(platform) ? ["agy.exe", "agy.cmd", "agy.bat"] : ["agy"];
   const dirs = [
     path.join(os.homedir(), ".gemini", "bin"),
-    ...(env.PATH ?? "").split(path.delimiter).map((d) => d.trim()).filter(Boolean),
+    ...absolutePathDirs(env.PATH ?? ""),
     ...getCandidateBinDirs(platform),
   ];
   return dirs.flatMap((dir) => names.map((name) => path.join(dir, name))).find(isFile) ?? null;

@@ -23,8 +23,10 @@ import {
   detectClaudeCli,
   invalidateCliCache,
   locateClaudeBinary,
+  preparePrivateDataDir,
   resolveValidWorkingDirectory,
   runClaudeQuickCommand,
+  writePrivateFile,
 } from "./platform";
 import { MAX_PARALLEL_WORKERS, TeamworkEngine } from "./teamwork-engine";
 import { initPlanLimits, latestPlanLimits } from "./usage";
@@ -158,7 +160,7 @@ class ConfigStore {
    * window then keeps its own folder and picks up what the others saved.
    */
   constructor(dataDir: string, private readonly shared: boolean) {
-    fs.mkdirSync(dataDir, { recursive: true });
+    preparePrivateDataDir(dataDir);
     this.configPath = path.join(dataDir, "config.json");
     this.config = this.load();
     if (shared) this.config.workspacePath = resolveDefaultWorkspace();
@@ -248,7 +250,7 @@ class ConfigStore {
 
   private save(): void {
     try {
-      fs.writeFileSync(this.configPath, JSON.stringify(this.config, null, 2), "utf8");
+      writePrivateFile(this.configPath, JSON.stringify(this.config, null, 2));
     } catch {
       // ignore disk errors
     }
@@ -505,7 +507,7 @@ async function main(): Promise<void> {
   const dataDir = parseDataDirArg(process.argv.slice(2));
   const sharedConfigDir = parseConfigDirArg(process.argv.slice(2));
   const configDir = sharedConfigDir ?? dataDir;
-  fs.mkdirSync(dataDir, { recursive: true });
+  preparePrivateDataDir(dataDir);
 
   const configStore = new ConfigStore(configDir, sharedConfigDir !== null);
   initPlanLimits(configDir);
@@ -579,7 +581,8 @@ async function main(): Promise<void> {
       return { cli: await detectClaudeCli(configStore.getRaw().anthropicApiKey, true) };
     }
     // The editor runs these in a terminal, where the user can see and answer them
-    const env = { PATH: buildEnrichedEnv().PATH ?? "" };
+    const { PATH = "", NoDefaultCurrentDirectoryInExePath: noCwd } = buildEnrichedEnv();
+    const env = { PATH, ...(noCwd ? { NoDefaultCurrentDirectoryInExePath: noCwd } : {}) };
     if (action === "install") {
       if (provider === "gemini") {
         throw new Error("Install the Antigravity CLI (agy) first, then sign in to Gemini.");

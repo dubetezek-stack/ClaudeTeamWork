@@ -13,6 +13,43 @@ export const INSTALL_COMMANDS: InstallCommands = {
 
 const activeChildren = new Set<ChildProcess>();
 
+const DATA_FILES = [
+  "config.json",
+  "sessions.json",
+  "team-runs.json",
+  "shared-context.json",
+  "plan-limits.json",
+  "models-cache.json",
+];
+
+/** Best effort: a file system without permissions must not stop the server. */
+function restrict(target: string, mode: number): void {
+  if (isWindows()) return; // the user's profile folder is already private there
+  try {
+    fs.chmodSync(target, mode);
+  } catch {
+    // missing, or not ours
+  }
+}
+
+/** Creates a folder that only this user can open, or closes one that already exists. */
+export function ensurePrivateDir(dir: string): void {
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  restrict(dir, 0o700);
+}
+
+/** Like ensurePrivateDir, and also closes the files that earlier versions left readable. */
+export function preparePrivateDataDir(dir: string): void {
+  ensurePrivateDir(dir);
+  for (const name of DATA_FILES) restrict(path.join(dir, name), 0o600);
+}
+
+/** Writes a file that only this user can read. `mode` alone would not change an existing one. */
+export function writePrivateFile(file: string, data: string | Uint8Array): void {
+  restrict(file, 0o600);
+  fs.writeFileSync(file, data, { mode: 0o600 });
+}
+
 function registerCleanupHandlers(): void {
   const cleanupAll = () => {
     for (const child of activeChildren) {
@@ -132,6 +169,9 @@ export function buildEnrichedEnv(
     env.PATH = mergedPath;
   }
 
+  // Otherwise cmd.exe runs a node.exe or git.exe of the open project before the installed one
+  if (win) env.NoDefaultCurrentDirectoryInExePath = "1";
+
   env.NO_COLOR = "1";
   env.FORCE_COLOR = "0";
 
@@ -144,6 +184,38 @@ export function isFile(filePath: string): boolean {
   } catch {
     return false;
   }
+}
+
+/** Without the relative PATH entries, which would point into the project the CLI runs in. */
+export function absolutePathDirs(pathValue: string): string[] {
+  return pathValue
+    .split(path.delimiter)
+    .map((dir) => dir.trim().replace(/^"(.*)"$/, "$1"))
+    .filter((dir) => path.isAbsolute(dir));
+}
+
+/**
+ * The full path of a program in PATH. Windows looks for a bare name in the working
+ * folder first, so a project could bring its own git.exe.
+ */
+export function findProgram(name: string): string | null {
+  const file = isWindows() ? `${name}.exe` : name;
+  const { PATH = "" } = buildEnrichedEnv();
+  for (const dir of absolutePathDirs(PATH)) {
+    const candidate = path.join(dir, file);
+    if (!isFile(candidate)) continue;
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      return candidate;
+    } catch {
+      // not executable
+    }
+  }
+  return null;
+}
+
+function windowsSystemProgram(name: string): string {
+  return path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", name);
 }
 
 /**
@@ -161,7 +233,7 @@ export function locateClaudeBinary(): string | null {
   const env = buildEnrichedEnv();
   const pathStr = env.PATH || env.Path || "";
   const searchDirs = [
-    ...pathStr.split(path.delimiter).map((d) => d.trim()).filter(Boolean),
+    ...absolutePathDirs(pathStr),
     ...getCandidateBinDirs(),
   ];
 
@@ -228,21 +300,22 @@ function isNodeScriptFile(filePath: string): boolean {
 }
 
 /**
- * On Windows, npm global wrappers (`claude.cmd`) delegate to a JS entrypoint
- * (`"%~dp0\node_modules\@anthropic-ai\claude-code\cli.js" %*`).
- * Resolving the JS entrypoint lets us invoke `node.exe` directly with `shell: false`,
+ * On Windows, npm global wrappers (`claude.cmd`) delegate to a JS entrypoint or an .exe
+ * (`"%~dp0\node_modules\@anthropic-ai\claude-code\cli.js" %*`, or `%dp0%` in newer npm).
+ * Resolving it lets us start that file directly with `shell: false`,
  * completely avoiding cmd.exe quoting pitfalls and 8191-char command line limits.
  */
 export function resolveWindowsCmdJsEntrypoint(cmdFilePath: string): string | null {
   try {
     const content = fs.readFileSync(cmdFilePath, "utf8");
     const cmdDir = path.dirname(cmdFilePath);
-    const regex = /%~dp0[\\/]?([^"\r\n]+?\.(?:m|c)?js)\b/gi;
+    const regex = /%(?:~dp0|dp0%)[\\/]?([^"\r\n]+?\.(?:[mc]?js|exe))\b/gi;
     let match: RegExpExecArray | null;
     while ((match = regex.exec(content)) !== null) {
       const rel = match[1].replace(/[\\/]+/g, path.sep);
       const candidate = path.resolve(cmdDir, rel);
-      if (isFile(candidate)) {
+      // The wrapper may also name the node.exe that runs the script
+      if (path.basename(candidate).toLowerCase() !== "node.exe" && isFile(candidate)) {
         return candidate;
       }
     }
@@ -255,14 +328,25 @@ export function resolveWindowsCmdJsEntrypoint(cmdFilePath: string): string | nul
 /**
  * Safely quotes arguments for `cmd.exe /d /s /c ""cmdPath" "arg1" ..."` on Windows
  * when running a non-JS `.cmd` or `.bat` batch file without shell injection.
+ * These are the rules of Rust's standard library for batch files (CVE-2024-24576), and they
+ * need `/e:ON /v:OFF`:
+ * - `""` keeps cmd.exe inside the quotes, and the program reads it as one quote.
+ * - Backslashes before a quote are doubled, or the program would end the argument there.
+ * - `%%` is not an escape on a command line. `%cd:~,%` expands to nothing, so what stays
+ *   of `%%cd:~,%` is one `%` that no longer pairs with another.
  */
 export function buildSafeWindowsCmdInvocation(cmdPath: string, args: string[]): string {
   const quoteForCmd = (val: string): string => {
-    // Replace newlines responsibly and escape internal double quotes and % expansion
-    const cleaned = val.replace(/\r?\n/g, " ").replace(/%/g, "%%").replace(/"/g, '""');
-    // Escape cmd meta-characters outside/inside quotes defensively
+    const cleaned = val
+      .replace(/\0/g, "")
+      .replace(/\r\n|\r|\n/g, " ") // a line break would end the command
+      .replace(/(\\*)"/g, '$1$1""')
+      .replace(/(\\+)$/, "$1$1")
+      .replace(/%/g, "%%cd:~,%");
     return `"${cleaned}"`;
   };
+  // Windows paths cannot have quotes
+  if (cmdPath.includes('"')) throw new Error("The path of the CLI has a character that is not allowed.");
   const parts = [quoteForCmd(cmdPath), ...args.map(quoteForCmd)];
   return `"${parts.join(" ")}"`;
 }
@@ -332,13 +416,15 @@ export function spawnClaudeProcess(
     finalArgs = [binaryPath, ...args];
   } else if (win && (lowerBin.endsWith(".cmd") || lowerBin.endsWith(".bat"))) {
     const jsEntry = resolveWindowsCmdJsEntrypoint(binaryPath);
-    if (jsEntry) {
+    if (jsEntry?.toLowerCase().endsWith(".exe")) {
+      command = jsEntry;
+    } else if (jsEntry) {
       command = process.execPath;
       Object.assign(env, nodeFlag);
       finalArgs = [jsEntry, ...args];
     } else {
-      command = process.env.ComSpec || "cmd.exe";
-      finalArgs = ["/d", "/s", "/c", buildSafeWindowsCmdInvocation(binaryPath, args)];
+      command = process.env.ComSpec || windowsSystemProgram("cmd.exe");
+      finalArgs = ["/d", "/e:ON", "/v:OFF", "/s", "/c", buildSafeWindowsCmdInvocation(binaryPath, args)];
       windowsVerbatimArguments = true;
     }
   }
@@ -381,6 +467,8 @@ export interface TerminalCommand {
 /**
  * How a terminal starts a CLI on `platform`. Nothing is started here.
  * `call` keeps cmd.exe from removing the quotes around a path with spaces.
+ * The terminal quotes only what has spaces, so anything else that cmd.exe would read as
+ * a command is refused.
  */
 export function buildTerminalCommand(
   binaryPath: string,
@@ -392,6 +480,13 @@ export function buildTerminalCommand(
     return { command: "node", args: [binaryPath, ...args] };
   }
   if (isWindows(platform) && /\.(cmd|bat)$/i.test(binaryPath)) {
+    const unsafe = (text: string) =>
+      /["%^\r\n]/.test(text) || (/[&|<>]/.test(text) && !/\s/.test(text));
+    if ([binaryPath, ...args].some(unsafe)) {
+      throw new Error(
+        `This command cannot be started safely because its path has special characters: ${binaryPath}. Run it yourself in a terminal.`
+      );
+    }
     return {
       command: process.env.ComSpec || "cmd.exe",
       args: ["/d", "/c", "call", binaryPath, ...args],
@@ -425,7 +520,7 @@ export function killProcessTree(child: ChildProcess | null | undefined): void {
 
   if (isWindows()) {
     try {
-      const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+      const killer = spawn(windowsSystemProgram("taskkill.exe"), ["/PID", String(pid), "/T", "/F"], {
         windowsHide: true,
         stdio: "ignore",
         shell: false,

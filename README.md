@@ -13,7 +13,7 @@
 
 Both share the same engine and interface. The extension keeps sessions and runs per project, and shares settings between windows.
 
-**Extension on another computer (macOS or Windows):** copy the folder `release/claude-teamwork-extension` and double-click `install-extension.command` (Mac) or `install-extension.cmd` (Windows). It does not need Node.js. You can also run **Extensions: Install from VSIX...** in the command palette. On a Mac, if the system blocks the copied file, right-click it and choose **Open**. Claude Code must be installed and signed in there; the panel has buttons for both.
+**Extension on another computer (macOS or Windows):** run `npm run export:extension`, copy `release/claude-teamwork-extension.zip`, extract it and double-click `install-extension.command` (Mac) or `install-extension.cmd` (Windows). It does not need Node.js. You can also run **Extensions: Install from VSIX...** in the command palette. On a Mac, if the system blocks the copied file, choose **Open Anyway** in **System Settings → Privacy & Security**, or run `bash install-extension.command` in Terminal. Claude Code must be installed and signed in there; the panel has buttons for both.
 
 **Visual Studio Code:** the same installers use it when Antigravity IDE is not on the computer. To choose it yourself, run `./install-extension.command --vscode` (Mac) or `install-extension.cmd --vscode` (Windows). Neither the Windows installer nor the sign-in was tried on a real Windows computer yet.
 
@@ -219,6 +219,45 @@ This plugin is engineered so **Claude and Gemini never collide**:
 1. **Normal Chats Stay 100% Gemini Automatically**: The bundled `/claude-teamwork` skill carries an explicit opt-in-only trigger — it **never** activates during normal coding, debugging, or general chats. Simply type in Antigravity's main chat box as usual to use 100% Gemini.
 2. **Close the Panel**: Closing the **Claude Code** side pane immediately stops UI polling; zero Claude CLI tokens or background calls occur unless you explicitly start a prompt in the Claude Code / Teamwork panel.
 3. **One-Click Plugin Toggle**: Open **Customizations -> Plugins -> Claude Code + Teamwork** (`customization://claude-teamwork` inside Antigravity) to disable or re-enable the entire plugin live with zero restart required.
+
+---
+
+## Exporting the Editor Extension to Another Computer
+
+```bash
+npm run export:extension
+```
+
+Copy `release/claude-teamwork-extension.zip` to the other Mac or Windows PC, extract it and follow `LEIA-ME.txt`: double-click `install-extension.command` (Mac) or `install-extension.cmd` (Windows). Node.js is not needed there. The other computer needs Antigravity IDE or VS Code, and Claude Code signed in. Voice input is included only when the ZIP is built on a Mac.
+
+---
+
+## Publishing to Open VSX
+
+[Open VSX](https://open-vsx.org) is the catalog behind the Extensions panel of Antigravity. Publishing makes the extension public. Once, with your own accounts ([official guide](https://github.com/eclipse/openvsx/wiki/Publishing-Extensions)):
+
+1. Create an [eclipse.org account](https://accounts.eclipse.org/user/register) and fill in your GitHub username.
+2. Sign in to open-vsx.org with that GitHub account, choose **Log in with Eclipse** in the profile settings, and sign the **Publisher Agreement**.
+3. Create an access token in **Settings → Access Tokens**. Keep it out of the repository.
+4. Choose a publisher name and create its namespace. The token is read from `OVSX_PAT`:
+   ```bash
+   read -rs OVSX_PAT && export OVSX_PAT    # paste the token, press Enter
+   npx ovsx create-namespace <name>
+   ```
+   To show the extension as verified, also [claim the namespace](https://github.com/eclipse/openvsx/wiki/Namespace-Access).
+5. Choose a license and save its text as `extension/LICENSE`.
+
+Then, for each version:
+
+```bash
+npm run build
+node scripts/publish-extension.mjs --publisher <name>             # only creates and checks the VSIX
+node scripts/publish-extension.mjs --publisher <name> --publish   # uploads it (needs OVSX_PAT)
+```
+
+The `ovsx` tool needs Node.js 22 or newer.
+
+**A new publisher is a new extension.** The published one is `<name>.claude-teamwork`, not `local.claude-teamwork`. Uninstall the local one before installing it, or both will run. Settings and history do not carry over. The repository keeps the publisher `local`, which the installers check.
 
 ---
 

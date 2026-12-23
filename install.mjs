@@ -96,6 +96,29 @@ function copyRecursiveSync(src, dest) {
   }
 }
 
+/**
+ * The install replaces whole folders in the target, so a wrong `--target` could delete
+ * someone's own `dist`. Only an empty folder or an earlier install is accepted.
+ */
+function assertSafeTarget(targetDir) {
+  const source = fs.realpathSync(sourceRoot);
+  const target = fs.realpathSync(targetDir);
+  const inSource = path.relative(source, target);
+  if (inSource === "" || ["dist", "assets", "skills"].includes(inSource.split(path.sep)[0])) {
+    throw new Error(`The target is the plugin's own source folder: ${targetDir}`);
+  }
+  if (fs.readdirSync(target).every((entry) => entry === ".DS_Store")) return;
+  let name;
+  try {
+    name = JSON.parse(fs.readFileSync(path.join(target, "plugin.json"), "utf8")).name;
+  } catch {
+    // not an earlier install
+  }
+  if (name !== "claude-teamwork") {
+    throw new Error(`The target has other files in it, so nothing was changed: ${targetDir}`);
+  }
+}
+
 function main() {
   const { portable, targetDir } = parseArgs(process.argv.slice(2));
 
@@ -118,6 +141,12 @@ function main() {
   }
 
   fs.mkdirSync(targetDir, { recursive: true });
+  try {
+    assertSafeTarget(targetDir);
+  } catch (err) {
+    console.error(`[install] ${err.message}`);
+    process.exit(1);
+  }
 
   // Clean managed subdirectories so outdated build artifacts never linger
   for (const sub of ["dist", "assets", "skills"]) {

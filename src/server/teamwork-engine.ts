@@ -9,6 +9,9 @@ import {
   writeAttachments,
   type AttachmentInput,
   type PreparedAttachment,
+  promptArg,
+  readOnlyArgs,
+  savedPermissionMode,
 } from "./chat-runner";
 import {
   chooseForTask,
@@ -40,6 +43,9 @@ import {
   locateClaudeBinary,
   resolveValidWorkingDirectory,
   spawnClaudeProcess,
+  ensurePrivateDir,
+  preparePrivateDataDir,
+  writePrivateFile,
 } from "./platform";
 import { extractNotes, SharedContext, type FileRef, type NewNote } from "./shared-context";
 import { describeToolCall } from "./tool-label";
@@ -584,6 +590,11 @@ function workerAccess(mode: PermissionMode) {
   return { allowedTools: allowedToolsForMode(mode), permissionMode: mode };
 }
 
+/** The verifier runs checks, except in a run that may only read. */
+function verifierTools(mode: PermissionMode): string {
+  return mode === "plan" ? allowedToolsForMode("plan") : "Read,Glob,Grep,Bash";
+}
+
 function newRunState(record: TeamRunRecord): InternalRunState {
   return {
     record,
@@ -608,10 +619,11 @@ export class TeamworkEngine {
   private runs = new Map<string, InternalRunState>();
 
   constructor(dataDir: string) {
-    fs.mkdirSync(dataDir, { recursive: true });
+    preparePrivateDataDir(dataDir);
     this.runsFilePath = path.join(dataDir, "team-runs.json");
     this.attachmentsDir = path.resolve(dataDir, "team-attachments");
     this.sharedContext = new SharedContext(dataDir);
+    if (fs.existsSync(this.attachmentsDir)) ensurePrivateDir(this.attachmentsDir);
     this.loadRuns();
     this.removeOldAttachments();
   }
@@ -643,7 +655,9 @@ export class TeamworkEngine {
       const parsed = JSON.parse(raw) as TeamRunRecord[];
       if (!Array.isArray(parsed)) return;
       for (const rec of parsed) {
-        if (!rec || !rec.run || typeof rec.run.id !== "string") continue;
+        // The ID is also a folder name
+        if (!rec || !rec.run || typeof rec.run.id !== "string" || !/^[\w-]+$/.test(rec.run.id)) continue;
+        rec.run.permissionMode = savedPermissionMode(rec.run.permissionMode);
         if (
           rec.run.status === "planning" ||
           rec.run.status === "executing" ||
@@ -679,7 +693,7 @@ export class TeamworkEngine {
         .map((s) => s.record)
         .sort((a, b) => Date.parse(b.run.updatedAt) - Date.parse(a.run.updatedAt))
         .slice(0, 35);
-      fs.writeFileSync(this.runsFilePath, JSON.stringify(list, null, 2), "utf8");
+      writePrivateFile(this.runsFilePath, JSON.stringify(list, null, 2));
     } catch {
       // ignore write errors
     }
@@ -1372,7 +1386,7 @@ export class TeamworkEngine {
         state,
         member: verifier,
         prompt: verifierPrompt,
-        allowedTools: "Read,Glob,Grep,Bash",
+        allowedTools: verifierTools(record.run.permissionMode),
         binaryPath,
         configuredApiKey,
         resumeSession: false,
@@ -1574,7 +1588,7 @@ export class TeamworkEngine {
 
     const args: string[] = [
       "-p",
-      prompt,
+      promptArg(prompt),
       "--output-format",
       "stream-json",
       "--verbose",
@@ -1583,7 +1597,7 @@ export class TeamworkEngine {
     if (record.files?.length) {
       args.push("--add-dir", path.join(this.attachmentsDir, record.run.id));
     }
-    args.push("--allowedTools", allowedTools);
+    args.push("--allowedTools", allowedTools, ...readOnlyArgs(allowedTools));
 
     if (resumeSession && member.claudeSessionId) {
       args.push("--resume", member.claudeSessionId);
@@ -2062,7 +2076,7 @@ export class TeamworkEngine {
         member.role === "lead"
           ? { allowedTools: "Read,Glob,Grep" }
           : member.role === "verifier"
-            ? { allowedTools: "Read,Glob,Grep,Bash" }
+            ? { allowedTools: verifierTools(state.record.run.permissionMode) }
             : workerAccess(state.record.run.permissionMode);
 
       const followUpPrompt = [

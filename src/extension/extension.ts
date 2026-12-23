@@ -19,6 +19,21 @@ const CHANGING_TOOLS = new Set([
   "app_save_config",
 ]);
 
+/** The only tools the panel may call. `app_sign_in` is handled apart, in `isAllowedCall`. */
+const PANEL_TOOLS = new Set([
+  ...CHANGING_TOOLS,
+  "app_get_state",
+  "app_refresh_models",
+  "app_update_cli",
+  "app_chat_poll",
+  "app_history_list",
+  "app_list_files",
+  "app_team_poll",
+  "app_team_context",
+  "app_gemini",
+  "app_voice",
+]);
+
 let server: ServerClient | undefined;
 const webviews = new Set<vscode.Webview>();
 /** The full panel. There is one, and it moves to whatever is opened. */
@@ -122,6 +137,9 @@ function connectWebview(
       case "callTool": {
         let reply: FromHost;
         try {
+          if (!isAllowedCall(message.name, message.args)) {
+            throw new Error(`The panel cannot call ${message.name}.`);
+          }
           const result = await server!.callTool(message.name, message.args);
           reply = { type: "toolResult", id: message.id, result };
         } catch (err) {
@@ -161,6 +179,11 @@ function connectWebview(
     webviews.delete(webview);
     subscription.dispose();
   });
+}
+
+/** The panel may check a sign-in; only `signIn` below may ask for a command to run. */
+function isAllowedCall(name: string, args: Record<string, unknown> | undefined): boolean {
+  return PANEL_TOOLS.has(name) || (name === "app_sign_in" && args?.action === "check");
 }
 
 /** Opens a terminal where the user signs in. The command comes from the server, never from the webview. */
@@ -206,16 +229,64 @@ function readTerminalCommand(reply: unknown): {
   return { command, args: args ?? [], env: env ?? {} };
 }
 
+function isInside(folder: string, file: string): boolean {
+  const relative = path.relative(folder, file);
+  return relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+}
+
+/**
+ * Windows signs in to `\\server\share` by itself, so only touching such a path can leak the
+ * user's credentials. They are allowed only inside an open folder that is on the network too.
+ */
+function isBlockedNetworkPath(filePath: string, absolute: string, folders: string[]): boolean {
+  const paths = [filePath, absolute];
+  if (!paths.some((p) => /^[\\/]{2}/.test(p))) return false;
+  if (paths.some((p) => /^[\\/]{2}[?.]([\\/]|$)/.test(p))) return true;
+  return !folders.some((folder) => /^[\\/]{2}/.test(folder) && isInside(folder, absolute));
+}
+
+/** Follows symlinks, so a link inside the project cannot hide a file outside it. */
+function isInsideAny(folders: string[], file: string): boolean {
+  try {
+    const real = fs.realpathSync.native(file);
+    return folders.some((folder) => {
+      try {
+        return isInside(fs.realpathSync.native(folder), real);
+      } catch {
+        return false;
+      }
+    });
+  } catch {
+    return false;
+  }
+}
+
 /** Opens `path`, `path:line` or `path:line:col`, relative to the panel's folder. */
 async function openFile(rawPath: string, cwd: string | undefined): Promise<void> {
   const match = /^(.{2,}?):(\d+)(?::(\d+))?$/.exec(rawPath);
   const filePath = match ? match[1] : rawPath;
-  const base = cwd || vscode.workspace.workspaceFolders?.[0]?.uri.fsPath || "";
+  const folders = (vscode.workspace.workspaceFolders ?? []).map((folder) => folder.uri.fsPath);
+  const base = cwd || folders[0] || "";
   const absolute = path.resolve(base, filePath);
+
+  // The path may come from a model's text. This check must come before any file access.
+  if (isBlockedNetworkPath(filePath, absolute, folders)) {
+    void vscode.window.showWarningMessage(`Network paths are not opened from here: ${filePath}`);
+    return;
+  }
 
   if (!fs.existsSync(absolute)) {
     void vscode.window.showWarningMessage(`File not found: ${absolute}`);
     return;
+  }
+
+  if (!isInsideAny(cwd ? [...folders, cwd] : folders, absolute)) {
+    const answer = await vscode.window.showWarningMessage(
+      "Open a file outside this project?",
+      { modal: true, detail: absolute },
+      "Open"
+    );
+    if (answer !== "Open") return;
   }
 
   const options: vscode.TextDocumentShowOptions = { preview: true };

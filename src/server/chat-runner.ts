@@ -7,12 +7,15 @@ import type { NativeSessionData } from "./claude-history";
 import { chooseForChat, contextArgs, leanArgs, modeArgs, modelArgs } from "./economy";
 import { AGY_ENV, geminiArgs, GeminiTurnReader, locateAgyBinary } from "./gemini";
 import {
+  ensurePrivateDir,
   INSTALL_COMMANDS,
   isWindows,
   killProcessTree,
   locateClaudeBinary,
+  preparePrivateDataDir,
   resolveValidWorkingDirectory,
   spawnClaudeProcess,
+  writePrivateFile,
 } from "./platform";
 import { summarizeToolCall } from "./tool-label";
 import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
@@ -31,6 +34,28 @@ import {
   type PlanLimits,
   type TokenUsage,
 } from "./types";
+
+const PERMISSION_MODES: PermissionMode[] = ["plan", "edit", "auto", "full"];
+
+/** For modes read from disk: allowedToolsForMode gives an unknown one all the tools. */
+export function savedPermissionMode(value: unknown): PermissionMode {
+  return PERMISSION_MODES.find((mode) => mode === value) ?? "edit";
+}
+
+/**
+ * `--allowedTools` only adds to the rules saved in Claude Code, which may allow edits
+ * or commands. Denied tools win over those, so an agent that only reads stays that way.
+ */
+export function readOnlyArgs(allowedTools: string): string[] {
+  return /\b(?:Edit|Write|Bash)\b/.test(allowedTools)
+    ? []
+    : ["--disallowedTools", "Edit,Write,NotebookEdit,Bash"];
+}
+
+/** `-p` takes no value, so the CLI would read a prompt that starts with "-" as an option. */
+export function promptArg(prompt: string): string {
+  return prompt.startsWith("-") ? ` ${prompt}` : prompt;
+}
 
 /**
  * Generates a clean unified diff preview (`--- a/...`, `+++ b/...`, `-` / `+` lines)
@@ -378,10 +403,11 @@ function safeFileName(name: string): string {
 
 /** Writes attachments as files, for the agents that read them from the disk. */
 export function writeAttachments(dir: string, prepared: PreparedAttachment[]) {
-  fs.mkdirSync(dir, { recursive: true });
+  ensurePrivateDir(path.dirname(dir));
+  ensurePrivateDir(dir);
   return prepared.map(({ meta, bytes }) => {
     const file = path.join(dir, `${crypto.randomUUID().slice(0, 8)}-${safeFileName(meta.name)}`);
-    fs.writeFileSync(file, bytes);
+    writePrivateFile(file, bytes);
     return { name: meta.name, path: file };
   });
 }
@@ -410,9 +436,10 @@ export class ChatSessionManager {
   private activeProcs = new Map<string, ChildProcess>();
 
   constructor(dataDir: string) {
-    fs.mkdirSync(dataDir, { recursive: true });
+    preparePrivateDataDir(dataDir);
     this.sessionsFilePath = path.join(dataDir, "sessions.json");
     this.attachmentsDir = path.resolve(dataDir, "chat-attachments");
+    if (fs.existsSync(this.attachmentsDir)) ensurePrivateDir(this.attachmentsDir);
     this.loadSessions();
     this.removeOldAttachments();
   }
@@ -441,7 +468,8 @@ export class ChatSessionManager {
       const parsed = JSON.parse(raw) as ChatSessionRecord[];
       if (!Array.isArray(parsed)) return;
       for (const rec of parsed) {
-        if (!rec || typeof rec.id !== "string") continue;
+        if (!rec || typeof rec.id !== "string" || !rec.id) continue;
+        rec.permissionMode = savedPermissionMode(rec.permissionMode);
         // Reset stale "running" status from previous server lifecycle
         if (rec.status === "running") {
           rec.status = "stopped";
@@ -466,7 +494,7 @@ export class ChatSessionManager {
           liveText: undefined,
           liveThinking: undefined,
         }));
-      fs.writeFileSync(this.sessionsFilePath, JSON.stringify(list, null, 2), "utf8");
+      writePrivateFile(this.sessionsFilePath, JSON.stringify(list, null, 2));
     } catch {
       // ignore persistence errors
     }
@@ -807,7 +835,7 @@ export class ChatSessionManager {
       })}\n`;
       args.push("--input-format", "stream-json");
     } else {
-      args.push(prompt);
+      args.push(promptArg(prompt));
     }
     args.push("--output-format", "stream-json", "--verbose");
 
@@ -817,7 +845,8 @@ export class ChatSessionManager {
     const mode = session.permissionMode;
     args.push(...modelArgs({ model: session.model, effort }), ...modeArgs(mode));
     args.push(...contextArgs(contextWindow));
-    args.push("--allowedTools", allowedToolsForMode(mode));
+    const allowedTools = allowedToolsForMode(mode);
+    args.push("--allowedTools", allowedTools, ...readOnlyArgs(allowedTools));
     // A message starting with "/" may call a skill, which the lean setup turns off.
     if (economy && !prompt.startsWith("/")) args.push(...leanArgs(availableToolsForMode(mode)));
 

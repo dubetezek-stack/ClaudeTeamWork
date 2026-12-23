@@ -1,6 +1,7 @@
 /** Token counts and plan limits, read from the CLI's stream-json events, and what the lead is told about limits. */
 import fs from "node:fs";
 import path from "node:path";
+import { writePrivateFile } from "./platform";
 import type { GeminiQuota, PlanLimits, PlanWindow, TokenUsage } from "./types";
 
 type JsonObject = Record<string, unknown>;
@@ -74,7 +75,7 @@ function updatePlanLimits(fiveHour?: PlanWindow, sevenDay?: PlanWindow): void {
   };
   if (!planLimitsFile) return;
   try {
-    fs.writeFileSync(planLimitsFile, JSON.stringify(planLimits), "utf8");
+    writePrivateFile(planLimitsFile, JSON.stringify(planLimits));
   } catch {
     // ignore disk errors
   }

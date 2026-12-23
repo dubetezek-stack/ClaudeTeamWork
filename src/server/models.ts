@@ -2,7 +2,7 @@ import fs from "node:fs";
 import https from "node:https";
 import os from "node:os";
 import path from "node:path";
-import { locateClaudeBinary, resolveWindowsCmdJsEntrypoint } from "./platform";
+import { locateClaudeBinary, preparePrivateDataDir, resolveWindowsCmdJsEntrypoint, writePrivateFile } from "./platform";
 import type { DiscoveredModel, ModelFamily, ModelSource } from "./types";
 
 const SIX_HOURS_MS = 6 * 60 * 60 * 1000;
@@ -712,7 +712,7 @@ export class ModelDiscoveryEngine {
   }> | null = null;
 
   constructor(dataDir: string) {
-    fs.mkdirSync(dataDir, { recursive: true });
+    preparePrivateDataDir(dataDir);
     this.cacheFilePath = path.join(dataDir, "models-cache.json");
     this.loadCache();
   }
@@ -740,7 +740,7 @@ export class ModelDiscoveryEngine {
 
   private saveCache(): void {
     try {
-      fs.writeFileSync(this.cacheFilePath, JSON.stringify(this.cache, null, 2), "utf8");
+      writePrivateFile(this.cacheFilePath, JSON.stringify(this.cache, null, 2));
     } catch {
       // ignore disk write failures
     }

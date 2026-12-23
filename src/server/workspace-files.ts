@@ -3,6 +3,7 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { findProgram } from "./platform";
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 200;
@@ -33,10 +34,13 @@ const listCache = new Map<string, CachedList>();
 
 /** Tracked plus untracked-but-not-ignored files, or null when git cannot answer. */
 function listWithGit(root: string): Promise<string[] | null> {
+  const git = findProgram("git");
+  if (!git) return Promise.resolve(null);
   return new Promise((resolve) => {
     execFile(
-      "git",
-      ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
+      git,
+      // The project's own .git/config may name a program there, which git would run
+      ["-c", "core.fsmonitor=", "ls-files", "--cached", "--others", "--exclude-standard", "-z"],
       {
         cwd: root,
         windowsHide: true,

@@ -1,0 +1,273 @@
+#!/usr/bin/env node
+/**
+ * Security tests for the extension host, the panel's bridge and the plugin installer.
+ * `vscode` and the server are stubs, so no editor, Claude account or network is used.
+ */
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import fs from "node:fs";
+import { createRequire } from "node:module";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import * as esbuild from "esbuild";
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "claude-teamwork-security-ui-")));
+const require = createRequire(import.meta.url);
+
+/** Bundles the real extension. With `windows`, it sees Windows paths and a fake disk. */
+async function loadExtension(name, { folders, windows = false }) {
+  const seen = { tools: [], opened: [], warnings: [], terminals: [], disk: [], answer: undefined };
+  globalThis.__stub = globalThis.__stub ?? {};
+  const disk = (p) => (seen.disk.push(p), p);
+  globalThis.__stub[name] = {
+    fs: { existsSync: (p) => Boolean(disk(p)), realpathSync: { native: disk } },
+    ServerClient: class {
+      async callTool(tool, args) {
+        seen.tools.push([tool, args]);
+        return { structuredContent: { command: "/bin/fake", args: [], env: {} } };
+      }
+      async dispose() {}
+    },
+    vscode: {
+      workspace: { workspaceFolders: folders.map((fsPath) => ({ uri: { fsPath } })) },
+      window: {
+        createOutputChannel: () => ({ appendLine() {}, dispose() {} }),
+        onDidCloseTerminal: () => ({ dispose() {} }),
+        registerWebviewViewProvider: (_id, provider) => ((seen.provider = provider), { dispose() {} }),
+        createTerminal: (options) => (seen.terminals.push(options), { show() {} }),
+        showErrorMessage: () => {},
+        showWarningMessage: async (...args) => (seen.warnings.push(args), seen.answer),
+      },
+      commands: {
+        registerCommand: () => ({ dispose() {} }),
+        executeCommand: async (_command, uri) => void seen.opened.push(uri.fsPath),
+      },
+      env: { openExternal: async () => {} },
+      Uri: { file: (fsPath) => ({ fsPath }), joinPath: (base) => base, parse: (value) => ({ value }) },
+      Position: class {},
+      Range: class {},
+      Disposable: class {
+        dispose() {}
+      },
+    },
+  };
+  const stub = (key) => ({ contents: `module.exports = globalThis.__stub.${name}.${key}`, loader: "js" });
+  const outfile = path.join(tmp, `${name}.cjs`);
+  await esbuild.build({
+    entryPoints: [path.join(root, "src", "extension", "extension.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile,
+    logLevel: "error",
+    plugins: [
+      {
+        name: "stubs",
+        setup(build) {
+          build.onResolve({ filter: /^vscode$/ }, () => ({ path: "vscode", namespace: "stub" }));
+          build.onResolve({ filter: /server-client$/ }, () => ({ path: "server", namespace: "stub" }));
+          if (windows) {
+            build.onResolve({ filter: /^node:(fs|path)$/ }, ({ path: id }) => ({ path: id, namespace: "stub" }));
+          }
+          build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path: id }) => {
+            if (id === "vscode") return stub("vscode");
+            if (id === "node:fs") return stub("fs");
+            if (id === "node:path") return { contents: `module.exports = require("path").win32`, loader: "js" };
+            return { contents: `exports.ServerClient = globalThis.__stub.${name}.ServerClient`, loader: "js" };
+          });
+        },
+      },
+    ],
+  });
+
+  require(outfile).activate({
+    globalStorageUri: { fsPath: tmp },
+    asAbsolutePath: (p) => p,
+    extensionUri: {},
+    subscriptions: [],
+  });
+  const replies = [];
+  let receive;
+  seen.provider.resolveWebviewView({
+    webview: {
+      cspSource: "stub:",
+      asWebviewUri: () => "stub:",
+      postMessage: (message) => replies.push(message),
+      onDidReceiveMessage: (handler) => ((receive = handler), { dispose() {} }),
+    },
+    onDidDispose() {},
+  });
+  return {
+    seen,
+    call: async (tool, args = {}) => {
+      await receive({ type: "callTool", id: 1, name: tool, args });
+      return replies.pop();
+    },
+    signIn: () => receive({ type: "signIn", provider: "claude", action: "login" }),
+    /** Returns the paths that were opened. */
+    open: async (file, cwd, answer) => {
+      seen.opened.length = seen.warnings.length = seen.disk.length = 0;
+      seen.answer = answer;
+      await receive({ type: "openFile", path: file, cwd });
+      return [...seen.opened];
+    },
+  };
+}
+
+async function testTools(ext) {
+  // Every tool named in the interface must still work, or the allow list broke a feature
+  const ui = fs.readFileSync(path.join(root, "src", "ui", "main.ts"), "utf8");
+  const used = new Set([...ui.matchAll(/"(app_\w+)"/g)].map((m) => m[1]));
+  used.delete("app_sign_in");
+  assert.ok(used.size > 10);
+  for (const tool of used) assert.equal((await ext.call(tool)).type, "toolResult", tool);
+  assert.equal((await ext.call("app_sign_in", { action: "check" })).type, "toolResult");
+
+  const before = ext.seen.tools.length;
+  for (const [tool, args] of [
+    ["app_sign_in", { action: "login" }],
+    ["app_sign_in", { action: "install" }],
+    ["app_sign_in", undefined],
+    ["open_claude_teamwork", {}],
+    ["constructor", {}],
+  ]) {
+    assert.equal((await ext.call(tool, args)).type, "toolError", tool);
+  }
+  assert.equal(ext.seen.tools.length, before, "a refused call must not reach the server");
+
+  await ext.signIn();
+  assert.deepEqual(ext.seen.tools.at(-1), ["app_sign_in", { provider: "claude", action: "login" }]);
+  assert.equal(ext.seen.terminals.length, 1);
+}
+
+async function testOpenFile(ext, project) {
+  const inside = path.join(project, "a.ts");
+  const outside = path.join(tmp, "outside.txt");
+  const sibling = path.join(tmp, "project-other", "b.ts");
+  for (const file of [inside, outside, sibling]) {
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "");
+  }
+
+  assert.deepEqual(await ext.open("a.ts:3:2"), [inside]);
+  assert.equal(ext.seen.warnings.length, 0, "a project file needs no question");
+  assert.deepEqual(await ext.open("b.ts", path.dirname(sibling)), [sibling]);
+  assert.equal(ext.seen.warnings.length, 0, "nor does a file of the panel's folder");
+
+  for (const file of [outside, "../outside.txt", sibling]) {
+    assert.deepEqual(await ext.open(file), [], file);
+    assert.equal(ext.seen.warnings[0][1].modal, true);
+  }
+  assert.deepEqual(await ext.open(outside, undefined, "Open"), [outside]);
+
+  if (process.platform !== "win32") {
+    fs.symlinkSync(outside, path.join(project, "link.txt"));
+    assert.deepEqual(await ext.open("link.txt"), []);
+    assert.equal(ext.seen.warnings[0][1].modal, true, "a link to the outside must ask");
+  }
+}
+
+async function testNetworkPaths() {
+  const local = await loadExtension("winLocal", { folders: ["C:\\work"], windows: true });
+  assert.deepEqual(await local.open("src\\a.ts:4"), ["C:\\work\\src\\a.ts"]);
+  for (const [file, cwd] of [
+    ["\\\\evil\\share\\a.ts"],
+    ["//evil/share/a.ts:3"],
+    ["\\/evil/share/a.ts"],
+    ["\\\\?\\UNC\\evil\\share\\a.ts"],
+    ["\\\\.\\pipe\\x"],
+    ["//?/C:/work/a.ts"],
+    ["a.ts", "\\\\evil\\share"],
+  ]) {
+    assert.deepEqual(await local.open(file, cwd, "Open"), [], file);
+    assert.deepEqual(local.seen.disk, [], `${file} must be refused before any file access`);
+  }
+
+  const network = await loadExtension("winNetwork", { folders: ["\\\\nas\\team\\app"], windows: true });
+  assert.deepEqual(await network.open("a.ts"), ["\\\\nas\\team\\app\\a.ts"]);
+  assert.deepEqual(await network.open("//nas/team/app/a.ts"), ["\\\\nas\\team\\app\\a.ts"]);
+  for (const file of ["\\\\evil\\share\\a.ts", "..\\other\\a.ts", "\\\\?\\UNC\\nas\\team\\app\\a.ts"]) {
+    assert.deepEqual(await network.open(file, undefined, "Open"), [], file);
+    assert.deepEqual(network.seen.disk, []);
+  }
+}
+
+async function testBridge() {
+  const outfile = path.join(tmp, "bridge.cjs");
+  await esbuild.build({
+    entryPoints: [path.join(root, "src", "ui", "bridge.ts")],
+    bundle: true,
+    platform: "node",
+    format: "cjs",
+    outfile,
+    logLevel: "error",
+  });
+  const { bridge } = require(outfile);
+  const uris = [];
+  bridge.connected = true;
+  bridge.app.request = async ({ params }) => (uris.push(params.uri), {});
+  const open = async (file, workspace) => {
+    uris.length = 0;
+    await bridge.openFileInSidePane(file, workspace);
+    return uris[0];
+  };
+  for (const file of [
+    "\\\\evil\\share\\a.ts",
+    "//evil/share/a.ts",
+    "file://evil/share/a.ts",
+    "file:////evil/share/a.ts",
+    "file:///%5Cevil/share/a.ts",
+    "file:///%zz",
+  ]) {
+    assert.equal(await open(file, "C:\\work"), undefined, file);
+  }
+  assert.equal(await open("\\\\nas\\app\\..\\x\\a.ts", "\\\\nas\\app"), undefined);
+  assert.equal(await open("\\\\nas\\app\\a.ts", "\\\\nas\\app"), "file://nas/app/a.ts");
+  assert.equal(await open("src/a.ts:3", "/work"), "file:///work/src/a.ts");
+  assert.equal(await open("file:///work/a.ts", "/work"), "file:///work/a.ts");
+}
+
+function testInstaller() {
+  const source = path.join(tmp, "source");
+  for (const file of ["dist/server.cjs", "dist/app.html", "assets/logo.svg", "skills/claude-teamwork/SKILL.md", "README.md"]) {
+    fs.mkdirSync(path.dirname(path.join(source, file)), { recursive: true });
+    fs.writeFileSync(path.join(source, file), "x");
+  }
+  for (const file of ["install.mjs", "plugin.json", "mcp_config.json"]) {
+    fs.copyFileSync(path.join(root, file), path.join(source, file));
+  }
+  const install = (target) =>
+    spawnSync(process.execPath, [path.join(source, "install.mjs"), "--target", target], { encoding: "utf8" }).status;
+
+  const mine = path.join(tmp, "my-app", "dist", "keep.txt");
+  fs.mkdirSync(path.dirname(mine), { recursive: true });
+  fs.writeFileSync(mine, "x");
+  assert.equal(install(path.join(tmp, "my-app")), 1);
+  assert.ok(fs.existsSync(mine), "another project's dist must survive");
+
+  assert.equal(install(source), 1);
+  assert.equal(install(path.join(source, "dist", "x")), 1);
+  assert.ok(fs.existsSync(path.join(source, "dist", "server.cjs")));
+
+  const target = path.join(tmp, "plugin");
+  assert.equal(install(target), 0);
+  fs.writeFileSync(path.join(target, "dist", "old.js"), "x");
+  assert.equal(install(target), 0, "an update must work");
+  assert.ok(!fs.existsSync(path.join(target, "dist", "old.js")));
+}
+
+try {
+  const project = path.join(tmp, "project");
+  fs.mkdirSync(project);
+  const ext = await loadExtension("local", { folders: [project] });
+  await testTools(ext);
+  await testOpenFile(ext, project);
+  await testNetworkPaths();
+  await testBridge();
+  testInstaller();
+  console.log("security-ui: all tests passed");
+} finally {
+  fs.rmSync(tmp, { recursive: true, force: true });
+}

@@ -182,6 +182,11 @@ class HostBridge {
     const cleaned = cleanFilePathDisplay(rawPath);
     if (!cleaned) return;
 
+    if (isForeignNetworkPath(cleaned, workspacePath)) {
+      this.toast(`Network paths are not opened from here: ${cleaned}`);
+      return;
+    }
+
     const uri = toFileUri(cleaned, workspacePath);
     if (!this.connected) {
       await copyTextSafe(cleaned);
@@ -331,6 +336,32 @@ export function cleanFilePathDisplay(rawPath: string): string {
   // Strip trailing :123 or :123:45 (preserving Windows drive letter C:\...)
   p = p.replace(/^(.{2,}?):\d+(?::\d+)?$/, "$1");
   return p.trim();
+}
+
+/**
+ * True for `\\server\share`, also as a `file:` link, unless it is inside a workspace on the
+ * network. On Windows, only opening such a path can leak the user's credentials.
+ */
+export function isForeignNetworkPath(cleaned: string, workspacePath = ""): boolean {
+  let target = cleaned;
+  if (/^file:/i.test(cleaned)) {
+    try {
+      target = decodeURIComponent(cleaned.slice("file:".length));
+    } catch {
+      return true;
+    }
+    // `file:///path` is local; a host name or more slashes is not
+    target = target.replace(/^\/\/(?=\/)/, "");
+  }
+  const slashes = (p: string) => p.trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  const file = slashes(target);
+  if (!file.startsWith("//")) return false;
+  const workspace = slashes(workspacePath);
+  return (
+    !/^\/\/[^/?.]/.test(workspace) ||
+    !file.startsWith(`${workspace}/`) ||
+    file.split("/").includes("..")
+  );
 }
 
 /**

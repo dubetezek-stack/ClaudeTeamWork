@@ -1306,13 +1306,16 @@ async function verifyStandaloneMcpAndE2E() {
 
   const { mockBinPath, logFile } = createMockClaudeBinary(tmpRoot);
 
+  // Claude Code exports this one; the sign-in check below expects the server to add only PATH
+  const { NoDefaultCurrentDirectoryInExePath: _inherited, ...baseEnv } = process.env;
+
   const client = new McpStdioClient(
     path.join(standaloneDist, "server.cjs"),
     ["--data-dir", tmpDataDir],
     {
       cwd: standaloneRoot,
       env: {
-        ...process.env,
+        ...baseEnv,
         CLAUDE_TEAMWORK_MOCK_BIN: mockBinPath,
         CLAUDE_CONFIG_DIR: tmpClaudeConfig,
       },
