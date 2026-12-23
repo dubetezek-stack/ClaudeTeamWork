@@ -1,4 +1,4 @@
-import type { FromHost, FromWebview, OpenTarget } from "../shared/webview-protocol";
+import type { FromHost, FromWebview, OpenTarget, SignInProvider } from "../shared/webview-protocol";
 
 interface VsCodeApi {
   postMessage(message: FromWebview): void;
@@ -12,6 +12,8 @@ export class VsCodeHost {
   public readonly view = document.documentElement.dataset.view === "list" ? "list" : "panel";
   public onOpen?: (target: OpenTarget) => void;
   public onChanged?: () => void;
+  /** The sign-in terminal was closed, which does not mean that the sign-in worked. */
+  public onSignInFinished?: (provider: SignInProvider) => void;
 
   private nextId = 1;
   private pending = new Map<
@@ -24,6 +26,7 @@ export class VsCodeHost {
       const message = ev.data;
       if (message?.type === "open") return this.onOpen?.(message.target);
       if (message?.type === "changed") return this.onChanged?.();
+      if (message?.type === "signInFinished") return this.onSignInFinished?.(message.provider);
       const call = this.pending.get(message?.id);
       if (!call) return;
       this.pending.delete(message.id);
@@ -51,6 +54,11 @@ export class VsCodeHost {
 
   public openPanel(target: OpenTarget): void {
     this.api.postMessage({ type: "openPanel", target });
+  }
+
+  /** Opens a terminal where the user signs in, or installs the CLI. */
+  public signIn(provider: SignInProvider, action: "login" | "install"): void {
+    this.api.postMessage({ type: "signIn", provider, action });
   }
 
   /** Tells the extension that `onOpen` can be called. */

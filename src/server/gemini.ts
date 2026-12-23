@@ -1,5 +1,5 @@
 /**
- * Gemini workers, through the official Antigravity CLI (`agy`) and its own sign-in.
+ * Gemini, in chats and as Teamwork workers, through the official Antigravity CLI (`agy`) and its own sign-in.
  * Nothing here reads Google credentials or calls Google directly.
  *
  * Checked with agy 1.6.2: `models` prints "id<TAB>label" lines and has no JSON output,
@@ -7,8 +7,8 @@
  */
 import os from "node:os";
 import path from "node:path";
-import { summarizeToolCall } from "./chat-runner";
 import { buildEnrichedEnv, getCandidateBinDirs, isFile, isWindows, runClaudeQuickCommand } from "./platform";
+import { describeToolCall } from "./tool-label";
 import type {
   AgentTurnOutput,
   GeminiInfo,
@@ -22,7 +22,8 @@ type JsonObject = Record<string, unknown>;
 
 const COMMAND_TIMEOUT_MS = 20_000;
 const CACHE_MS = 5 * 60_000;
-const SIGN_IN_HINT = "Run `agy login` in a terminal to sign in with your Google account.";
+const SIGN_IN_HINT =
+  "Click Sign in, or run `agy login` in a terminal, to use your Google account.";
 
 /** Claude's key is of no use to agy, so it does not get it. */
 export const AGY_ENV = { ANTHROPIC_API_KEY: undefined };
@@ -39,20 +40,20 @@ function count(value: unknown): number {
   return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : 0;
 }
 
-export function locateAgyBinary(): string | null {
+export function locateAgyBinary(platform: NodeJS.Platform = process.platform): string | null {
   const mock = process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN?.trim();
   if (mock) return isFile(path.resolve(mock)) ? path.resolve(mock) : null;
   // A test with a fake Claude must never reach the real Google account
   if (process.env.CLAUDE_TEAMWORK_MOCK_BIN?.trim()) return null;
 
   const env = buildEnrichedEnv();
-  const name = isWindows() ? "agy.exe" : "agy";
+  const names = isWindows(platform) ? ["agy.exe", "agy.cmd", "agy.bat"] : ["agy"];
   const dirs = [
     path.join(os.homedir(), ".gemini", "bin"),
     ...(env.PATH ?? "").split(path.delimiter).map((d) => d.trim()).filter(Boolean),
-    ...getCandidateBinDirs(),
+    ...getCandidateBinDirs(platform),
   ];
-  return dirs.map((dir) => path.join(dir, name)).find(isFile) ?? null;
+  return dirs.flatMap((dir) => names.map((name) => path.join(dir, name))).find(isFile) ?? null;
 }
 
 /** Reads `agy models`. The Claude models it also offers are left out. */
@@ -97,7 +98,7 @@ async function readGeminiInfo(binaryPath: string | null): Promise<GeminiInfo> {
   if (!binaryPath) {
     return {
       ...info,
-      error: `The Antigravity CLI (agy) was not found. Install it, then run \`agy login\` in a terminal.`,
+      error: `The Antigravity CLI (agy) was not found. Install it, then click Sign in or run \`agy login\` in a terminal.`,
     };
   }
   info.installed = true;
@@ -115,7 +116,7 @@ async function readGeminiInfo(binaryPath: string | null): Promise<GeminiInfo> {
   info.models = models.code === 0 ? parseGeminiModels(models.stdout) : [];
   info.quota = usage.code === 0 ? parseGeminiQuota(usage.stdout) : [];
   if (info.models.length === 0) {
-    info.error = `The Antigravity CLI (agy) listed no Gemini models. If this continues, run \`agy login\` in a terminal.`;
+    info.error = `The Antigravity CLI (agy) listed no Gemini models. If this continues, click Sign in or run \`agy login\` in a terminal.`;
   } else if (usage.code !== 0) {
     info.error = "The Antigravity CLI (agy) did not report the Gemini quota.";
   }
@@ -207,14 +208,16 @@ export function readGeminiUsage(raw: unknown): TokenUsage {
   };
 }
 
-/** Gives agy's parameter names the ones that summarizeToolCall knows. */
-function toolLabel(name: string, parameters: unknown): string {
+/** Gives agy's parameter names the ones that describeToolCall knows. */
+function describeAgyTool(name: string, parameters: unknown): { label: string; command?: string } {
   const params = asObject(parameters);
   const find = (pattern: RegExp) =>
     Object.entries(params).find(([key, value]) => pattern.test(key) && typeof value === "string")?.[1];
-  return summarizeToolCall(name, {
+  return describeToolCall(name, {
     command: find(/^command_?(line)?$/i),
     path: find(/(file|path|directory|pattern|query)$/i),
+    url: find(/^url$/i),
+    description: find(/^description$/i),
   });
 }
 
@@ -260,7 +263,8 @@ export class GeminiTurnReader {
       if (info.parameters === undefined) this.out.setActivity(tool);
       else if (!this.seenTools.has(step.step_index)) {
         this.seenTools.add(step.step_index);
-        this.out.addTool(toolLabel(tool, info.parameters));
+        const { label, command } = describeAgyTool(tool, info.parameters);
+        this.out.addTool(label, command);
       }
       return;
     }

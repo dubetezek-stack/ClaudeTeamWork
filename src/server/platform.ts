@@ -372,6 +372,48 @@ export function spawnClaudeProcess(
   return child;
 }
 
+/** What an editor terminal needs to run a command the user must see and answer. */
+export interface TerminalCommand {
+  command: string;
+  args: string[];
+}
+
+/**
+ * How a terminal starts a CLI on `platform`. Nothing is started here.
+ * `call` keeps cmd.exe from removing the quotes around a path with spaces.
+ */
+export function buildTerminalCommand(
+  binaryPath: string,
+  args: string[],
+  platform: NodeJS.Platform = process.platform
+): TerminalCommand {
+  if (/\.[mc]?js$/i.test(binaryPath)) {
+    // Not process.execPath: inside the editor that is Electron
+    return { command: "node", args: [binaryPath, ...args] };
+  }
+  if (isWindows(platform) && /\.(cmd|bat)$/i.test(binaryPath)) {
+    return {
+      command: process.env.ComSpec || "cmd.exe",
+      args: ["/d", "/c", "call", binaryPath, ...args],
+    };
+  }
+  return { command: binaryPath, args };
+}
+
+/** How a terminal runs the official Claude Code installer on `platform`. */
+export function buildInstallCommand(
+  platform: NodeJS.Platform = process.platform
+): TerminalCommand {
+  if (isWindows(platform)) {
+    return {
+      command: "powershell.exe",
+      args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", INSTALL_COMMANDS.windows],
+    };
+  }
+  const { mac, linux } = INSTALL_COMMANDS;
+  return { command: "/bin/bash", args: ["-c", platform === "darwin" ? mac : (linux ?? mac)] };
+}
+
 /**
  * Terminates an entire spawned Claude process tree across Windows (`taskkill /T /F`)
  * and POSIX (`SIGTERM` process group -> `SIGKILL` escalation).
@@ -509,49 +551,33 @@ function readJsonFileSafe(filePath: string): Record<string, unknown> | null {
   }
 }
 
-function checkLocalConfigAuth(configuredApiKey?: string): {
+const SIGNED_OUT_HINT =
+  "Click Sign in, or run `claude auth login` in a terminal, to use your Claude Pro/Max/Team account (or add an Anthropic API key in Settings).";
+
+export interface LocalAuth {
   authenticated: boolean;
   hint: string;
-} {
+  /** True for a key or provider. A saved profile may be left over from an expired sign-in. */
+  certain: boolean;
+}
+
+function checkLocalConfigAuth(configuredApiKey?: string): LocalAuth {
   if (configuredApiKey && configuredApiKey.trim()) {
     return {
       authenticated: true,
       hint: "Authenticated via plugin Anthropic API key",
+      certain: true,
     };
   }
   if (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim()) {
     return {
       authenticated: true,
       hint: "Authenticated via ANTHROPIC_API_KEY environment variable",
+      certain: true,
     };
   }
 
   const home = os.homedir();
-  const claudeJson = readJsonFileSafe(path.join(home, ".claude.json"));
-  if (claudeJson) {
-    if (
-      claudeJson.oauthAccount ||
-      claudeJson.primaryApiKey ||
-      claudeJson.claudeAiOauth ||
-      claudeJson.storedClaudeAiLogin === true
-    ) {
-      return {
-        authenticated: true,
-        hint: "Logged in via local Claude Code profile (~/.claude.json)",
-      };
-    }
-  }
-
-  const credentialsJson = readJsonFileSafe(
-    path.join(home, ".claude", ".credentials.json")
-  );
-  if (credentialsJson && Object.keys(credentialsJson).length > 0) {
-    return {
-      authenticated: true,
-      hint: "Authenticated via Claude Code credentials store",
-    };
-  }
-
   const settingsJson = readJsonFileSafe(path.join(home, ".claude", "settings.json"));
   if (settingsJson) {
     const envBlock =
@@ -568,14 +594,66 @@ function checkLocalConfigAuth(configuredApiKey?: string): {
       return {
         authenticated: true,
         hint: "Authenticated via ~/.claude/settings.json provider configuration",
+        certain: true,
       };
     }
   }
 
+  const claudeJson = readJsonFileSafe(path.join(home, ".claude.json"));
+  if (claudeJson) {
+    if (
+      claudeJson.oauthAccount ||
+      claudeJson.primaryApiKey ||
+      claudeJson.claudeAiOauth ||
+      claudeJson.storedClaudeAiLogin === true
+    ) {
+      return {
+        authenticated: true,
+        hint: "Logged in via local Claude Code profile (~/.claude.json)",
+        certain: false,
+      };
+    }
+  }
+
+  const credentialsJson = readJsonFileSafe(
+    path.join(home, ".claude", ".credentials.json")
+  );
+  if (credentialsJson && Object.keys(credentialsJson).length > 0) {
+    return {
+      authenticated: true,
+      hint: "Authenticated via Claude Code credentials store",
+      certain: false,
+    };
+  }
+
   return {
     authenticated: false,
-    hint: "Run `claude` in your terminal once to sign in with your Claude Pro/Max/Team account (or configure an optional Anthropic API key in Settings).",
+    hint: SIGNED_OUT_HINT,
+    certain: false,
   };
+}
+
+/**
+ * Decides with the output of `claude auth status`, which prints JSON (and exits with 1
+ * when signed out). Without a clear answer, what was found on this computer counts.
+ */
+export function resolveAuth(
+  local: LocalAuth,
+  statusOutput: string
+): { authenticated: boolean; hint: string } {
+  const fallback = { authenticated: local.authenticated, hint: local.hint };
+  if (local.certain) return fallback;
+  let status: Record<string, unknown> | null;
+  try {
+    status = JSON.parse(statusOutput) as Record<string, unknown> | null;
+  } catch {
+    return fallback;
+  }
+  if (status?.loggedIn === false) return { authenticated: false, hint: SIGNED_OUT_HINT };
+  if (status?.loggedIn !== true) return fallback;
+  const method = typeof status.authMethod === "string" ? status.authMethod : "Claude CLI";
+  const tier = typeof status.subscriptionType === "string" ? ` (${status.subscriptionType})` : "";
+  return { authenticated: true, hint: `Signed in via ${method}${tier}` };
 }
 
 let cachedCliDetection: {
@@ -620,8 +698,8 @@ export async function detectClaudeCli(
       version: null,
       authenticated: false,
       authHint: isWindows()
-        ? `Claude CLI not detected. Run \`${INSTALL_COMMANDS.windows}\` in PowerShell (or \`${INSTALL_COMMANDS.windowsNpm}\`), then run \`claude\` to sign in.`
-        : `Claude CLI not detected. Run \`${INSTALL_COMMANDS.mac}\` in Terminal, then run \`claude\` to sign in.`,
+        ? `Claude CLI not detected. Run \`${INSTALL_COMMANDS.windows}\` in PowerShell (or \`${INSTALL_COMMANDS.windowsNpm}\`), then click Sign in or run \`claude auth login\`.`
+        : `Claude CLI not detected. Run \`${INSTALL_COMMANDS.mac}\` in Terminal, then click Sign in or run \`claude auth login\`.`,
       platform: process.platform,
       installCommands: INSTALL_COMMANDS,
     };
@@ -649,38 +727,13 @@ export async function detectClaudeCli(
     authHint = "Connected via mock Claude CLI (CLAUDE_TEAMWORK_MOCK_BIN)";
   } else if (installed) {
     const localAuth = checkLocalConfigAuth(configuredApiKey);
-    if (localAuth.authenticated) {
-      authenticated = true;
-      authHint = localAuth.hint;
-    } else {
-      // Query `claude auth status` (supported in Claude Code 2.x, outputs JSON)
-      const authRes = await runClaudeQuickCommand(["auth", "status"], binaryPath, 3000);
-      const trimmed = authRes.stdout.trim();
-      if (trimmed.startsWith("{")) {
-        try {
-          const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-          if (parsed.loggedIn === true) {
-            authenticated = true;
-            const method =
-              typeof parsed.authMethod === "string" ? parsed.authMethod : "Claude CLI";
-            const tier =
-              typeof parsed.subscriptionType === "string"
-                ? ` (${parsed.subscriptionType})`
-                : "";
-            authHint = `Signed in via ${method}${tier}`;
-          } else {
-            authenticated = false;
-            authHint = localAuth.hint;
-          }
-        } catch {
-          authenticated = localAuth.authenticated;
-          authHint = localAuth.hint;
-        }
-      } else {
-        authenticated = localAuth.authenticated;
-        authHint = localAuth.hint;
-      }
-    }
+    const status = localAuth.certain
+      ? null
+      : await runClaudeQuickCommand(["auth", "status"], binaryPath, 3000);
+    ({ authenticated, hint: authHint } = resolveAuth(
+      localAuth,
+      status && !status.timedOut ? status.stdout : ""
+    ));
   } else {
     authHint = `Found binary at ${binaryPath}, but \`claude --version\` failed (${combinedOut || "exit " + verRes.code}).`;
   }

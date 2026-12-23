@@ -6,12 +6,13 @@ import path from "node:path";
 import readline from "node:readline";
 import {
   prepareAttachments,
-  summarizeToolCall,
+  writeAttachments,
   type AttachmentInput,
   type PreparedAttachment,
 } from "./chat-runner";
 import {
   chooseForTask,
+  contextArgs,
   harder,
   leanArgs,
   modeArgs,
@@ -37,12 +38,15 @@ import {
   spawnClaudeProcess,
 } from "./platform";
 import { extractNotes, SharedContext, type NewNote } from "./shared-context";
+import { describeToolCall } from "./tool-label";
 import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
   availableToolsForMode,
+  isGeminiModel,
   type AgentTurnOutput,
   type ChatAttachment,
+  type ContextWindow,
   type EffortSetting,
   type PermissionMode,
   type PlanLimits,
@@ -93,13 +97,6 @@ function filesSection(files: TeamRunRecord["files"]): string[] {
   return ["", FILES_HEADER, ...files.map((f) => `- ${f.path} (${f.name})`)];
 }
 
-/** A file name that cannot leave its folder, with the extension kept. */
-function safeFileName(name: string): string {
-  const base = path.posix.basename(name.replace(/\\/g, "/")).replace(/[^\p{L}\p{N}._-]/gu, "_");
-  const ext = path.posix.extname(base).slice(0, 12);
-  return `${base.slice(0, base.length - path.posix.extname(base).length).slice(0, 48)}${ext}`;
-}
-
 const TEAM_SIZE_RULES = [
   `You decide how many workers the team has, from 1 to ${MAX_TEAM_SIZE}:`,
   `- If the user says how many agents or workers to use, plan that many.`,
@@ -112,6 +109,10 @@ const ECONOMY_PLANNING_RULES = [
   `- Every worker has a fixed cost. Use one worker when the work is small or cannot really run in parallel.`,
   `- Rate each task's difficulty. It decides the model: "simple" for mechanical, fully specified edits; "normal" for ordinary coding; "hard" only for subtle logic, architecture or tricky bugs.`,
   `- Put what you learned into the instructions (paths, function names, decisions), so that workers do not explore the project again.`,
+];
+
+const ALL_GEMINI_PLANNING_RULES = [
+  `Every worker runs on Gemini, which does not see this conversation. Give each one clear, complete and self-contained instructions, with paths and decisions.`,
 ];
 
 const GEMINI_PLANNING_RULES = [
@@ -345,33 +346,40 @@ export interface TeamDefaults {
   leadModel: string;
   workerModel: string;
   verifierModel: string;
-  /** Lets the lead give tasks to Gemini workers; empty or absent means Claude only. */
+  /** Lets the lead give some tasks to this Gemini model. With a Gemini `workerModel`, all go there. */
   geminiWorkerModel?: string;
   parallelWorkers: number;
   permissionMode: PermissionMode;
   effort?: EffortSetting;
   economy?: boolean;
+  contextWindow?: ContextWindow;
   useNativeAgentTeams: boolean;
   anthropicApiKey?: string;
 }
 
 function resolveTeamSettings(input: Omit<StartTeamInput, "goal">, defaults: TeamDefaults) {
   const fallbackModel = defaults.defaultModel || "default";
+  // The lead and the verifier are always Claude
+  const claudeModel = isGeminiModel(fallbackModel) ? "default" : fallbackModel;
+  const claudeOnly = (id: string | undefined) => (id && !isGeminiModel(id) ? id : claudeModel);
+  const workerModel = input.workerModel?.trim() || defaults.workerModel;
   const economy = defaults.economy ?? false;
   const effort = defaults.effort ?? "default";
   return {
     run: {
       leadModel: economy
         ? PLANNER.model
-        : input.leadModel?.trim() || defaults.leadModel || fallbackModel,
-      workerModel: input.workerModel?.trim() || defaults.workerModel || fallbackModel,
+        : claudeOnly(input.leadModel?.trim() || defaults.leadModel),
+      // Economy mode replaces the default model, but not a Gemini chosen for the workers
+      workerModel: workerModel || (economy ? claudeModel : fallbackModel),
       verifierModel: economy
         ? VERIFIER.model
-        : input.verifierModel?.trim() || defaults.verifierModel || fallbackModel,
+        : claudeOnly(input.verifierModel?.trim() || defaults.verifierModel),
       parallelWorkers: input.parallelWorkers ?? defaults.parallelWorkers ?? 0,
       permissionMode: input.permissionMode || defaults.permissionMode || "edit",
       useNativeAgentTeams: input.useNativeAgentTeams ?? defaults.useNativeAgentTeams ?? false,
       economy,
+      contextWindow: defaults.contextWindow,
     },
     leadEffort: economy ? withEffort(PLANNER, effort).effort : effort,
     verifierEffort: economy ? withEffort(VERIFIER, effort).effort : effort,
@@ -486,14 +494,7 @@ export class TeamworkEngine {
   /** Writes the files where the agents can read them, outside the workspace. */
   private saveFiles(record: TeamRunRecord, prepared: PreparedAttachment[]) {
     if (prepared.length === 0) return [];
-    const dir = path.join(this.attachmentsDir, record.run.id);
-    fs.mkdirSync(dir, { recursive: true });
-    const saved = prepared.map(({ meta, bytes }) => {
-      const id = crypto.randomUUID().slice(0, 8);
-      const file = path.join(dir, `${id}-${safeFileName(meta.name)}`);
-      fs.writeFileSync(file, bytes);
-      return { name: meta.name, path: file };
-    });
+    const saved = writeAttachments(path.join(this.attachmentsDir, record.run.id), prepared);
     record.files = [...(record.files ?? []), ...saved];
     return saved;
   }
@@ -683,6 +684,8 @@ export class TeamworkEngine {
     const lead = record.members.find((m) => m.name === "lead")!;
     const verifier = record.members.find((m) => m.name === "verifier")!;
     state.orchestrating = true;
+    const allGemini = isGeminiModel(record.run.workerModel);
+    const geminiModel = allGemini ? record.run.workerModel : geminiWorkerModel;
 
     try {
       // ================= PHASE 1: @lead PLANNING =================
@@ -690,9 +693,9 @@ export class TeamworkEngine {
       const resumeLead = !(followUp && record.run.economy);
       let geminiReady = false;
       const leadPrompt = async () => {
-        if (geminiWorkerModel) {
+        if (geminiModel) {
           lead.currentActivity = "Checking the Antigravity CLI...";
-          geminiReady = await this.checkGemini(state, geminiWorkerModel);
+          geminiReady = await this.checkGemini(state, geminiModel);
         }
         return [
           `[TEAMWORK_ROLE: @lead]`,
@@ -706,7 +709,7 @@ export class TeamworkEngine {
           `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into non-overlapping parallel worker tasks.`,
           ...TEAM_SIZE_RULES,
           ...(record.run.economy ? ECONOMY_PLANNING_RULES : []),
-          ...(geminiReady ? GEMINI_PLANNING_RULES : []),
+          ...(!geminiReady ? [] : allGemini ? ALL_GEMINI_PLANNING_RULES : GEMINI_PLANNING_RULES),
           `CRITICAL RULE: Two workers must NEVER edit the same file. Assign non-overlapping ownedFiles to each worker.`,
           ``,
           `Output ONLY a valid JSON object matching this exact schema (no extra commentary needed):`,
@@ -718,7 +721,7 @@ export class TeamworkEngine {
           `      "taskTitle": "Short imperative task title",`,
           `      "ownedFiles": ["relative/path1.ts", "relative/path2.ts"],`,
           ...(record.run.economy ? [`      "difficulty": "simple | normal | hard",`] : []),
-          ...(geminiReady ? [`      "agent": "claude | gemini",`] : []),
+          ...(geminiReady && !allGemini ? [`      "agent": "claude | gemini",`] : []),
           `      "instructions": "Detailed self-contained instructions for what this worker owns, must implement, and must not touch."`,
           `    }`,
           `  ],`,
@@ -800,11 +803,11 @@ export class TeamworkEngine {
         return {
           name: spec.name,
           role: "worker",
-          ...(spec.agent === "gemini" && geminiWorkerModel
-            ? { provider: "gemini" as const, model: geminiWorkerModel }
+          ...(geminiReady && geminiModel && (allGemini || spec.agent === "gemini")
+            ? { provider: "gemini" as const, model: geminiModel }
             : record.run.economy
               ? { ...chooseForTask(spec.difficulty, lead.effort), difficulty: spec.difficulty }
-              : { model: record.run.workerModel, effort: lead.effort }),
+              : { model: allGemini ? "default" : record.run.workerModel, effort: lead.effort }),
           status: "waiting",
           taskTitle: spec.taskTitle,
           ownedFiles: spec.ownedFiles,
@@ -1363,6 +1366,7 @@ export class TeamworkEngine {
       args.push("--resume", member.claudeSessionId);
     }
     args.push(...modelArgs(member), ...modeArgs(permissionMode));
+    args.push(...contextArgs(record.run.contextWindow));
     if (record.run.economy) {
       args.push(...leanArgs(permissionMode ? availableToolsForMode(permissionMode) : allowedTools));
     }
@@ -1393,7 +1397,8 @@ export class TeamworkEngine {
             blk.input && typeof blk.input === "object"
               ? (blk.input as Record<string, unknown>)
               : {};
-          out.addTool(summarizeToolCall(name, input));
+          const { label, command } = describeToolCall(name, input);
+          out.addTool(label, command);
           return;
         }
         if (bType === "text" && typeof blk.text === "string" && blk.text) {
@@ -1522,10 +1527,11 @@ export class TeamworkEngine {
           textChunks.push(text);
           appendOutputLog(shown ? "\n" : `${text}\n`);
         },
-        addTool: (label) => {
+        addTool: (label, command) => {
           member.recentTools = [...member.recentTools.slice(-11), label];
           member.currentActivity = label;
-          appendOutputLog(`\n▶ [${label}]\n`);
+          // The interface reads this format to show each call as a row
+          appendOutputLog(`\n▶ [${label}]\n${command ? `  $ ${command}\n` : ""}`);
         },
         setActivity: (text) => {
           member.currentActivity = text;

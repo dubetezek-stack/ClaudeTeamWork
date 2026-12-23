@@ -1,3 +1,32 @@
+export function isGeminiModel(id: string | undefined): boolean {
+  return /^gemini-/i.test(id ?? "");
+}
+
+export interface GeminiModelGroup {
+  name: string;
+  variants: Array<{ id: string; name: string }>;
+}
+
+const VARIANT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+
+/** Puts "Gemini Neon (Low)", "Gemini Neon (High)"... under one name, from low to high. */
+export function groupGeminiModels(
+  models: ReadonlyArray<{ id: string; label: string }>
+): GeminiModelGroup[] {
+  const groups = new Map<string, GeminiModelGroup>();
+  for (const { id, label } of models) {
+    const [, name, variant] = /^(.+?)\s*\(([^()]+)\)$/.exec(label) ?? [null, label, "Use"];
+    const group = groups.get(name) ?? { name, variants: [] };
+    group.variants.push({ id, name: variant });
+    groups.set(name, group);
+  }
+  const rank = (name: string) => VARIANT_ORDER.indexOf(name.toLowerCase());
+  for (const group of groups.values()) {
+    group.variants.sort((a, b) => rank(a.name) - rank(b.name));
+  }
+  return [...groups.values()];
+}
+
 /** "claude-opus-5-6-20261221" -> "Opus 5.6". Empty when the ID says nothing, as "default" does. */
 export function shortModelName(id: string | undefined): string {
   const clean = (id ?? "").trim().replace(/\[[^\]]*\]$/, "");

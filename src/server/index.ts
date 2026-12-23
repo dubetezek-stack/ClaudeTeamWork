@@ -14,9 +14,12 @@ import {
 import { z } from "zod";
 import { ChatSessionManager } from "./chat-runner";
 import { listNativeSessions, loadNativeSession } from "./claude-history";
-import { getGeminiInfo } from "./gemini";
+import { getGeminiInfo, locateAgyBinary } from "./gemini";
 import { ModelDiscoveryEngine, resolveModelAlias } from "./models";
 import {
+  buildEnrichedEnv,
+  buildInstallCommand,
+  buildTerminalCommand,
   detectClaudeCli,
   invalidateCliCache,
   locateClaudeBinary,
@@ -27,9 +30,10 @@ import { MAX_PARALLEL_WORKERS, TeamworkEngine } from "./teamwork-engine";
 import { initPlanLimits, latestPlanLimits } from "./usage";
 import { VoiceInput } from "./voice";
 import { listWorkspaceFiles } from "./workspace-files";
-import { EFFORT_SETTINGS } from "./types";
+import { CONTEXT_WINDOWS, EFFORT_SETTINGS, isGeminiModel } from "./types";
 import type {
   AppStatePayload,
+  ContextWindow,
   EffortSetting,
   PermissionMode,
   PublicConfig,
@@ -171,6 +175,7 @@ class ConfigStore {
       geminiWorkerModel: "",
       permissionMode: "edit",
       effort: "default",
+      contextWindow: "auto",
       economy: false,
       parallelWorkers: 0,
       useNativeAgentTeams: false,
@@ -210,6 +215,8 @@ class ConfigStore {
           ? parsed.permissionMode
           : defaults.permissionMode,
         effort: EFFORT_SETTINGS.find((e) => e === parsed.effort) ?? defaults.effort,
+        contextWindow:
+          CONTEXT_WINDOWS.find((c) => c === parsed.contextWindow) ?? defaults.contextWindow,
         economy: parsed.economy === true,
         parallelWorkers:
           typeof parsed.parallelWorkers === "number"
@@ -261,6 +268,7 @@ class ConfigStore {
       geminiWorkerModel: config.geminiWorkerModel,
       permissionMode: config.permissionMode,
       effort: config.effort,
+      contextWindow: config.contextWindow,
       economy: config.economy,
       parallelWorkers: config.parallelWorkers,
       useNativeAgentTeams: config.useNativeAgentTeams,
@@ -281,6 +289,7 @@ class ConfigStore {
     geminiWorkerModel?: string;
     permissionMode?: PermissionMode;
     effort?: EffortSetting;
+    contextWindow?: ContextWindow;
     economy?: boolean;
     parallelWorkers?: number;
     useNativeAgentTeams?: boolean;
@@ -313,6 +322,7 @@ class ConfigStore {
       this.config.permissionMode = patch.permissionMode;
     }
     if (patch.effort) this.config.effort = patch.effort;
+    if (patch.contextWindow) this.config.contextWindow = patch.contextWindow;
     if (patch.economy !== undefined) this.config.economy = patch.economy;
     if (typeof patch.parallelWorkers === "number" && !Number.isNaN(patch.parallelWorkers)) {
       this.config.parallelWorkers = clampParallel(patch.parallelWorkers);
@@ -365,6 +375,7 @@ const SaveConfigInputSchema = z.object({
   verifierModel: z.string().optional(),
   geminiWorkerModel: z.string().optional(),
   effort: z.enum(EFFORT_SETTINGS).optional(),
+  contextWindow: z.enum(CONTEXT_WINDOWS).optional(),
   economy: z.boolean().optional(),
   permissionMode: PermissionModeSchema.optional(),
   parallelWorkers: z.number().min(0).max(MAX_PARALLEL_WORKERS).optional(),
@@ -403,6 +414,11 @@ const ATTACHMENTS_JSON_SCHEMA = {
 
 const GeminiInputSchema = z.object({
   refresh: z.boolean().optional(),
+});
+
+const SignInInputSchema = z.object({
+  provider: z.enum(["claude", "gemini"]),
+  action: z.enum(["login", "install", "check"]),
 });
 
 const VoiceInputSchema = z.object({
@@ -504,12 +520,14 @@ async function main(): Promise<void> {
     () => configStore.getRaw().anthropicApiKey
   );
 
-  const selectedModels = (cfg: StoredConfig): string[] => [
-    cfg.defaultModel,
-    cfg.leadModel,
-    cfg.workerModel,
-    cfg.verifierModel,
-  ];
+  const selectedModels = (cfg: StoredConfig): string[] => 
+    // The Claude list must not take in a Gemini model
+    [
+      cfg.defaultModel,
+      cfg.leadModel,
+      cfg.workerModel,
+      cfg.verifierModel,
+    ].filter((id) => !isGeminiModel(id));
 
   /**
    * The settings as they are used and shown: aliases become the newest concrete version.
@@ -552,6 +570,32 @@ async function main(): Promise<void> {
     }
     const cli = await detectClaudeCli(apiKey, true);
     return { cli, updated: cli.version !== before.version, output };
+  };
+
+  const signIn = async ({ provider, action }: z.infer<typeof SignInInputSchema>) => {
+    if (action === "check") {
+      if (provider === "gemini") return { ...(await getGeminiInfo(true)) };
+      invalidateCliCache();
+      return { cli: await detectClaudeCli(configStore.getRaw().anthropicApiKey, true) };
+    }
+    // The editor runs these in a terminal, where the user can see and answer them
+    const env = { PATH: buildEnrichedEnv().PATH ?? "" };
+    if (action === "install") {
+      if (provider === "gemini") {
+        throw new Error("Install the Antigravity CLI (agy) first, then sign in to Gemini.");
+      }
+      return { ...buildInstallCommand(), env };
+    }
+    if (provider === "gemini") {
+      const agy = locateAgyBinary();
+      if (!agy) {
+        throw new Error("The Antigravity CLI (agy) was not found. Install it first, then sign in.");
+      }
+      return { ...buildTerminalCommand(agy, ["login"]), env };
+    }
+    const claude = locateClaudeBinary();
+    if (!claude) throw new Error("Claude Code was not found. Install it first, then sign in.");
+    return { ...buildTerminalCommand(claude, ["auth", "login"]), env };
   };
 
   const workspaceOrDefault = (requested?: string): string =>
@@ -678,6 +722,7 @@ async function main(): Promise<void> {
               verifierModel: { type: "string" },
               geminiWorkerModel: { type: "string" },
               effort: { type: "string", enum: [...EFFORT_SETTINGS] },
+              contextWindow: { type: "string", enum: [...CONTEXT_WINDOWS] },
               economy: { type: "boolean" },
               permissionMode: { type: "string", enum: ["plan", "edit", "auto", "full"] },
               parallelWorkers: { type: "number" },
@@ -709,9 +754,23 @@ async function main(): Promise<void> {
           _meta: APP_ONLY_META,
         },
         {
+          name: "app_sign_in",
+          description:
+            "Give the terminal command that signs in to Claude or Gemini, or installs Claude Code, or check the sign-in again. Starts no sign-in itself.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              provider: { type: "string", enum: ["claude", "gemini"] },
+              action: { type: "string", enum: ["login", "install", "check"] },
+            },
+            required: ["provider", "action"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
           name: "app_chat_send",
           description:
-            "Send a prompt, optionally with images, PDFs or text files, to a single-agent Claude Code session (creating or resuming via --resume).",
+            "Send a prompt, optionally with images, PDFs or text files, to a single-agent session on Claude Code or, with a Gemini model, on the Antigravity CLI.",
           inputSchema: {
             type: "object",
             properties: {
@@ -982,6 +1041,10 @@ async function main(): Promise<void> {
           return formatAppToolResponse(await cliUpdate);
         }
 
+        case "app_sign_in": {
+          return formatAppToolResponse(await signIn(SignInInputSchema.parse(args)));
+        }
+
         case "app_chat_send": {
           const parsed = ChatSendInputSchema.parse(args);
           const { config: rawCfg, resolve } = effectiveConfig();
@@ -990,6 +1053,7 @@ async function main(): Promise<void> {
             model: rawCfg.defaultModel,
             permissionMode: rawCfg.permissionMode,
             effort: rawCfg.effort,
+            contextWindow: rawCfg.contextWindow,
             economy: rawCfg.economy,
             workspacePath: rawCfg.workspacePath,
             anthropicApiKey: rawCfg.anthropicApiKey,

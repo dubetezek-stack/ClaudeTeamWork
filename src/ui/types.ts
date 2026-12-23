@@ -47,10 +47,11 @@ export interface AppConfig {
   leadModel: string;
   workerModel: string;
   verifierModel: string;
-  /** Model of the optional Gemini workers; empty when they are off. */
+  /** Lets the lead give some tasks to this Gemini model; empty when it may not. */
   geminiWorkerModel: string;
   permissionMode: PermissionMode;
   effort: string;
+  contextWindow: string;
   economy: boolean;
   parallelWorkers: number;
   useNativeAgentTeams: boolean;
@@ -119,6 +120,8 @@ export interface ChatStreamItem {
   durationMs?: number;
   lastError?: string;
   attachments?: ChatItemAttachment[];
+  /** Set on what Gemini wrote; absent means Claude. */
+  provider?: "gemini";
 }
 
 export interface ChatPollResponse {
@@ -227,6 +230,7 @@ export interface SaveConfigPayload {
   geminiWorkerModel?: string;
   permissionMode?: PermissionMode;
   effort?: string;
+  contextWindow?: string;
   economy?: boolean;
   parallelWorkers?: number;
   useNativeAgentTeams?: boolean;
@@ -405,6 +409,7 @@ export function normalizeConfig(raw: unknown): AppConfig {
     geminiWorkerModel: asString(r.geminiWorkerModel, ""),
     permissionMode: normalizePermissionMode(r.permissionMode),
     effort: asString(r.effort, "default"),
+    contextWindow: asString(r.contextWindow, "auto"),
     economy: asBool(r.economy, false),
     parallelWorkers: asNumber(r.parallelWorkers, 0),
     useNativeAgentTeams: asBool(r.useNativeAgentTeams, false),
@@ -509,6 +514,7 @@ export function normalizeChatItem(raw: unknown, fallbackSeq: number): ChatStream
     usage: normalizeUsage(r.usage),
     lastError: typeof r.lastError === "string" ? r.lastError : undefined,
     attachments: normalizeAttachments(r.attachments),
+    provider: r.provider === "gemini" ? "gemini" : undefined,
   };
 }
 

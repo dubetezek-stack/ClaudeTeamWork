@@ -5,6 +5,7 @@
  * workspace, so scenarios run in parallel without using a Claude account.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -33,6 +34,7 @@ out({ type: "system", subtype: "init", model: "claude-test-" + (args[args.indexO
 setTimeout(() => {
   if (step.exit) { process.stderr.write(step.stderr || "boom"); process.exit(step.exit); }
   const text = step.text ?? (role === "verifier" ? "[verified] ok" : "[done] ok");
+  for (const input of step.tools || []) out({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input }] } });
   if (!step.subtype) out({ type: "assistant", message: { content: [{ type: "text", text }] } });
   if (step.limits) out({ type: "rate_limit_event", rate_limit_info: { unifiedWindows: step.limits } });
   out({ type: "result", subtype: step.subtype || "success", result: step.subtype ? undefined : text,
@@ -110,6 +112,8 @@ async function load(entry, copy = "") {
 const { TeamworkEngine, parallelLimit } = await load("teamwork-engine.ts");
 const { leanArgs } = await load("economy.ts");
 const gemini = await load("gemini.ts");
+const platform = await load("platform.ts");
+const { describeToolCall, summarizeToolCall } = await load("tool-label.ts");
 const { UsageMeter } = await load("usage.ts");
 const { ModelDiscoveryEngine, isModelNew, selectRelevantModels } = await load("models.ts");
 
@@ -402,6 +406,8 @@ const tests = {
       assert.equal(member.effort, undefined);
       assert.equal(member.summary, "[done] gemini ok");
       assert.deepEqual(member.recentTools, ["run_command: ls -a"]);
+      assert.ok(member.outputText.includes("\n▶ [run_command: ls -a]\n"));
+      assert.doesNotMatch(member.outputText, /^ {2}\$ /m);
       assert.equal(member.outputText.match(/gemini ok/g).length, 1);
       assert.deepEqual(member.usage, { input: 40, output: 15, cacheRead: 60, cacheWrite: 0 });
       assert.equal(r.member("w2").provider, undefined);
@@ -424,6 +430,41 @@ const tests = {
     ]);
     assert.match(calls[2].prompt, /one more thing/);
     assert.equal(r.member("w1").usage.output, 45);
+  },
+  async "with a Gemini model for the workers, all of them use it and the others stay on Claude"() {
+    const cases = {
+      default: { defaultModel: GEMINI },
+      role: { workerModel: GEMINI, defaultModel: "opus" },
+      economy: { workerModel: GEMINI, economy: true },
+      mixed: { workerModel: GEMINI, geminiWorkerModel: "gemini-4-carbon-low" },
+    };
+    for (const [name, options] of Object.entries(cases)) {
+      const r = start(`allgemini-${name}`, {}, { contextWindow: "200k", ...options });
+      assert.equal((await r.finish()).status, "done", name);
+      assert.match(r.calls("lead")[0].prompt, /Every worker runs on Gemini/);
+      assert.doesNotMatch(r.calls("lead")[0].prompt, /"agent"/);
+      for (const worker of ["w1", "w2"]) {
+        const [call] = r.calls(worker);
+        assert.deepEqual([call.cli, flag(call, "--model")], ["agy", GEMINI]);
+        assert.ok(!call.args.includes("--autocompact"));
+      }
+      for (const call of [...r.calls("lead"), ...r.calls("verifier")]) {
+        assert.ok(!call.cli);
+        assert.doesNotMatch(flag(call, "--model") ?? "", /gemini/);
+        assert.equal(flag(call, "--autocompact"), "200k");
+      }
+    }
+  },
+  async "economy mode does not send the workers to a Gemini default model"() {
+    const r = start("economy-gemini-default", {}, { defaultModel: GEMINI, economy: true });
+    assert.equal((await r.finish()).status, "done");
+    assert.ok(r.calls().every((c) => !c.cli));
+  },
+  async "workers go to Claude when the Gemini model chosen for all is not available"() {
+    const r = start("allgemini-gone", {}, { workerModel: "gemini-gone" });
+    assert.equal((await r.finish()).status, "done");
+    assert.ok(r.calls().every((c) => !c.cli && !c.args.includes("--model")));
+    assert.ok(r.poll().board.some((p) => /Claude only/.test(p.text)));
   },
   async "a Gemini worker can be stopped"() {
     const r = start("geministop", { lead: [{ text: MIXED }], w1: [{ delay: 20000 }] }, { geminiWorkerModel: GEMINI });
@@ -774,6 +815,140 @@ const tests = {
     await sleep(150);
     assert.equal(r.calls("verifier").length, 0);
     assert.equal(r.calls("w2").length, 1);
+  },
+  async "a tool label says what the call does"() {
+    const label = (input, name = "Bash") => summarizeToolCall(name, input);
+    assert.equal(label({ command: "npm test", description: "Run the tests" }), "Bash: Run the tests");
+    assert.equal(label({ command: "a \\\n  && b", description: "  " }), "Bash: a \\ && b");
+    assert.equal(label({ command: "x".repeat(500) }), `Bash: ${"x".repeat(120)}`);
+    assert.equal(label({ description: "Find it", prompt: "..." }, "Task"), "Task: Find it");
+    assert.equal(label({ query: "news" }, "WebSearch"), "WebSearch: news");
+    assert.equal(label({ url: "https://a.b", prompt: "x" }, "WebFetch"), "WebFetch: https://a.b");
+    assert.equal(label({ skill: "review" }, "Skill"), "Skill: review");
+    assert.equal(label({ file_path: "/a/b.ts", description: "x" }, "Read"), "Read: /a/b.ts");
+    assert.equal(label({ todos: [] }, "TodoWrite"), "TodoWrite");
+    assert.deepEqual(describeToolCall("Bash", { command: `a\n${"b".repeat(400)}`, description: "Do" }), {
+      label: "Bash: Do", command: `a ${"b".repeat(298)}`,
+    });
+    assert.equal(describeToolCall("Bash", { command: "ls" }).command, undefined);
+  },
+  async "the output log shows the command only below a description"() {
+    const tools = [{ command: "npm\ntest", description: "Run the tests" }, { command: "ls" }];
+    const r = start("toollog", { w1: [{ tools }] });
+    assert.equal((await r.finish()).status, "done");
+    const member = r.member("w1");
+    assert.deepEqual(member.recentTools, ["Bash: Run the tests", "Bash: ls"]);
+    assert.ok(
+      member.outputText.includes("\n▶ [Bash: Run the tests]\n  $ npm test\n\n▶ [Bash: ls]\n[done] ok"),
+      member.outputText
+    );
+  },
+  async "a described Gemini command is shown like a Claude one"() {
+    const calls = [];
+    const reader = new gemini.GeminiTurnReader({
+      addTool: (...call) => calls.push(call), setActivity() {}, setConversation() {},
+    });
+    const step = (step_index, parameters) =>
+      reader.onEvent({ event: "step_update", step_update: { step_index, tool_name: "t", tool_info: { parameters } } });
+    step(1, { CommandLine: "ls -a", Description: "List files" });
+    step(2, { Url: "https://a.b" });
+    assert.deepEqual(calls, [["t: List files", "ls -a"], ["t: https://a.b", undefined]]);
+  },
+  async "the sign-in and install commands fit each system"() {
+    const { buildTerminalCommand, buildInstallCommand, INSTALL_COMMANDS } = platform;
+    const args = ["auth", "login"];
+    const mac = "/Users/a b/.local/bin/claude";
+    assert.deepEqual(buildTerminalCommand(mac, args, "darwin"), { command: mac, args });
+    const exe = "C:\\Users\\a b\\claude.exe";
+    assert.deepEqual(buildTerminalCommand(exe, args, "win32"), { command: exe, args });
+    for (const cmd of ["C:\\Users\\a b\\claude.cmd", "C:\\x\\AGY.BAT"]) {
+      assert.deepEqual(buildTerminalCommand(cmd, args, "win32"), {
+        command: process.env.ComSpec || "cmd.exe", args: ["/d", "/c", "call", cmd, ...args],
+      });
+    }
+    for (const system of ["darwin", "win32"]) {
+      for (const js of ["cli.js", "cli.mjs", "cli.cjs"]) {
+        assert.deepEqual(buildTerminalCommand(js, args, system), { command: "node", args: [js, ...args] });
+      }
+    }
+    for (const system of ["darwin", "linux"]) {
+      assert.deepEqual(buildInstallCommand(system), { command: "/bin/bash", args: ["-c", INSTALL_COMMANDS.mac] });
+    }
+    assert.deepEqual(buildInstallCommand("win32"), {
+      command: "powershell.exe",
+      args: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", INSTALL_COMMANDS.windows],
+    });
+  },
+  async "a saved Claude profile counts only while the CLI does not say it is signed out"() {
+    const { resolveAuth } = platform;
+    const saved = { authenticated: true, hint: "profile", certain: false };
+    const none = { authenticated: false, hint: "none", certain: false };
+    const key = { authenticated: true, hint: "key", certain: true };
+    const signedOut = resolveAuth(saved, '{\n  "loggedIn": false\n}\n');
+    assert.equal(signedOut.authenticated, false);
+    assert.match(signedOut.hint, /Sign in.*claude auth login/);
+    assert.equal(resolveAuth(key, '{"loggedIn": false}').authenticated, true);
+    for (const unclear of ["", "unknown command", "null", "{}", '{"loggedIn": "no"}']) {
+      assert.deepEqual(resolveAuth(saved, unclear), { authenticated: true, hint: "profile" });
+      assert.equal(resolveAuth(none, unclear).authenticated, false);
+    }
+    assert.deepEqual(resolveAuth(none, '{"loggedIn": true, "authMethod": "claude.ai", "subscriptionType": "max"}'), {
+      authenticated: true, hint: "Signed in via claude.ai (max)",
+    });
+  },
+  async "agy is found under its Windows names, and never by a test with a fake Claude"() {
+    const home = path.join(tmp, "agy-home");
+    const bin = path.join(home, ".gemini", "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    const names = ["HOME", "USERPROFILE", "CLAUDE_TEAMWORK_MOCK_BIN", "CLAUDE_TEAMWORK_MOCK_AGY_BIN"];
+    const before = names.map((name) => [name, process.env[name]]);
+    // No await until the variables are back, as other tests run at the same time
+    try {
+      process.env.HOME = process.env.USERPROFILE = home;
+      delete process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN;
+      for (const name of ["agy.bat", "agy.cmd", "agy.exe"]) {
+        fs.writeFileSync(path.join(bin, name), "");
+        process.env.CLAUDE_TEAMWORK_MOCK_BIN = mockCli;
+        assert.equal(gemini.locateAgyBinary("win32"), null);
+        delete process.env.CLAUDE_TEAMWORK_MOCK_BIN;
+        assert.equal(gemini.locateAgyBinary("win32"), path.join(bin, name));
+      }
+    } finally {
+      for (const [name, value] of before) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+    }
+  },
+  async "the Mac installer picks Antigravity first, and VS Code when asked or alone"() {
+    if (process.platform === "win32") return;
+    const dir = path.join(tmp, "installer");
+    const apps = path.join(dir, "Applications");
+    fs.mkdirSync(apps, { recursive: true });
+    fs.writeFileSync(path.join(dir, "claude-teamwork.vsix"), "");
+    // A copy that looks for editors in the temp folder only
+    const script = fs.readFileSync(path.join(root, "install-extension.command"), "utf8");
+    assert.ok(script.includes('"/Applications"'));
+    fs.writeFileSync(path.join(dir, "install.sh"), script.replace('"/Applications"', JSON.stringify(apps)));
+    const addEditor = (app, cli) => {
+      const bin = path.join(apps, `${app}.app`, "Contents", "Resources", "app", "bin");
+      fs.mkdirSync(bin, { recursive: true });
+      fs.writeFileSync(path.join(bin, cli), "#!/bin/sh\necho local.claude-teamwork\n", { mode: 0o755 });
+    };
+    const run = (...args) => {
+      const res = spawnSync("/bin/bash", [path.join(dir, "install.sh"), ...args], {
+        encoding: "utf8", env: { ...process.env, HOME: dir + "/none" }, stdio: ["ignore", "pipe", "pipe"],
+      });
+      return `${res.status} ${res.stdout}`;
+    };
+    assert.match(run(), /^1 [^]*NOT INSTALLED: neither/);
+    addEditor("Visual Studio Code", "code");
+    assert.match(run(), /^0 [^]*INSTALLED\. In Visual Studio Code/);
+    addEditor("Antigravity IDE", "antigravity-ide");
+    assert.match(run(), /^0 [^]*INSTALLED\. In Antigravity IDE/);
+    assert.doesNotMatch(run(), /Visual Studio Code/);
+    assert.match(run("--vscode"), /^0 [^]*INSTALLED\. In Visual Studio Code/);
+    assert.match(run("--other"), /^1 [^]*unknown option/);
   },
   async "the model list keeps recent versions, once each"() {
     const ids = [

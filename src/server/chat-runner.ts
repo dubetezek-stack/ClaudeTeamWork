@@ -4,7 +4,8 @@ import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
 import type { NativeSessionData } from "./claude-history";
-import { chooseForChat, leanArgs, modeArgs, modelArgs } from "./economy";
+import { chooseForChat, contextArgs, leanArgs, modeArgs, modelArgs } from "./economy";
+import { AGY_ENV, geminiArgs, GeminiTurnReader, locateAgyBinary } from "./gemini";
 import {
   INSTALL_COMMANDS,
   isWindows,
@@ -13,17 +14,22 @@ import {
   resolveValidWorkingDirectory,
   spawnClaudeProcess,
 } from "./platform";
+import { summarizeToolCall } from "./tool-label";
 import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
   availableToolsForMode,
+  isGeminiModel,
+  type AgentTurnOutput,
   type ChatAttachment,
   type ChatItem,
   type ChatSessionRecord,
   type ChatSessionSummary,
+  type ContextWindow,
   type EffortSetting,
   type PermissionMode,
   type PlanLimits,
+  type TokenUsage,
 } from "./types";
 
 /**
@@ -208,21 +214,6 @@ export function extractToolResultOutput(content: unknown): string {
   return content === undefined || content === null ? "" : String(content);
 }
 
-export function summarizeToolCall(
-  toolName: string,
-  toolInput: Record<string, unknown>
-): string {
-  const file =
-    toolInput.file_path ?? toolInput.filePath ?? toolInput.path ?? toolInput.pattern;
-  if (typeof toolInput.command === "string") {
-    return `${toolName}: ${toolInput.command.slice(0, 120)}`;
-  }
-  if (typeof file === "string") {
-    return `${toolName}: ${file}`;
-  }
-  return toolName;
-}
-
 export function toSessionSummary(rec: ChatSessionRecord): ChatSessionSummary {
   return {
     id: rec.id,
@@ -378,7 +369,42 @@ export function prepareAttachments(inputs: AttachmentInput[]): PreparedAttachmen
   });
 }
 
+/** A file name that cannot leave its folder, with the extension kept. */
+function safeFileName(name: string): string {
+  const base = path.posix.basename(name.replace(/\\/g, "/")).replace(/[^\p{L}\p{N}._-]/gu, "_");
+  const ext = path.posix.extname(base).slice(0, 12);
+  return `${base.slice(0, base.length - path.posix.extname(base).length).slice(0, 48)}${ext}`;
+}
+
+/** Writes attachments as files, for the agents that read them from the disk. */
+export function writeAttachments(dir: string, prepared: PreparedAttachment[]) {
+  fs.mkdirSync(dir, { recursive: true });
+  return prepared.map(({ meta, bytes }) => {
+    const file = path.join(dir, `${crypto.randomUUID().slice(0, 8)}-${safeFileName(meta.name)}`);
+    fs.writeFileSync(file, bytes);
+    return { name: meta.name, path: file };
+  });
+}
+
+/** Also has to fit in the command line, which is short on Windows. */
+const MAX_HANDOFF_CHARS = 16_000;
+
+/** What was said since item `seen`, for a CLI that joins a chat the other one was answering. */
+function handoffText(items: ChatItem[], seen: number): string {
+  const said = items
+    .filter((i) => i.seq > seen && i.kind === "text" && i.text)
+    .map((i) => `${i.role === "user" ? "User" : "Assistant"}: ${i.text}`)
+    .join("\n\n");
+  if (!said) return "";
+  return [
+    "Earlier messages of this conversation, answered by another assistant (for context only):",
+    said.length > MAX_HANDOFF_CHARS ? `[...]${said.slice(-MAX_HANDOFF_CHARS)}` : said,
+    "New message from the user:\n",
+  ].join("\n\n");
+}
+
 export class ChatSessionManager {
+  private readonly attachmentsDir: string;
   private readonly sessionsFilePath: string;
   private sessions = new Map<string, ChatSessionRecord>();
   private activeProcs = new Map<string, ChildProcess>();
@@ -386,7 +412,26 @@ export class ChatSessionManager {
   constructor(dataDir: string) {
     fs.mkdirSync(dataDir, { recursive: true });
     this.sessionsFilePath = path.join(dataDir, "sessions.json");
+    this.attachmentsDir = path.resolve(dataDir, "chat-attachments");
     this.loadSessions();
+    this.removeOldAttachments();
+  }
+
+  private attachmentsDirOf(sessionId: string): string {
+    return path.join(this.attachmentsDir, sessionId.replace(/[^\w-]/g, "_"));
+  }
+
+  /** Deletes the files of chats that are no longer saved. */
+  private removeOldAttachments(): void {
+    try {
+      const kept = new Set([...this.sessions.keys()].map((id) => this.attachmentsDirOf(id)));
+      for (const name of fs.readdirSync(this.attachmentsDir)) {
+        const dir = path.join(this.attachmentsDir, name);
+        if (!kept.has(dir)) fs.rmSync(dir, { recursive: true, force: true });
+      }
+    } catch {
+      // nothing was attached yet, or a folder is in use
+    }
   }
 
   private loadSessions(): void {
@@ -458,6 +503,7 @@ export class ChatSessionManager {
       model: string;
       permissionMode: PermissionMode;
       effort?: EffortSetting;
+      contextWindow?: ContextWindow;
       economy?: boolean;
       workspacePath: string;
       anthropicApiKey?: string;
@@ -484,6 +530,7 @@ export class ChatSessionManager {
           model: input.model?.trim() || session?.model || defaults.model || "default",
           effort: defaults.effort ?? "default",
         };
+    const provider = isGeminiModel(model) ? "gemini" : "claude";
     // `--resume` only finds a conversation from the folder it was started in, which
     // for an imported one may differ from the workspace open in the panel.
     const importedCwd =
@@ -516,6 +563,8 @@ export class ChatSessionManager {
       };
       this.sessions.set(id, session);
     } else {
+      const previous = isGeminiModel(session.model) ? "gemini" : "claude";
+      if (previous !== provider) session.seen ??= { [previous]: this.nextItemSeq(session) - 1 };
       session.model = model;
       session.permissionMode = permissionMode;
       session.workspacePath = workspacePath;
@@ -527,12 +576,23 @@ export class ChatSessionManager {
     session.liveText = undefined;
     session.liveThinking = undefined;
 
+    // A command must stay at the start of the message, so it goes without the context
+    const handoff =
+      session.seen && !prompt.startsWith("/")
+        ? handoffText(session.items, session.seen[provider] ?? 0)
+        : "";
+
     this.appendItem(session, {
       role: "user",
       kind: "text",
       text: prompt,
       ...(attachments.length > 0 ? { attachments: attachments.map((a) => a.meta) } : {}),
     });
+
+    if (provider === "gemini") {
+      this.startGeminiTurn(session, handoff + prompt, attachments);
+      return { sessionId: session.id, status: session.status };
+    }
 
     const binaryPath = locateClaudeBinary();
     if (!binaryPath) {
@@ -554,12 +614,171 @@ export class ChatSessionManager {
     this.saveSessions();
     this.spawnTurn(
       session,
-      prompt,
+      handoff + prompt,
       attachments.map((a) => a.block),
       binaryPath,
-      { effort, economy, configuredApiKey: defaults.anthropicApiKey }
+      {
+        effort,
+        economy,
+        contextWindow: defaults.contextWindow,
+        configuredApiKey: defaults.anthropicApiKey,
+      }
     );
     return { sessionId: session.id, status: session.status };
+  }
+
+  /** The CLI that just answered knows the whole chat, unless a command left the context out. */
+  private markSeen(session: ChatSessionRecord, provider: "claude" | "gemini", prompt: string): void {
+    if (session.seen && !prompt.startsWith("/")) {
+      session.seen[provider] = this.nextItemSeq(session) - 1;
+    }
+  }
+
+  /** Runs one message on the Antigravity CLI, which keeps its own conversation. */
+  private startGeminiTurn(
+    session: ChatSessionRecord,
+    prompt: string,
+    attachments: PreparedAttachment[]
+  ): void {
+    const fail = (text: string) => {
+      session.status = "error";
+      session.lastError = text;
+      this.appendItem(session, {
+        role: "system",
+        kind: "error",
+        text,
+        isError: true,
+        provider: "gemini",
+      });
+      this.saveSessions();
+    };
+
+    const binaryPath = locateAgyBinary();
+    if (!binaryPath) {
+      fail(
+        "The Antigravity CLI (agy) was not found. Install it, run `agy login` in a terminal, or choose a Claude model."
+      );
+      return;
+    }
+
+    const startedAt = Date.now();
+    const usageBefore = session.usage;
+    let usage: TokenUsage | undefined;
+    let shown = "";
+    let stopReason = "";
+    let child: ChildProcess;
+    const isCurrent = () => this.activeProcs.get(session.id) === child;
+
+    const addText = (text: string) => {
+      if (!text.trim()) return;
+      shown += text;
+      this.appendItem(session, { role: "assistant", kind: "text", text, provider: "gemini" });
+    };
+    /** Turns the text streamed so far into a message, so it stays above the next tool. */
+    const flush = () => {
+      const text = session.liveText ?? "";
+      session.liveText = undefined;
+      addText(text);
+    };
+    const out: AgentTurnOutput = {
+      live: "",
+      log: (text) => {
+        session.liveText = (session.liveText ?? "") + text;
+      },
+      addText: (answer) => {
+        flush();
+        if (!shown.includes(answer)) addText(answer);
+      },
+      addTool: (label, command) => {
+        flush();
+        const toolName = label.split(":")[0];
+        this.appendItem(session, {
+          role: "assistant",
+          kind: "tool_use",
+          toolName,
+          toolInput: command
+            ? { command, description: label.slice(toolName.length + 2) }
+            : undefined,
+          text: label,
+          provider: "gemini",
+        });
+      },
+      setActivity: () => {},
+      setConversation: (id) => {
+        session.geminiConversationId = id;
+      },
+      setModel: () => {},
+      setUsage: (spent) => {
+        usage = spent;
+        session.usage = addUsage(usageBefore, spent);
+      },
+    };
+    const reader = new GeminiTurnReader(out);
+
+    try {
+      const dir = this.attachmentsDirOf(session.id);
+      const files = attachments.length > 0 ? writeAttachments(dir, attachments) : [];
+      const fullPrompt = [
+        prompt || "See the attached files.",
+        ...(files.length > 0
+          ? ["\nFiles the user attached (open them to answer):", ...files.map((f) => `- ${f.path} (${f.name})`)]
+          : []),
+      ].join("\n");
+      child = spawnClaudeProcess(
+        geminiArgs({
+          prompt: fullPrompt,
+          model: session.model,
+          mode: session.permissionMode,
+          conversationId: session.geminiConversationId,
+          addDir: fs.existsSync(dir) ? dir : undefined,
+        }),
+        { cwd: session.workspacePath, env: AGY_ENV, binaryPath }
+      );
+    } catch (err) {
+      fail(err instanceof Error ? err.message : String(err));
+      return;
+    }
+    this.activeProcs.set(session.id, child);
+    this.saveSessions();
+
+    if (child.stdout) {
+      readline.createInterface({ input: child.stdout, crlfDelay: Infinity }).on("line", (line) => {
+        if (!isCurrent() || !line.trim().startsWith("{")) return;
+        let evt: Record<string, unknown>;
+        try {
+          evt = JSON.parse(line) as Record<string, unknown>;
+        } catch {
+          return;
+        }
+        reader.onEvent(evt);
+      });
+    }
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      if (reader.onStderr(chunk.toString())) killProcessTree(child);
+    });
+    child.once("error", (err) => {
+      stopReason = `Failed to execute the Antigravity CLI: ${err.message}`;
+      finish(null);
+    });
+    child.once("close", (code) => finish(code));
+
+    const finish = (code: number | null) => {
+      if (!isCurrent()) return;
+      this.activeProcs.delete(session.id);
+      flush();
+      const problem = stopReason || reader.failure(code);
+      if (!problem) session.status = "idle";
+      this.appendItem(session, {
+        role: "system",
+        kind: "meta",
+        durationMs: Date.now() - startedAt,
+        usage,
+        provider: "gemini",
+      });
+      if (problem) return fail(problem);
+      this.markSeen(session, "gemini", prompt);
+      this.saveSessions();
+    };
   }
 
   private spawnTurn(
@@ -567,8 +786,9 @@ export class ChatSessionManager {
     prompt: string,
     attachmentBlocks: ContentBlock[],
     binaryPath: string,
-    { effort, economy, configuredApiKey }: {
+    { effort, economy, contextWindow, configuredApiKey }: {
       effort: EffortSetting;
+      contextWindow?: ContextWindow;
       economy: boolean;
       configuredApiKey?: string;
     }
@@ -596,6 +816,7 @@ export class ChatSessionManager {
     }
     const mode = session.permissionMode;
     args.push(...modelArgs({ model: session.model, effort }), ...modeArgs(mode));
+    args.push(...contextArgs(contextWindow));
     args.push("--allowedTools", allowedToolsForMode(mode));
     // A message starting with "/" may call a skill, which the lean setup turns off.
     if (economy && !prompt.startsWith("/")) args.push(...leanArgs(availableToolsForMode(mode)));
@@ -984,6 +1205,7 @@ export class ChatSessionManager {
         session.status = "error";
       } else {
         session.status = "idle";
+        this.markSeen(session, "claude", prompt);
         if (!emittedResultEvent) {
           const durationMs = Date.now() - turnStartedAt;
           this.appendItem(session, {
@@ -1039,7 +1261,8 @@ export class ChatSessionManager {
       id: `chat_${crypto.randomUUID().replace(/-/g, "").slice(0, 10)}`,
       title,
       claudeSessionId: data.claudeSessionId,
-      model: defaults.model || "default",
+      // It was a Claude conversation so far, whatever answers next
+      model: isGeminiModel(defaults.model) ? "default" : defaults.model || "default",
       permissionMode: defaults.permissionMode,
       workspacePath: data.cwd,
       status: "idle",
@@ -1128,6 +1351,7 @@ export class ChatSessionManager {
     }
     const existed = this.sessions.delete(sessionId);
     if (existed) {
+      fs.rmSync(this.attachmentsDirOf(sessionId), { recursive: true, force: true });
       this.saveSessions();
     }
     return {

@@ -55,6 +55,31 @@ fs.renameSync(file + ".part", file);
 );
 process.env.CLAUDE_TEAMWORK_MOCK_BIN = mockCli;
 process.env.CLAUDE_CONFIG_DIR = configDir;
+
+const mockAgy = path.join(tmp, "mock-agy.cjs");
+fs.writeFileSync(
+  mockAgy,
+  `const fs = require("node:fs");
+const path = require("node:path");
+const args = process.argv.slice(2);
+const startedAt = Date.now();
+const value = (name) => args.includes(name) ? args[args.indexOf(name) + 1] : null;
+const prompt = value("-p");
+const conversation_id = value("--conversation") || "g-" + process.pid;
+const out = (event, body) => fs.writeSync(1, JSON.stringify({ event, [event]: body }) + "\\n");
+const file = path.join(${JSON.stringify(callsDir)}, startedAt + "-" + process.pid + ".json");
+fs.writeFileSync(file + ".part", JSON.stringify({ cli: "agy", startedAt, args, prompt, resume: value("--conversation"), key: "ANTHROPIC_API_KEY" in process.env, cwd: fs.realpathSync(process.cwd()) }));
+fs.renameSync(file + ".part", file);
+out("init", { conversation_id, model: value("--model") });
+if (/fail/.test(prompt.split("\\n").pop())) { process.stderr.write("Error: quota exceeded\\n"); process.exit(3); }
+const say = (step_index, text_delta) => out("step_update", { step_index, step_type: "agent_response", text_delta });
+say(1, "Let me look.");
+out("step_update", { step_index: 2, tool_name: "run_command", tool_info: { name: "run_command", parameters: { CommandLine: "ls" } } });
+say(3, "gemini "); say(3, "answer");
+out("result", { status: "SUCCESS", response: "gemini answer", usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 } });
+`
+);
+process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN = mockAgy;
 // The user's global ignore rules must not change the result of the file search.
 process.env.GIT_CONFIG_GLOBAL = os.devNull;
 process.env.GIT_CONFIG_NOSYSTEM = "1";
@@ -555,6 +580,87 @@ const tests = {
     assert.equal(args[args.indexOf("--effort") + 1], "xhigh");
     assert.equal(args[args.indexOf("--model") + 1], "haiku");
     assert.ok(!args.includes("--tools"));
+  },
+  async "the context window reaches the CLI, and automatic adds nothing"() {
+    for (const [contextWindow, expected] of [["400k", "400k"], ["auto", undefined], [undefined, undefined]]) {
+      const c = chat(`context-${contextWindow}`, { contextWindow });
+      await c.finish(c.send({ prompt: "hi" }));
+      const { args } = c.calls()[0];
+      assert.equal(args.includes("--autocompact") ? args[args.indexOf("--autocompact") + 1] : undefined, expected);
+    }
+  },
+  async "a Gemini model answers through agy and keeps its conversation"() {
+    const c = chat("gemini", { anthropicApiKey: "secret", contextWindow: "400k", effort: "high" });
+    const model = "gemini-4-neon-high";
+    const id = c.send({ prompt: "one", model, permissionMode: "plan" });
+    const { session, items } = await c.finish(id);
+    assert.equal(session.status, "idle");
+    assert.equal(session.claudeSessionId, null);
+    assert.deepEqual(session.usage, { input: 10, output: 5, cacheRead: 0, cacheWrite: 0 });
+    assert.deepEqual(
+      items.map((i) => [i.kind, i.text, i.provider]),
+      [
+        ["text", "one", undefined],
+        ["text", "Let me look.", "gemini"],
+        ["tool_use", "run_command: ls", "gemini"],
+        ["text", "gemini answer", "gemini"],
+        ["meta", undefined, "gemini"],
+      ]
+    );
+    await c.finish(c.send({ prompt: "two", model, permissionMode: "edit", sessionId: id }));
+    const [first, second] = c.calls();
+    assert.equal(first.cli, "agy");
+    assert.equal(first.key, false);
+    assert.deepEqual(first.args, ["-p", "one", "--output-format", "stream-json", "--model", model, "--mode", "plan"]);
+    assert.match(second.resume, /^g-/);
+    assert.equal(second.prompt, "two");
+  },
+  async "changing between Claude and Gemini hands over only what the other missed"() {
+    const c = chat("handoff");
+    const gemini = { model: "gemini-4-neon-high" };
+    const claude = { model: "sonnet" };
+    const id = c.send({ prompt: "alpha", ...claude });
+    await c.finish(id);
+    for (const [prompt, who] of [["beta", gemini], ["gamma", gemini], ["delta", claude], ["/skill", gemini], ["omega", gemini]]) {
+      await c.finish(c.send({ prompt, ...who, sessionId: id }));
+    }
+    const [alpha, beta, gamma, delta, skill, omega] = c.calls();
+    assert.deepEqual([alpha, beta, gamma, delta, skill, omega].map((x) => x.cli ?? "claude"), [
+      "claude", "agy", "agy", "claude", "agy", "agy",
+    ]);
+    assert.match(beta.prompt, /User: alpha[^]*Assistant: answer to: alpha[^]*New message from the user:\s+beta$/);
+    assert.equal(gamma.prompt, "gamma");
+    assert.equal(delta.resume, c.manager.pollSession(id).session.claudeSessionId);
+    assert.match(delta.prompt, /User: beta[^]*gemini answer[^]*User: gamma[^]*delta$/);
+    assert.doesNotMatch(delta.prompt, /alpha/);
+    assert.equal(skill.prompt, "/skill");
+    assert.match(omega.prompt, /User: delta[^]*omega$/);
+    // What the user sees is only what they wrote
+    assert.equal(c.manager.pollSession(id).items.find((i) => i.text?.includes("beta")).text, "beta");
+  },
+  async "a failed Gemini turn says why, and the next one still gets the context"() {
+    const c = chat("gemini-fail");
+    const id = c.send({ prompt: "alpha" });
+    await c.finish(id);
+    const model = "gemini-4-neon-high";
+    const { session, items } = await c.finish(c.send({ prompt: "fail", model, sessionId: id }));
+    assert.equal(session.status, "error");
+    assert.match(session.lastError, /quota exceeded/);
+    assert.equal(items.filter((i) => i.kind === "error").length, 1);
+    await c.finish(c.send({ prompt: "again", model, sessionId: id }));
+    assert.match(c.calls()[2].prompt, /User: alpha/);
+  },
+  async "files for Gemini are saved for it to read, and removed with the chat"() {
+    const c = chat("gemini-files");
+    const id = c.send({ prompt: "", model: "gemini-4-neon-high", attachments: [attachment("../notes.txt", "text/plain", "x")] });
+    await c.finish(id);
+    const [{ args, prompt }] = c.calls();
+    const dir = args[args.indexOf("--add-dir") + 1];
+    const [file] = fs.readdirSync(dir);
+    assert.ok(prompt.includes(path.join(dir, file)));
+    assert.equal(fs.readFileSync(path.join(dir, file), "utf8"), "x");
+    c.manager.deleteSession(id);
+    assert.ok(!fs.existsSync(dir));
   },
   async "a stopped turn stays stopped"() {
     const c = chat("stopped");

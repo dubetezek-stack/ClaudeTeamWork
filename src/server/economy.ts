@@ -2,7 +2,7 @@
  * Economy mode: a strong model plans, cheaper ones execute, and agents start
  * without the tools they are not allowed to use anyway.
  */
-import type { EffortSetting, PermissionMode, TaskDifficulty } from "./types";
+import type { ContextWindow, EffortSetting, PermissionMode, TaskDifficulty } from "./types";
 
 export interface ModelChoice {
   model: string;
@@ -50,6 +50,11 @@ export function leanArgs(tools: string): string[] {
 /** Auto mode lets the CLI decide which commands are safe; the others are set by the tools. */
 export function modeArgs(mode: PermissionMode | undefined): string[] {
   return mode === "auto" ? ["--permission-mode", "auto"] : [];
+}
+
+/** Left out on `auto`, so that a size saved in Claude Code itself still counts. */
+export function contextArgs(size: ContextWindow | undefined): string[] {
+  return size && size !== "auto" ? ["--autocompact", size] : [];
 }
 
 export function modelArgs(choice: { model?: string; effort?: EffortSetting }): string[] {

@@ -11,8 +11,8 @@ import path from "node:path";
 import {
   buildToolDiffPreview,
   extractToolResultOutput,
-  summarizeToolCall,
 } from "./chat-runner";
+import { summarizeToolCall } from "./tool-label";
 import type { ChatAttachment, ChatItem } from "./types";
 
 export interface NativeSessionSummary {

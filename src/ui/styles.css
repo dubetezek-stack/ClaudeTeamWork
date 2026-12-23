@@ -169,9 +169,7 @@ button {
   border-bottom: 1px solid var(--cc-border-primary);
   background: var(--cc-bg-secondary);
   flex-shrink: 0;
-  position: relative;
-  /* Above the panels of the views, which the quota panel drops over */
-  z-index: 45;
+  z-index: 20;
 }
 
 .cc-header-top {
@@ -458,7 +456,7 @@ html[data-host="vscode"] .cc-brand {
   top: calc(100% + 5px);
   left: 0;
   width: min(370px, 92vw);
-  max-height: 410px;
+  max-height: 460px;
   display: flex;
   flex-direction: column;
   background: var(--cc-bg-secondary);
@@ -484,10 +482,118 @@ html[data-host="vscode"] .cc-brand {
   font-weight: 600;
 }
 
+.cc-provider-tabs {
+  display: flex;
+  gap: 2px;
+}
+
+.cc-provider-tab {
+  padding: 2px 9px;
+  border: 1px solid transparent;
+  border-radius: var(--cc-radius-xs);
+  background: transparent;
+  color: var(--cc-text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.cc-provider-tab.is-active {
+  border-color: var(--cc-accent-border);
+  background: var(--cc-accent-soft);
+  color: var(--cc-text-primary);
+}
+
+.cc-model-list-note {
+  margin: 2px 8px 6px;
+}
+
+.cc-gemini-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px 8px;
+  padding: 5px 8px;
+}
+
+.cc-gemini-variants {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.cc-gemini-variant {
+  padding: 2px 7px;
+  border: 1px solid var(--cc-border-primary);
+  border-radius: var(--cc-radius-xs);
+  background: transparent;
+  color: var(--cc-text-secondary);
+  font-size: 11px;
+}
+
+.cc-gemini-variant:hover {
+  background: var(--cc-bg-tertiary);
+  color: var(--cc-text-primary);
+}
+
+.cc-gemini-variant.is-selected {
+  border-color: var(--cc-accent-border);
+  background: var(--cc-accent-soft);
+  color: var(--cc-text-primary);
+}
+
+.cc-model-popover-head,
+.cc-usage-row {
+  flex-shrink: 0;
+}
+
+/* The list scrolls first; on a short panel, the whole body does */
+.cc-model-popover-body {
+  flex: 1 1 auto;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow-y: auto;
+}
+
 .cc-model-list {
   overflow-y: auto;
   padding: 5px;
   flex: 1 1 auto;
+  min-height: 84px;
+}
+
+.cc-model-list .cc-sign-in-btn {
+  margin: 6px 0 4px;
+}
+
+.cc-usage-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-top: 1px solid var(--cc-border-primary);
+  background: transparent;
+  color: var(--cc-text-primary);
+  font-size: 12px;
+  text-align: left;
+}
+
+.cc-usage-row:hover,
+.cc-usage-row[aria-expanded="true"] {
+  background: var(--cc-bg-tertiary);
+}
+
+.cc-usage-row:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: -2px;
+}
+
+.cc-usage-row-arrow {
+  margin-left: auto;
+  color: var(--cc-text-tertiary);
 }
 
 .cc-model-option {
@@ -583,6 +689,7 @@ html[data-host="vscode"] .cc-brand {
 
 .cc-model-custom-bar {
   display: flex;
+  flex-shrink: 0;
   align-items: center;
   gap: 5px;
   padding: 7px 8px;
@@ -732,6 +839,11 @@ html[data-host="vscode"] .cc-brand {
   gap: 10px;
 }
 
+/* Without it, a long chat squeezes what hides its overflow to a line */
+.cc-chat-stream > * {
+  flex-shrink: 0;
+}
+
 /* Empty Welcome Card */
 .cc-welcome {
   margin: auto 0;
@@ -807,6 +919,42 @@ html[data-host="vscode"] .cc-brand {
 .cc-starter-chip span {
   font-size: 11px;
   color: var(--cc-text-secondary);
+}
+
+/* Asks to sign in, on the welcome screens */
+.cc-sign-in-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--cc-warning-border);
+  border-radius: var(--cc-radius-sm);
+  background: var(--cc-warning-soft);
+  font-size: 12px;
+}
+
+.cc-sign-in-text {
+  flex: 1 1 170px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cc-sign-in-text span {
+  color: var(--cc-text-secondary);
+}
+
+.cc-sign-in-btn {
+  align-self: flex-start;
+}
+
+.cc-sign-in-card .cc-sign-in-btn {
+  align-self: center;
+}
+
+.cc-sign-in-btn[hidden] {
+  display: none;
 }
 
 /* Recent conversations on the welcome card */
@@ -1029,67 +1177,131 @@ html[data-host="vscode"] .cc-brand {
   display: none;
 }
 
-/* Structured Tool Cards */
-.cc-tool-card {
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-sm);
-  background: var(--cc-bg-secondary);
-  overflow: hidden;
-}
-
-.cc-tool-card.is-error {
-  border-color: var(--cc-danger-border);
-}
-
-.cc-tool-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  padding: 6px 10px;
-  background: var(--cc-bg-tertiary);
-  flex-wrap: wrap;
-}
-
-.cc-tool-head-left {
-  display: flex;
-  align-items: center;
-  gap: 7px;
+/* Tool calls: one line each, which opens to the command and its output */
+.cc-tool-row {
   min-width: 0;
-  flex: 1;
 }
 
-.cc-tool-badge {
-  font-family: var(--cc-font-mono);
-  font-size: 10.5px;
-  font-weight: 700;
-  padding: 1.5px 6px;
-  border-radius: 4px;
-  background: var(--cc-accent-soft);
-  color: var(--cc-accent);
-  border: 1px solid var(--cc-accent-border);
-  text-transform: uppercase;
+/* Calls made one after the other read as one list */
+.cc-tool-row + .cc-tool-row {
+  margin-top: -7px;
+}
+
+.cc-tool-line {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  min-height: 26px;
+  padding: 2px 6px;
+  border-radius: var(--cc-radius-xs);
+  font-size: 12.5px;
+}
+
+.cc-tool-line:has(> button.cc-tool-main):hover {
+  background: var(--cc-bg-tertiary);
+}
+
+.cc-tool-main {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  text-align: left;
+}
+
+/* The button takes the clicks of the whole line */
+button.cc-tool-main::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: var(--cc-radius-xs);
+}
+
+button.cc-tool-main:focus-visible {
+  outline: none;
+}
+
+button.cc-tool-main:focus-visible::after {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: -1px;
+}
+
+.cc-tool-dot {
+  display: inline-block;
+  width: 7px;
+  height: 7px;
+  margin-right: 8px;
+  border-radius: 50%;
+  vertical-align: 1px;
   flex-shrink: 0;
+  background: var(--cc-text-tertiary);
 }
 
-.cc-tool-badge.tool-read,
-.cc-tool-badge.tool-glob,
-.cc-tool-badge.tool-grep {
-  background: var(--cc-info-soft);
-  color: var(--cc-info);
-  border-color: var(--cc-info-border);
+.cc-tool-row.is-ok .cc-tool-dot {
+  background: var(--cc-success);
 }
 
-.cc-tool-badge.tool-write {
-  background: var(--cc-success-soft);
-  color: var(--cc-success);
-  border-color: var(--cc-success-border);
+.cc-tool-row.is-error .cc-tool-dot {
+  background: var(--cc-danger);
 }
 
-.cc-tool-badge.tool-bash {
-  background: var(--cc-warning-soft);
-  color: var(--cc-warning);
-  border-color: var(--cc-warning-border);
+.cc-tool-name {
+  font-weight: 400;
+  color: var(--cc-text-secondary);
+}
+
+.cc-tool-title {
+  font-weight: 600;
+  color: var(--cc-text-primary);
+}
+
+/* Above the button that covers the line */
+.cc-tool-line > .cc-file-link {
+  position: relative;
+  z-index: 1;
+  display: block;
+  flex: 0 1 auto;
+  min-width: 60px;
+  font-weight: 600;
+}
+
+.cc-tool-range {
+  flex: 0 10 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-tool-meta {
+  flex-shrink: 0;
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--cc-text-secondary);
+}
+
+.cc-tool-arrow {
+  display: inline-block;
+  margin-left: 6px;
+  transition: transform 0.12s ease;
+}
+
+.cc-tool-row.is-open .cc-tool-arrow {
+  transform: rotate(90deg);
+}
+
+.cc-tool-row > .cc-diff-box,
+.cc-tool-body {
+  margin: 2px 6px 6px 21px;
 }
 
 /* Clickable File Link Pill */
@@ -1117,17 +1329,7 @@ html[data-host="vscode"] .cc-brand {
   background: var(--cc-accent-soft);
 }
 
-.cc-tool-summary {
-  font-family: var(--cc-font-mono);
-  font-size: 11px;
-  color: var(--cc-text-secondary);
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .cc-tool-body {
-  padding: 8px 10px;
   display: flex;
   flex-direction: column;
   gap: 6px;
@@ -1142,27 +1344,15 @@ html[data-host="vscode"] .cc-brand {
   border: 1px solid var(--cc-border-secondary);
   color: var(--cc-text-primary);
   white-space: pre-wrap;
-  word-break: break-all;
+  overflow-wrap: anywhere;
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 .cc-bash-cmd::before {
   content: "$ ";
   color: var(--cc-accent);
   font-weight: 700;
-}
-
-.cc-tool-output-toggle {
-  align-self: flex-start;
-  border: none;
-  background: transparent;
-  color: var(--cc-text-secondary);
-  font-size: 11px;
-  font-weight: 600;
-  padding: 2px 0;
-}
-
-.cc-tool-output-toggle:hover {
-  color: var(--cc-accent);
 }
 
 .cc-tool-output {
@@ -1179,8 +1369,8 @@ html[data-host="vscode"] .cc-brand {
   overflow-y: auto;
 }
 
-.cc-tool-output.is-hidden {
-  display: none;
+.cc-tool-output:focus-visible {
+  outline: 2px solid var(--cc-accent);
 }
 
 .cc-tool-output.is-error {
@@ -1251,6 +1441,10 @@ html[data-host="vscode"] .cc-brand {
   font-weight: 650;
   color: var(--cc-danger);
   font-size: 12px;
+}
+
+.cc-error-card-text {
+  overflow-wrap: anywhere;
 }
 
 .cc-meta-footer {
@@ -1406,7 +1600,24 @@ html[data-host="vscode"] .cc-brand {
 
 .cc-mode-cycle {
   flex-shrink: 0;
+  gap: 5px;
   white-space: nowrap;
+}
+
+.cc-mode-icon {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.3;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.cc-mode-cycle .cc-mode-icon {
+  width: 14px;
+  height: 14px;
 }
 
 .cc-composer-dock .cc-model-trigger:hover,
@@ -1432,15 +1643,11 @@ html[data-host="vscode"] .cc-brand {
   border-color: var(--cc-warning-border);
 }
 
-/* The modes, opened upward from the button in the input */
+/* The modes, opened upward from the button in the input. main.ts places it. */
 .cc-mode-menu {
-  position: absolute;
-  bottom: calc(100% + 4px);
-  left: 10px;
-  right: 10px;
-  max-width: 370px;
+  position: fixed;
   overflow-y: auto;
-  padding: 5px;
+  padding: 4px;
   background: var(--cc-bg-secondary);
   border: 1px solid var(--cc-border-primary);
   border-radius: var(--cc-radius-md);
@@ -1453,12 +1660,38 @@ html[data-host="vscode"] .cc-brand {
   display: none;
 }
 
+.cc-mode-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 2px 8px 4px;
+  font-size: 11.5px;
+  color: var(--cc-text-secondary);
+}
+
+.cc-mode-menu-keys {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11px;
+}
+
+.cc-mode-menu-keys kbd {
+  padding: 0 5px;
+  border: 1px solid var(--cc-border-primary);
+  border-radius: var(--cc-radius-xs);
+  background: var(--cc-bg-tertiary);
+  font-family: inherit;
+  font-size: 10.5px;
+}
+
 .cc-mode-item {
   display: flex;
   align-items: flex-start;
-  gap: 8px;
+  gap: 9px;
   width: 100%;
-  padding: 6px 8px;
+  padding: 3px 8px;
   border: none;
   border-radius: var(--cc-radius-xs);
   background: transparent;
@@ -1472,8 +1705,15 @@ html[data-host="vscode"] .cc-brand {
   outline: none;
 }
 
+.cc-mode-item .cc-mode-icon {
+  margin-top: 1px;
+  color: var(--cc-text-secondary);
+}
+
 .cc-mode-item-mark {
   flex-shrink: 0;
+  align-self: center;
+  margin-left: auto;
   visibility: hidden;
   color: var(--cc-accent);
   font-weight: 700;
@@ -1492,12 +1732,13 @@ html[data-host="vscode"] .cc-brand {
 .cc-mode-item-name {
   font-size: 12px;
   font-weight: 650;
+  line-height: 1.4;
 }
 
 .cc-mode-item-tip,
 .cc-mode-menu-note {
   font-size: 11px;
-  line-height: 1.4;
+  line-height: 1.3;
   color: var(--cc-text-secondary);
 }
 
@@ -1505,6 +1746,23 @@ html[data-host="vscode"] .cc-brand {
   margin-top: 4px;
   padding: 6px 8px 2px;
   border-top: 1px solid var(--cc-border-primary);
+}
+
+.cc-mode-menu-more {
+  position: sticky;
+  bottom: -4px;
+  margin: 0 -4px -4px;
+  padding: 3px 8px;
+  border-top: 1px solid var(--cc-border-primary);
+  background: var(--cc-bg-tertiary);
+  font-size: 11px;
+  text-align: center;
+  color: var(--cc-text-secondary);
+  pointer-events: none;
+}
+
+.cc-mode-menu-more[hidden] {
+  display: none;
 }
 
 .cc-recent-row:focus-visible,
@@ -1953,8 +2211,36 @@ html[data-host="vscode"] .cc-brand {
   font-family: var(--cc-font-mono);
   font-size: 11px;
   color: var(--cc-text-secondary);
-  white-space: pre-wrap;
   overflow-wrap: anywhere;
+}
+
+.cc-log-text {
+  white-space: pre-wrap;
+}
+
+.cc-log-text + .cc-log-tool,
+.cc-log-tool + .cc-log-text {
+  margin-top: 8px;
+}
+
+.cc-log-tool + .cc-log-tool {
+  margin-top: 4px;
+}
+
+.cc-log-line {
+  display: flex;
+  align-items: baseline;
+  font-family: var(--cc-font-sans);
+  font-size: 12px;
+}
+
+.cc-log-command {
+  padding-left: 15px;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-agent-row .cc-team-line {
+  white-space: normal;
 }
 
 .cc-owned-files {
@@ -2036,10 +2322,6 @@ html[data-host="vscode"] .cc-brand {
 
 .cc-model-popover.shows-team-options .cc-model-list {
   display: none;
-}
-
-.cc-model-popover.shows-team-options {
-  overflow-y: auto;
 }
 
 .cc-field {
@@ -2292,41 +2574,11 @@ html[data-host="vscode"] .cc-brand {
   color: var(--cc-text-tertiary);
 }
 
-.cc-quota-btn {
-  flex-shrink: 0;
-  max-width: 100%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  padding: 2px 7px;
-  font-size: 11px;
-  background: transparent;
-  color: var(--cc-text-secondary);
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-sm);
-}
-
-.cc-quota-btn:hover,
-.cc-quota-btn[aria-expanded="true"] {
-  border-color: var(--cc-accent);
-  color: var(--cc-text-primary);
-}
-
-.cc-quota-btn.is-low {
-  color: var(--cc-danger);
-  border-color: var(--cc-danger);
-}
-
-/* Anchored to the header, so it fits a narrow panel */
+/* Next to the model menu, or over it on a narrow panel. main.ts places it. */
 .cc-quota-panel {
   position: absolute;
-  top: calc(100% + 4px);
-  right: 8px;
-  width: calc(100% - 16px);
-  max-width: 340px;
-  max-height: calc(100vh - 110px);
   overflow-y: auto;
-  padding: 10px 12px;
+  padding: 9px 12px 12px;
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -2334,64 +2586,79 @@ html[data-host="vscode"] .cc-brand {
   border: 1px solid var(--cc-border-primary);
   border-radius: var(--cc-radius-md);
   box-shadow: var(--cc-shadow-pop);
-  z-index: 60;
+  z-index: 61;
 }
 
-.cc-quota-panel[hidden] {
+.cc-quota-panel:focus {
+  outline: none;
+}
+
+.cc-quota-panel[hidden],
+.cc-quota-panel:not(.is-over) .cc-quota-back {
   display: none;
 }
 
-.cc-quota-section {
+.cc-quota-section,
+.cc-quota-rows {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.cc-quota-section {
+  gap: 5px;
 }
 
 .cc-quota-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
+}
+
+.cc-quota-heading {
+  margin: 0 auto 0 0;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--cc-text-secondary);
 }
 
 .cc-quota-title {
   margin: 0;
-  font-size: 12px;
+  font-size: 12.5px;
   font-weight: 650;
-}
-
-.cc-quota-row {
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
 }
 
 .cc-quota-line {
   display: flex;
+  align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-size: 11.5px;
+  font-size: 12px;
+  color: var(--cc-text-secondary);
 }
 
-.cc-quota-bar {
-  height: 6px;
-  overflow: hidden;
-  background: var(--cc-bg-tertiary);
-  border: 1px solid var(--cc-border-primary);
-  border-radius: 99px;
+.cc-quota-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
 }
 
-.cc-quota-fill {
-  height: 100%;
-  background: var(--cc-success);
+.cc-quota-ring-track {
+  stroke: var(--cc-border-primary);
 }
 
-.cc-quota-row.is-low .cc-quota-fill {
-  background: var(--cc-danger);
+.cc-quota-ring-left {
+  stroke: var(--cc-success);
+}
+
+.cc-quota-row.is-low .cc-quota-ring-left {
+  stroke: var(--cc-warning);
 }
 
 .cc-quota-row.is-low .cc-quota-value {
-  color: var(--cc-danger);
+  font-weight: 650;
+  color: var(--cc-warning);
 }
 
 .cc-quota-note {
@@ -2403,6 +2670,25 @@ html[data-host="vscode"] .cc-brand {
 
 .cc-quota-note.is-error {
   color: var(--cc-danger);
+}
+
+.cc-gauge {
+  flex-shrink: 0;
+}
+
+.cc-model-trigger-warning {
+  display: inline-flex;
+  flex-shrink: 0;
+  color: var(--cc-warning);
+}
+
+.cc-model-trigger-warning[hidden] {
+  display: none;
+}
+
+.cc-model-trigger-warning .cc-gauge {
+  width: 14px;
+  height: 14px;
 }
 
 .cc-model-trigger-effort {

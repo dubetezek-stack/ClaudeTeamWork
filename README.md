@@ -8,12 +8,16 @@
 
 | | Where it runs | How to install |
 |---|---|---|
-| **Editor extension** (recommended for Antigravity IDE) | Own icon in the left bar, next to your code. Does not use Gemini, and only needs Node.js to build it. | Double-click `install-extension.command` |
+| **Editor extension** (recommended for Antigravity IDE) | Own icon in the left bar, next to your code. Does not use Gemini, and only needs Node.js to build it. | Double-click `install-extension.command` (Mac), or see below for Windows and VS Code |
 | **Antigravity plugin** | Panel inside the Antigravity app | See [Installation & Setup](#installation--setup) |
 
 Both share the same engine and interface. The extension keeps sessions and runs per project, and shares settings between windows.
 
-**Extension on another computer (macOS or Windows):** copy the folder `release/claude-teamwork-extension` and double-click `install-extension.command` (Mac) or `install-extension.cmd` (Windows). It does not need Node.js. You can also run **Extensions: Install from VSIX...** in the command palette. On a Mac, if the system blocks the copied file, right-click it and choose **Open**. Claude Code must be installed and signed in there.
+**Extension on another computer (macOS or Windows):** copy the folder `release/claude-teamwork-extension` and double-click `install-extension.command` (Mac) or `install-extension.cmd` (Windows). It does not need Node.js. You can also run **Extensions: Install from VSIX...** in the command palette. On a Mac, if the system blocks the copied file, right-click it and choose **Open**. Claude Code must be installed and signed in there; the panel has buttons for both.
+
+**Visual Studio Code:** the same installers use it when Antigravity IDE is not on the computer. To choose it yourself, run `./install-extension.command --vscode` (Mac) or `install-extension.cmd --vscode` (Windows). Neither the Windows installer nor the sign-in was tried on a real Windows computer yet.
+
+**Sign in:** when Claude or Gemini is not signed in, click **Sign in**. A terminal opens with the official sign-in of `claude` or `agy`, and the panel checks again when it closes. The extension never sees your password.
 
 ---
 
@@ -166,23 +170,30 @@ The microphone button in the input box writes what you say (macOS only for now).
 Click the model name to open the menu.
 
 - **Effort** sets how much Claude thinks, from Low to Max. Higher effort spends more tokens.
+- **Context window** sets the size at which Claude summarizes the conversation: automatic, 200k, 400k, 600k or 1M tokens. A smaller size spends fewer tokens, and it is never more than the model allows. It also applies to the Claude agents of a team, but not to Gemini. **Automatic** follows Claude Code and any size you saved there.
 - **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit, Auto and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort; with **Default** it is automatic. Picking a model by hand turns the mode off.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
-- **Quota panel**: click **Quota** at the top to see how much is left of your Claude plan (5-hour and weekly limits) and of your Gemini quota, and when each resets. The Claude numbers come with each answer and are kept after a restart; the panel shows when they were read.
+- **View Usage**, in the model menu, shows how much is left of your Claude plan (5-hour and weekly limits) and of your Gemini quota, and when each resets. The Claude numbers come with each answer and are kept after a restart; the panel shows when they were read.
 
 ---
 
-## Gemini workers
+## Gemini
 
-In **Teamwork**, the lead can also give tasks to Gemini, next to the Claude workers. This is off until you choose a model in **Gemini workers**, under **Team options**.
+Open the model menu and click **Gemini** to use one of its models:
 
-- It needs the Antigravity CLI. Run `agy login` once in a terminal to sign in with your Google account.
+- In the **Code** tab, Gemini answers the chat. You can change between Claude and Gemini in the same chat: the one that takes over gets the text of the messages it missed (the latest 16,000 characters), but not the files or tool results.
+- In **Teamwork**, every worker runs on Gemini. You can also set this in **Workers**, under **Team options**, and it works together with economy mode.
+- To use both kinds of workers, keep a Claude model and choose a Gemini one in **Mix in Gemini workers**, under **Team options**. The lead then decides who does each task.
+
+Good to know:
+
+- It needs the Antigravity CLI (`agy`). Click **Sign in** for Gemini, or run `agy login` in a terminal, to sign in with your Google account.
 - It uses the Antigravity quota of that account. The extension never reads your Google password or tokens; `agy` handles the sign-in.
-- Only workers can be Gemini. The lead and the verifier are always Claude.
-- The lead picks Gemini for self-contained tasks. You can also ask for a split in the goal, such as "use Gemini for the texts".
-- The permission mode applies to Gemini too, together with the permission rules you saved in Antigravity. If `agy` cannot work in that mode, the worker stops with an error.
-- If Gemini is not available, the team works with Claude only and says why.
+- In a team, only workers can be Gemini. The lead and the verifier are always Claude.
+- With mixed workers, the lead picks Gemini for self-contained tasks. You can also ask for a split in the goal, such as "use Gemini for the texts".
+- The permission mode applies to Gemini too, together with the permission rules you saved in Antigravity. If `agy` cannot work in that mode, the chat or worker stops with an error.
+- If Gemini is not available when a team starts, the team works with Claude only and says why.
 
 ---
 

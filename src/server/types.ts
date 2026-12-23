@@ -4,6 +4,15 @@ export const EFFORT_SETTINGS = ["default", "low", "medium", "high", "xhigh", "ma
 /** `default` leaves the choice to Claude Code. */
 export type EffortSetting = (typeof EFFORT_SETTINGS)[number];
 
+export const CONTEXT_WINDOWS = ["auto", "200k", "400k", "600k", "1m"] as const;
+/** The size at which Claude Code compacts a conversation; `auto` leaves it to Claude Code. */
+export type ContextWindow = (typeof CONTEXT_WINDOWS)[number];
+
+/** Gemini models run on the Antigravity CLI, the others on the Claude one. */
+export function isGeminiModel(id: string | undefined): boolean {
+  return /^gemini-/i.test(id ?? "");
+}
+
 export type TaskDifficulty = "simple" | "normal" | "hard";
 
 export interface TokenUsage {
@@ -48,10 +57,11 @@ export interface StoredConfig {
   leadModel: string;
   workerModel: string;
   verifierModel: string;
-  /** Model of the optional Gemini workers; empty when they are off. */
+  /** Lets the lead give some tasks to this Gemini model; empty when it may not. */
   geminiWorkerModel: string;
   permissionMode: PermissionMode;
   effort: EffortSetting;
+  contextWindow: ContextWindow;
   economy: boolean;
   parallelWorkers: number;
   useNativeAgentTeams: boolean;
@@ -68,6 +78,7 @@ export interface PublicConfig {
   geminiWorkerModel: string;
   permissionMode: PermissionMode;
   effort: EffortSetting;
+  contextWindow: ContextWindow;
   economy: boolean;
   parallelWorkers: number;
   useNativeAgentTeams: boolean;
@@ -116,6 +127,8 @@ export interface ChatItem {
   usage?: TokenUsage;
   durationMs?: number;
   attachments?: ChatAttachment[];
+  /** Set on what Gemini wrote; absent means Claude. */
+  provider?: "gemini";
 }
 
 export type ChatSessionStatus = "idle" | "running" | "stopped" | "error";
@@ -139,6 +152,10 @@ export interface ChatSessionSummary {
 }
 
 export interface ChatSessionRecord extends ChatSessionSummary {
+  /** The agy conversation, next to the Claude one in `claudeSessionId`. */
+  geminiConversationId?: string;
+  /** The last item each CLI knows. Only set when the chat has used both. */
+  seen?: { claude?: number; gemini?: number };
   items: ChatItem[];
   liveText?: string;
   liveThinking?: string;
@@ -204,6 +221,7 @@ export interface TeamRunSummary {
   permissionMode: PermissionMode;
   useNativeAgentTeams: boolean;
   economy?: boolean;
+  contextWindow?: ContextWindow;
   verificationCriteria?: string;
   fixRound: number;
   createdAt: string;
@@ -270,7 +288,8 @@ export interface AgentTurnOutput {
   addText(text: string, shown?: boolean): void;
   /** Adds to the output log only. */
   log(text: string): void;
-  addTool(label: string): void;
+  /** `command` is given only when the label shows a description in its place. */
+  addTool(label: string, command?: string): void;
   setActivity(text: string): void;
   setConversation(id: string): void;
   setModel(id: string): void;

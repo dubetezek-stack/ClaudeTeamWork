@@ -6,7 +6,7 @@
  * 1. Plugin manifest / config validation
  * 2. Cross-platform Windows (`win32`) portability & `release/claude-teamwork/` check
  * 3. Standalone bundle check (`dist/server.cjs` running in `os.tmpdir()` with ZERO `node_modules`)
- * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 18 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
+ * 4. MCP Protocol & MCP App UI check (`open_claude_teamwork`, 19 `app_*` tools, `ui://claude-teamwork/app.html` CSP & storage safety)
  * 5. Dynamic Model Discovery check (evergreen aliases, versioned models, custom future model add/remove, mock CLI binary model extraction)
  * 6. End-to-End Single-Agent Chat (`--resume`, thinking, Edit tool diff) & Multi-Agent Teamwork Engine (`@lead` -> parallel workers -> `@verifier`)
  *    and past conversations (`app_history_list` -> `app_history_open` -> `app_chat_poll`) from a temp CLAUDE_CONFIG_DIR
@@ -40,6 +40,7 @@ const REQUIRED_APP_TOOLS = [
   "app_save_config",
   "app_refresh_models",
   "app_update_cli",
+  "app_sign_in",
   "app_chat_send",
   "app_chat_poll",
   "app_chat_stop",
@@ -1388,7 +1389,7 @@ async function verifyStandaloneMcpAndE2E() {
     }
     recordPass(
       "MCP tools/list metadata",
-      "open_claude_teamwork (aux_pane + global) and all 18 app_* tools (visibility: ['app']) verified"
+      "open_claude_teamwork (aux_pane + global) and all 19 app_* tools (visibility: ['app']) verified"
     );
 
     for (const action of ["get", "clear"]) {
@@ -1419,10 +1420,51 @@ async function verifyStandaloneMcpAndE2E() {
       `Expected "not installed" with a hint, got ${JSON.stringify(gemini.data)}`
     );
 
+    // Only gives commands: a test must never start a real sign-in or installer
+    const signIn = (provider, action) => client.callTool("app_sign_in", { provider, action });
+    const login = (await signIn("claude", "login")).data;
+    assert(
+      typeof login?.command === "string" &&
+        login.args.slice(-2).join(" ") === "auth login" &&
+        [login.command, ...login.args].includes(mockBinPath) &&
+        login.env?.PATH &&
+        Object.keys(login.env).length === 1,
+      "@backend",
+      "app_sign_in claude login",
+      `Unexpected command: ${JSON.stringify({ ...login, env: Object.keys(login?.env ?? {}) })}`
+    );
+    const install = (await signIn("claude", "install")).data;
+    assert(
+      /claude\.ai\/install/.test(install?.args?.at(-1) ?? ""),
+      "@backend",
+      "app_sign_in claude install",
+      `Unexpected command: ${JSON.stringify(install?.args)}`
+    );
+    const checkedClaude = (await signIn("claude", "check")).data;
+    const checkedGemini = (await signIn("gemini", "check")).data;
+    assert(
+      checkedClaude?.cli?.installed === true && checkedGemini?.installed === false,
+      "@backend",
+      "app_sign_in check",
+      `Unexpected answers: ${JSON.stringify([checkedClaude, checkedGemini])}`
+    );
+    for (const [provider, action, expected] of [
+      ["gemini", "login", /agy\) was not found/],
+      ["gemini", "install", /Install the Antigravity CLI/],
+      ["other", "login", /provider/],
+      ["claude", "logout", /action/],
+    ]) {
+      const problem = await signIn(provider, action).then(() => "no error", (err) => err.message);
+      assert(expected.test(problem), "@backend", `app_sign_in ${provider} ${action}`, `Got: ${problem}`);
+    }
+    recordPass("app_sign_in", "login, install and check answers, and clear errors verified");
+
     for (const [geminiWorkerModel, permissionMode] of [["gemini-4-neon-high", "auto"], ["", "edit"]]) {
-      const saved = await client.callTool("app_save_config", { geminiWorkerModel, permissionMode });
+      const contextWindow = geminiWorkerModel ? "400k" : "auto";
+      const saved = await client.callTool("app_save_config", { geminiWorkerModel, permissionMode, contextWindow });
       assert(
         saved.data?.config?.geminiWorkerModel === geminiWorkerModel &&
+          saved.data?.config?.contextWindow === contextWindow &&
           saved.data?.config?.permissionMode === permissionMode,
         "@backend",
         "app_save_config geminiWorkerModel",

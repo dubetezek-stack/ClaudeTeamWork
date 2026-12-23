@@ -19,7 +19,7 @@ export interface TeamConversationOptions {
   markdown: () => MarkdownRenderCallbacks;
   onOpenAgent: (name: string) => void;
   onCopy: (text: string) => void;
-  buildErrorCard: (text: string) => HTMLElement;
+  buildErrorCard: (text: string, title?: string) => HTMLElement;
   buildAttachments: (attachments: ChatItemAttachment[]) => HTMLElement;
 }
 
@@ -209,7 +209,7 @@ export class TeamConversation {
   /** What each agent is doing now, or a problem that the last message does not tell. */
   private renderLive(members: TeamMember[], active: boolean, problem?: string): void {
     const working = active ? members.filter((m) => classifyMemberStatus(m.status) === "working") : [];
-    const signature = JSON.stringify([active, problem, working.map((m) => [m.name, m.currentActivity])]);
+    const signature = JSON.stringify([active, problem, working.map((m) => [m.name, m.currentActivity, isToolActivity(m)])]);
     if (signature === this.liveSignature) return;
     this.liveSignature = signature;
 
@@ -219,7 +219,7 @@ export class TeamConversation {
       row.append(
         make("span", "cc-status-dot working"),
         this.agentLink(bare(m.name)),
-        make("span", "cc-team-line", m.currentActivity || "Working…")
+        activityLine(m)
       );
       this.liveEl.appendChild(row);
     }
@@ -228,9 +228,7 @@ export class TeamConversation {
       this.liveEl.appendChild(make("div", "cc-meta-footer", `and ${more} more working`));
     }
     if (!active && problem) {
-      const card = make("div", "cc-error-card");
-      card.append(make("div", "cc-error-card-title", "Not everything worked"), make("div", "", problem));
-      this.liveEl.appendChild(card);
+      this.liveEl.appendChild(this.options.buildErrorCard(problem, "Not everything worked"));
     }
     if (active && working.length === 0) {
       this.liveEl.appendChild(make("div", "cc-meta-footer", "Starting the next agent…"));
@@ -256,6 +254,8 @@ export class AgentPanel {
   private readonly stopBtn: HTMLButtonElement;
   private current: string | null = null;
   private signature = "";
+  /** The blocks on screen, so that only those that changed are drawn again. */
+  private outputBlocks: string[] = [];
 
   constructor(private readonly options: AgentPanelOptions) {
     this.element.hidden = true;
@@ -309,7 +309,7 @@ export class AgentPanel {
       files.append(...member.ownedFiles.map((f) => createFileLinkButton(f, this.options.onOpenFile)));
       this.addInfo("Files", files);
     }
-    if (member.currentActivity) this.addInfo("Now", make("span", "", member.currentActivity));
+    if (member.currentActivity) this.addInfo("Now", activityLine(member));
     const spent = describeUsage(member.usage, member.costUsd);
     if (spent) {
       const value = make("span", "", spent);
@@ -320,8 +320,22 @@ export class AgentPanel {
     const out = this.outputEl;
     const follow = changed || out.scrollHeight - out.scrollTop - out.clientHeight < 40;
     const text = (member.outputText || member.summary || "").trim() || "Nothing yet.";
-    if (out.textContent !== text) out.textContent = text;
+    this.renderOutput(text);
     if (follow) out.scrollTop = out.scrollHeight;
+  }
+
+  /** The log mostly grows at its end, so what is above keeps its place and its selected text. */
+  private renderOutput(text: string): void {
+    const blocks = splitLog(text);
+    let same = 0;
+    while (same < blocks.length && blocks[same] === this.outputBlocks[same]) same++;
+    const out = this.outputEl;
+    if (same === blocks.length && same === this.outputBlocks.length) return;
+    const { scrollTop } = out;
+    while (out.childNodes.length > same) out.lastChild!.remove();
+    out.append(...blocks.slice(same).map(renderLogBlock));
+    this.outputBlocks = blocks;
+    out.scrollTop = scrollTop;
   }
 
   private addInfo(label: string, value: HTMLElement): void {
@@ -329,6 +343,71 @@ export class AgentPanel {
     row.append(make("span", "cc-agent-label", label), value);
     this.infoEl.appendChild(row);
   }
+}
+
+const LOG_TOOL = /^▶ \[(.*)\]$/;
+const LOG_COMMAND = /^ {2}\$ (.*)$/;
+
+/**
+ * Splits the log of an agent into its tool calls and the text between them. A
+ * call is "▶ [Bash: Run the tests]", with "  $ npm test" below it when the
+ * label does not show the command.
+ */
+function splitLog(text: string): string[] {
+  const blocks: string[] = [];
+  let plain: string[] = [];
+  const endPlain = () => {
+    const body = plain.join("\n").replace(/^(?:[ \t]*\n)+|\s+$/g, "");
+    if (body) blocks.push(body);
+    plain = [];
+  };
+  const lines = text.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    if (!LOG_TOOL.test(lines[i])) {
+      plain.push(lines[i]);
+      continue;
+    }
+    endPlain();
+    const hasCommand = LOG_COMMAND.test(lines[i + 1] ?? "");
+    blocks.push(hasCommand ? `${lines[i]}\n${lines[++i]}` : lines[i]);
+  }
+  endPlain();
+  return blocks;
+}
+
+function renderLogBlock(block: string): HTMLElement {
+  const [head, next = ""] = block.split("\n", 2);
+  const tool = LOG_TOOL.exec(head);
+  if (!tool) return make("div", "cc-log-text", block);
+  const row = make("div", "cc-log-tool");
+  const line = make("div", "cc-log-line");
+  line.append(make("span", "cc-tool-dot"), toolLabel(tool[1]));
+  row.appendChild(line);
+  const command = LOG_COMMAND.exec(next);
+  if (command) row.appendChild(make("div", "cc-log-command", command[1]));
+  return row;
+}
+
+/** "Bash: Run the tests", with the name of the tool muted and what it does in bold. */
+function toolLabel(label: string): HTMLElement {
+  const at = label.indexOf(": ");
+  const node = make("span", "cc-tool-label");
+  if (at > 0) node.append(make("span", "cc-tool-name", label.slice(0, at)), " ");
+  node.append(make("strong", "cc-tool-title", at > 0 ? label.slice(at + 2) : label));
+  return node;
+}
+
+/** The activity may also be a sentence, which can have a colon too. */
+function isToolActivity(member: TeamMember): boolean {
+  return Boolean(member.currentActivity) && member.recentTools.at(-1) === member.currentActivity;
+}
+
+function activityLine(member: TeamMember): HTMLElement {
+  const text = member.currentActivity || "Working…";
+  const line = make("span", "cc-team-line");
+  line.title = text;
+  line.append(isToolActivity(member) ? toolLabel(text) : text);
+  return line;
 }
 
 /** Everything the run spent, with the workers of earlier requests. */

@@ -10,7 +10,7 @@ export interface ServerOptions {
 }
 
 /**
- * Runs the same `server.cjs` as the Antigravity plugin, one process per window.
+ * Runs the same `server.cjs` as the MCP App plugin, one process per window.
  * It starts on the first call and starts again if it ever exits.
  */
 export class ServerClient {

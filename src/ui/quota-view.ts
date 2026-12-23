@@ -1,16 +1,20 @@
-/* Panel under the header with what is left of the Claude plan and of the Gemini quota. */
+/* The Usage panel of the model menu: what is left of the Claude plan and of the Gemini quota. */
 import type { GeminiStatus, PlanLimits, PlanWindow } from "./types";
-import { formatWhen, hasReset, percentLeft } from "./usage-view";
+import { LOW_PERCENT, formatResetIn, formatWhen, hasReset, percentLeft } from "./usage-view";
 
 export interface QuotaViewOptions {
   /** Opens and closes the panel; it is created and placed by the caller. */
   button: HTMLButtonElement;
   getPlanLimits: () => PlanLimits | undefined;
   loadGemini: (refresh: boolean) => Promise<GeminiStatus>;
-  onOpen?: () => void;
+  /** Absent where a terminal cannot be opened. */
+  onSignInGemini?: () => void;
+  /** Called after the panel opens or closes, so the caller can place it. */
+  onToggle: (open: boolean) => void;
 }
 
 export class QuotaView {
+  /** The caller puts it next to the menu, which clips what is inside it. */
   public readonly element: HTMLElement;
   private readonly claudeEl: HTMLElement;
   private readonly geminiEl: HTMLElement;
@@ -25,50 +29,32 @@ export class QuotaView {
     this.element.hidden = true;
     this.element.tabIndex = -1;
     this.element.setAttribute("role", "dialog");
-    this.element.setAttribute("aria-label", "Quota left");
+    this.element.setAttribute("aria-label", "Usage");
 
-    this.claudeEl = make("div", "cc-quota-section");
-    const claudeHead = make("div", "cc-quota-head");
-    claudeHead.append(make("h3", "cc-quota-title", "Claude plan"));
-    const claude = make("div", "cc-quota-section");
-    claude.append(claudeHead, this.claudeEl);
-
+    // Shown only when the panel covers the menu
+    const back = make("button", "cc-btn-xs cc-quota-back", "‹ Back") as HTMLButtonElement;
+    back.type = "button";
+    back.addEventListener("click", () => this.close(true));
     this.refreshBtn = make("button", "cc-btn-xs", "Refresh") as HTMLButtonElement;
     this.refreshBtn.type = "button";
     this.refreshBtn.addEventListener("click", () => void this.loadGemini(true));
-    const geminiHead = make("div", "cc-quota-head");
-    geminiHead.append(make("h3", "cc-quota-title", "Gemini (Antigravity)"), this.refreshBtn);
-    this.geminiEl = make("div", "cc-quota-section");
+    const head = make("div", "cc-quota-head");
+    head.append(back, make("h2", "cc-quota-heading", "Usage"), this.refreshBtn);
+
+    this.claudeEl = make("div", "cc-quota-rows");
+    const claude = make("section", "cc-quota-section");
+    claude.append(make("h3", "cc-quota-title", "Claude plan"), this.claudeEl);
+
+    this.geminiEl = make("div", "cc-quota-rows");
     this.geminiEl.setAttribute("aria-live", "polite");
-    const gemini = make("div", "cc-quota-section");
-    gemini.append(geminiHead, this.geminiEl);
-    this.element.append(claude, gemini);
+    const gemini = make("section", "cc-quota-section");
+    gemini.append(make("h3", "cc-quota-title", "Gemini Models"), this.geminiEl);
+    this.element.append(head, claude, gemini);
 
     button.setAttribute("aria-haspopup", "dialog");
     button.setAttribute("aria-expanded", "false");
     button.setAttribute("aria-controls", this.element.id);
     button.addEventListener("click", () => (this.isOpen ? this.close(true) : this.open()));
-
-    // In the capture phase, so that handlers which stop the click cannot keep the panel open
-    document.addEventListener(
-      "click",
-      (ev) => {
-        const target = ev.target as Node | null;
-        if (!this.isOpen || !target) return;
-        if (!this.element.contains(target) && !button.contains(target)) this.close(false);
-      },
-      true
-    );
-    document.addEventListener(
-      "keydown",
-      (ev) => {
-        if (!this.isOpen || ev.key !== "Escape") return;
-        ev.preventDefault();
-        ev.stopPropagation();
-        this.close(true);
-      },
-      true
-    );
   }
 
   get isOpen(): boolean {
@@ -76,27 +62,28 @@ export class QuotaView {
   }
 
   open(): void {
-    this.options.onOpen?.();
     this.element.hidden = false;
     this.options.button.setAttribute("aria-expanded", "true");
     this.renderPlan();
-    this.element.focus();
     void this.loadGemini(false);
+    this.options.onToggle(true);
+    this.element.focus();
   }
 
   close(refocus: boolean): void {
-    const hadFocus = this.element.contains(document.activeElement);
+    if (!this.isOpen) return;
     this.element.hidden = true;
     this.options.button.setAttribute("aria-expanded", "false");
-    if (refocus || hadFocus) this.options.button.focus();
+    this.options.onToggle(false);
+    if (refocus) this.options.button.focus();
   }
 
   renderPlan(): void {
     if (!this.isOpen) return;
     const limits = this.options.getPlanLimits();
     const windows: Array<[string, PlanWindow | undefined]> = [
-      ["5-hour limit", limits?.fiveHour],
       ["Weekly limit", limits?.sevenDay],
+      ["5-hour limit", limits?.fiveHour],
     ];
     const rows: HTMLElement[] = [];
     for (const [label, window] of windows) {
@@ -105,7 +92,7 @@ export class QuotaView {
         rows.push(note(`${label}: has reset since the last message.`));
         continue;
       }
-      rows.push(bar(label, percentLeft(window), window.resetsAt));
+      rows.push(limitRow(label, percentLeft(window), window.resetsAt));
     }
     if (rows.length === 0) {
       rows.push(note("Appears after the first message to Claude."));
@@ -116,6 +103,11 @@ export class QuotaView {
     this.claudeEl.replaceChildren(...rows);
   }
 
+  /** Asks again, for example after a sign-in. Does nothing while the panel is closed. */
+  reloadGemini(): void {
+    if (this.isOpen) void this.loadGemini(false);
+  }
+
   private async loadGemini(refresh: boolean): Promise<void> {
     const seq = ++this.geminiSeq;
     this.refreshBtn.setAttribute("aria-busy", "true");
@@ -124,7 +116,7 @@ export class QuotaView {
     let rows: HTMLElement[];
     try {
       const status = await this.options.loadGemini(refresh);
-      rows = status.quota.map((q) => bar(q.label, Math.round(q.remainingPercent), q.resetsAt));
+      rows = status.quota.map((q) => limitRow(q.label, Math.round(q.remainingPercent), q.resetsAt));
       const problem =
         status.error ??
         (!status.installed
@@ -134,6 +126,13 @@ export class QuotaView {
             : "");
       if (problem) rows.push(note(problem, true));
       else if (rows.length === 0) rows.push(note("No quota was reported."));
+      const { onSignInGemini } = this.options;
+      if (onSignInGemini && status.installed && !status.signedIn) {
+        const signIn = make("button", "cc-btn-xs cc-sign-in-btn", "Sign in to Gemini") as HTMLButtonElement;
+        signIn.type = "button";
+        signIn.addEventListener("click", onSignInGemini);
+        rows.push(signIn);
+      }
     } catch (err) {
       rows = [note(err instanceof Error ? err.message : "Could not reach Gemini.", true)];
     }
@@ -144,24 +143,73 @@ export class QuotaView {
   }
 }
 
-function bar(label: string, left: number, resetsAt: string | undefined): HTMLElement {
-  const row = make("div", `cc-quota-row${left <= 20 ? " is-low" : ""}`);
+/** A small gauge, drawn with the color of the text around it. */
+export function createGaugeIcon(size: number): SVGSVGElement {
+  const svg = svgNode("svg", {
+    class: "cc-gauge",
+    width: size,
+    height: size,
+    viewBox: "0 0 16 16",
+    fill: "none",
+    stroke: "currentColor",
+    "stroke-width": 1.4,
+    "stroke-linecap": "round",
+    "stroke-linejoin": "round",
+    "aria-hidden": "true",
+  }) as SVGSVGElement;
+  svg.append(
+    svgNode("path", { d: "M3.9 13a6.25 6.25 0 1 1 8.2 0Z" }),
+    svgNode("path", { d: "M8 8.75 10.75 6" })
+  );
+  return svg;
+}
+
+function limitRow(label: string, left: number, resetsAt: string | undefined): HTMLElement {
+  const row = make("div", `cc-quota-row${left <= LOW_PERCENT ? " is-low" : ""}`);
+  const value = make("span", "cc-quota-value", `${left}% left`);
+  value.appendChild(ring(left));
   const line = make("div", "cc-quota-line");
-  line.append(make("span", "", label), make("span", "cc-quota-value", `${left}% left`));
-  const track = make("div", "cc-quota-bar");
-  track.setAttribute("role", "progressbar");
-  track.setAttribute("aria-label", label);
-  track.setAttribute("aria-valuemin", "0");
-  track.setAttribute("aria-valuemax", "100");
-  track.setAttribute("aria-valuenow", String(left));
-  track.setAttribute("aria-valuetext", `${left}% left`);
-  const fill = make("div", "cc-quota-fill");
-  fill.style.width = `${left}%`;
-  track.appendChild(fill);
-  row.append(line, track);
-  const when = formatWhen(resetsAt);
-  if (when) row.appendChild(make("p", "cc-quota-note", `Resets ${when}`));
+  line.append(make("span", "", label), value);
+  row.appendChild(line);
+  const resetIn = formatResetIn(resetsAt);
+  if (resetIn) {
+    const when = note(`Resets in ${resetIn}`);
+    when.title = formatWhen(resetsAt);
+    row.appendChild(when);
+  }
   return row;
+}
+
+/** The text next to it says the same, so it is hidden from screen readers. */
+function ring(left: number): SVGElement {
+  const svg = svgNode("svg", {
+    class: "cc-quota-ring",
+    width: 16,
+    height: 16,
+    viewBox: "0 0 16 16",
+    fill: "none",
+    "stroke-width": 2,
+    "aria-hidden": "true",
+  });
+  const circle = { cx: 8, cy: 8, r: 6, pathLength: 100 };
+  svg.appendChild(svgNode("circle", { ...circle, class: "cc-quota-ring-track" }));
+  if (left > 0) {
+    svg.appendChild(
+      svgNode("circle", {
+        ...circle,
+        class: "cc-quota-ring-left",
+        "stroke-dasharray": `${left} 100`,
+        transform: "rotate(-90 8 8)",
+      })
+    );
+  }
+  return svg;
+}
+
+function svgNode(tag: string, attributes: Record<string, string | number>): SVGElement {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, String(value));
+  return node;
 }
 
 function note(text: string, isError = false): HTMLElement {

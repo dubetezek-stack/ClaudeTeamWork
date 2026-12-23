@@ -10,7 +10,7 @@ import { classifyMemberStatus, renderPipelineGraph, updateGraphUsage } from "./g
 import { APP_VERSION } from "./app-version";
 import { ContextView, createContextIcon } from "./context-view";
 import { HistoryPanel, type NativeHistoryEntry } from "./history-panel";
-import type { OpenTarget } from "../shared/webview-protocol";
+import type { OpenTarget, SignInProvider } from "../shared/webview-protocol";
 import { HomeView } from "./home-view";
 import {
   buildFallbackDiffFromInput,
@@ -45,8 +45,8 @@ import {
   type TeamRunSummary,
   normalizePlanLimits,
 } from "./types";
-import { agentModelName, shortModelName } from "./model-name";
-import { QuotaView } from "./quota-view";
+import { agentModelName, groupGeminiModels, isGeminiModel, shortModelName } from "./model-name";
+import { QuotaView, createGaugeIcon } from "./quota-view";
 import { AgentPanel, TeamConversation, teamSpending } from "./team-view";
 import { describePlan, describeUsage, usageTooltip } from "./usage-view";
 
@@ -96,39 +96,58 @@ const EFFORTS = [
   { id: "max", label: "Max" },
 ];
 
+const CONTEXT_SIZES = [
+  { id: "auto", label: "Automatic" },
+  { id: "200k", label: "200k tokens" },
+  { id: "400k", label: "400k tokens" },
+  { id: "600k", label: "600k tokens" },
+  { id: "1m", label: "1M tokens" },
+];
+
 const PERMISSION_MODES: Array<{
   mode: PermissionMode;
   label: string;
   shortLabel: string;
   tip: string;
+  /** Paths of its icon, on a 16 × 16 grid. */
+  icon: string[];
 }> = [
-  {
-    mode: "plan",
-    label: "Plan (Read-Only)",
-    shortLabel: "Plan",
-    tip: "Reads the project and proposes a plan. Changes nothing.",
-  },
   {
     mode: "edit",
     label: "Edit Files",
     shortLabel: "Edit",
-    tip: "Reads and changes files. Runs no terminal commands.",
+    tip: "Changes files. Runs no commands.",
+    icon: ["M5 4.5 1.75 8 5 11.5", "M11 4.5 14.25 8 11 11.5", "M9.25 3 6.75 13"],
+  },
+  {
+    mode: "plan",
+    label: "Plan (Read-Only)",
+    shortLabel: "Plan",
+    tip: "Explores and proposes a plan. Changes nothing.",
+    icon: ["M3.5 2.25h9v11.5h-9z", "M6 5.5h4", "M6 8h4", "M6 10.5h2"],
   },
   {
     mode: "auto",
     label: "Auto",
     shortLabel: "Auto",
-    tip: "Changes files and runs commands it judges low-risk. Blocks the rest without asking.",
+    tip: "Runs what it judges low-risk, blocks the rest.",
+    icon: ["M8 1.75a6.25 6.25 0 1 0 0 12.5 6.25 6.25 0 0 0 0-12.5Z", "M5.75 11 8 5l2.25 6", "M6.5 9.25h3"],
   },
   {
     mode: "full",
     label: "Full Agent (Edit + Bash)",
     shortLabel: "Full",
-    tip: "Changes files and runs terminal commands, such as tests, installs and git, without asking first.",
+    tip: "Changes files and runs any command without asking.",
+    icon: ["M9 1.75 3.5 9H8l-1 5.25L12.5 7H8Z"],
   },
 ];
 
+/** An error that signing in again may solve. */
+const SIGN_IN_ERROR =
+  /\b(log ?in|logged (in|out)|sign(ed)?[ -]?in|(un)?authenticat\w*|unauthori[sz]ed|oauth|401|invalid api key)\b/i;
+
 const MAX_WELCOME_RECENTS = 3;
+const USAGE_PANEL_WIDTH = 280;
 const CHAT_POLL_MS = 650;
 const TEAM_POLL_MS = 750;
 const HOME_REFRESH_MS = 5_000;
@@ -161,6 +180,7 @@ class ClaudeTeamworkUI {
       permissionMode: "edit",
       effort: "default",
       economy: false,
+      contextWindow: "auto",
       parallelWorkers: 0,
       useNativeAgentTeams: false,
       hasApiKey: false,
@@ -179,6 +199,10 @@ class ClaudeTeamworkUI {
   private configSaveSeq = 0;
   private updatingCli = false;
   private stateRefresh: Promise<void> | null = null;
+  /** Until the first state arrives, nothing is known about the CLI. */
+  private stateLoaded = false;
+  /** What had the focus before the setup guide opened. */
+  private setupReturnFocus: HTMLElement | null = null;
   private lastStateRead = 0;
 
   // Home runtime state
@@ -203,7 +227,8 @@ class ClaudeTeamworkUI {
   private chatPoll: { viewId: number; promise: Promise<void> } | null = null;
   private welcomeRecentsViewId: number | null = null;
   private expandedThinkingKeys = new Set<string>();
-  private expandedToolOutputKeys = new Set<string>();
+  /** Tool calls the user opened or closed; the others follow their default. */
+  private expandedToolOutputKeys = new Map<string, boolean>();
 
   // Teamwork runtime state
   private activeRunId: string | null = null;
@@ -237,6 +262,7 @@ class ClaudeTeamworkUI {
   private modeMenu!: HTMLElement;
   private modeMenuItems: HTMLButtonElement[] = [];
   private modeMenuNote!: HTMLElement;
+  private modeMenuMore!: HTMLElement;
   private modelTriggerBtn!: HTMLButtonElement;
   private modelTriggerLabel!: HTMLElement;
   private modelPopover!: HTMLElement;
@@ -244,15 +270,20 @@ class ClaudeTeamworkUI {
   private effortLabelEl!: HTMLElement;
   private effortSlider!: HTMLInputElement;
   private economyCheckbox!: HTMLInputElement;
-  private quotaBtn!: HTMLButtonElement;
+  private modelTriggerWarning!: HTMLElement;
   private quotaView!: QuotaView;
   private geminiSelect!: HTMLSelectElement;
   private geminiErrorEl!: HTMLElement;
+  private geminiSignInBtn!: HTMLButtonElement;
   private geminiStatus: GeminiStatus | null = null;
   /** Why the last app_gemini call failed. */
   private geminiFailure = "";
   private geminiRequest: Promise<GeminiStatus> | null = null;
   private modelListEl!: HTMLElement;
+  /** Whose models the menu lists. */
+  private modelMenuProvider: "claude" | "gemini" = "claude";
+  private providerTabs = new Map<"claude" | "gemini", HTMLButtonElement>();
+  private contextSelect!: HTMLSelectElement;
   private customModelQuickInput!: HTMLInputElement;
   private syncModelsBtnTop!: HTMLButtonElement;
   private syncModelsBtnPop!: HTMLButtonElement;
@@ -305,18 +336,36 @@ class ClaudeTeamworkUI {
 
     // Global click-outside handler for popovers
     document.addEventListener("click", (ev) => {
-      const target = ev.target as Node | null;
+      // The path still has what the click itself removed from the page
+      const path = ev.composedPath();
+      const inside = (...parts: HTMLElement[]) => parts.some((part) => path.includes(part));
       if (
         this.modelPopoverOpen &&
-        target &&
-        !this.modelPopover.contains(target) &&
-        !this.modelTriggerBtn.contains(target)
+        !inside(this.modelPopover, this.modelTriggerBtn, this.quotaView.element)
       ) {
         this.setModelPopoverOpen(false);
       }
-      if (target && !this.modeMenu.contains(target) && !this.modeCycleBtn.contains(target)) {
-        this.setModeMenuOpen(false);
-      }
+      if (!inside(this.modeMenu, this.modeCycleBtn)) this.setModeMenuOpen(false);
+    });
+    // In the capture phase, so that Escape closes one thing at a time, from the top
+    document.addEventListener(
+      "keydown",
+      (ev) => {
+        if (ev.key !== "Escape") return;
+        if (this.setupModalOpen) this.closeSetupModal();
+        else if (this.quotaView.isOpen) this.quotaView.close(true);
+        else if (this.modelPopoverOpen) {
+          this.setModelPopoverOpen(false);
+          this.modelTriggerBtn.focus();
+        } else return;
+        ev.preventDefault();
+        ev.stopPropagation();
+      },
+      true
+    );
+    window.addEventListener("resize", () => {
+      this.placeModelPopover();
+      this.placeModeMenu();
     });
 
     this.renderAllStaticControls();
@@ -340,6 +389,7 @@ class ClaudeTeamworkUI {
       const host = bridge.vscode;
       if (host) {
         host.onOpen = (target) => this.openTarget(target);
+        host.onSignInFinished = (provider) => void this.checkSignIn(provider);
         host.onChanged = () => {
           void this.refreshState();
           if (this.activeTab === "home") void this.loadHomeHistory();
@@ -393,6 +443,7 @@ class ClaudeTeamworkUI {
 
   private applyBackendState(next: BackendAppState): void {
     this.state = next;
+    this.stateLoaded = true;
 
     this.renderAllStaticControls();
     this.renderChatChrome();
@@ -445,6 +496,9 @@ class ClaudeTeamworkUI {
   private renderCliDetails(): void {
     if (this.activeTab === "settings") this.renderSettingsView();
     if (this.setupModalOpen) this.renderSetupModalContent();
+    // The welcome screens ask to sign in
+    if (!this.activeSessionId) this.renderChatStream(false);
+    this.renderTeam(false);
   }
 
   private startHome(): void {
@@ -643,19 +697,8 @@ class ClaudeTeamworkUI {
     this.wsSaveBtn.addEventListener("click", () => void this.saveWorkspacePath());
 
     wsBar.append(wsLabel, this.wsInput);
-    this.quotaBtn = el("button", "cc-quota-btn", "Quota") as HTMLButtonElement;
-    this.quotaBtn.type = "button";
-    this.quotaView = new QuotaView({
-      button: this.quotaBtn,
-      getPlanLimits: () => this.state.planLimits,
-      loadGemini: (refresh) => this.loadGemini(refresh),
-      onOpen: () => {
-        this.setModelPopoverOpen(false);
-        this.setModeMenuOpen(false);
-      },
-    });
-    headerSub.append(wsBar, this.wsSaveBtn, this.quotaBtn);
-    header.append(headerTop, headerSub, this.quotaView.element);
+    headerSub.append(wsBar, this.wsSaveBtn);
+    header.append(headerTop, headerSub);
 
     // 2. Dynamic Model Picker + Permission Bar
     this.controlBarEl = el("div", "cc-control-bar");
@@ -667,7 +710,19 @@ class ClaudeTeamworkUI {
     this.modelTriggerLabel = el("span", "cc-model-trigger-label", "Model");
     const caret = el("span", "", "▾");
     this.modelTriggerEffort = el("span", "cc-model-trigger-effort");
-    this.modelTriggerBtn.append(this.modelTriggerLabel, this.modelTriggerEffort, caret);
+    this.modelTriggerWarning = el("span", "cc-model-trigger-warning");
+    this.modelTriggerWarning.setAttribute("role", "img");
+    this.modelTriggerWarning.setAttribute("aria-label", "Little is left in your Claude plan");
+    this.modelTriggerWarning.appendChild(createGaugeIcon(14));
+    this.modelTriggerWarning.hidden = true;
+    this.modelTriggerBtn.append(
+      this.modelTriggerLabel,
+      this.modelTriggerEffort,
+      this.modelTriggerWarning,
+      caret
+    );
+    this.modelTriggerBtn.setAttribute("aria-haspopup", "dialog");
+    this.modelTriggerBtn.setAttribute("aria-expanded", "false");
     this.modelTriggerBtn.addEventListener("click", (ev) => {
       ev.stopPropagation();
       this.setModeMenuOpen(false);
@@ -677,7 +732,20 @@ class ClaudeTeamworkUI {
     // Rich Model Popover
     this.modelPopover = el("div", "cc-model-popover is-hidden");
     const popHead = el("div", "cc-model-popover-head");
-    popHead.appendChild(el("span", "", "Claude Model Catalog"));
+    const providers = el("div", "cc-provider-tabs");
+    for (const [provider, label] of [["claude", "Claude"], ["gemini", "Gemini"]] as const) {
+      const tab = el("button", "cc-provider-tab", label) as HTMLButtonElement;
+      tab.type = "button";
+      tab.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        // The options take the place of the list
+        (this.teamOptionsEl as HTMLDetailsElement).open = false;
+        this.showModelsOf(provider);
+      });
+      this.providerTabs.set(provider, tab);
+      providers.appendChild(tab);
+    }
+    popHead.appendChild(providers);
     this.syncModelsBtnPop = el(
       "button",
       "cc-btn-xs",
@@ -686,7 +754,8 @@ class ClaudeTeamworkUI {
     this.syncModelsBtnPop.type = "button";
     this.syncModelsBtnPop.addEventListener("click", (ev) => {
       ev.stopPropagation();
-      void this.refreshModels();
+      if (this.modelMenuProvider === "gemini") void this.loadGemini(true).catch(() => {});
+      else void this.refreshModels();
     });
     popHead.appendChild(this.syncModelsBtnPop);
 
@@ -710,14 +779,28 @@ class ClaudeTeamworkUI {
     });
     customBar.append(this.customModelQuickInput, customAddBtn);
 
-    this.modelPopover.append(
-      popHead,
+    // Scrolls as a whole on a short panel, so View Usage below it is never cut
+    const popBody = el("div", "cc-model-popover-body");
+    popBody.append(
       this.modelListEl,
       this.buildSpendingControls(),
       this.buildTeamOptions(),
       customBar
     );
-    this.modelPickerWrapEl.append(this.modelTriggerBtn, this.modelPopover);
+    const usageBtn = el("button", "cc-usage-row") as HTMLButtonElement;
+    usageBtn.type = "button";
+    const usageArrow = el("span", "cc-usage-row-arrow", "›");
+    usageArrow.setAttribute("aria-hidden", "true");
+    usageBtn.append(createGaugeIcon(16), el("span", "", "View Usage"), usageArrow);
+    this.quotaView = new QuotaView({
+      button: usageBtn,
+      getPlanLimits: () => this.state.planLimits,
+      loadGemini: (refresh) => this.loadGemini(refresh),
+      onSignInGemini: bridge.vscode ? () => this.signIn("gemini") : undefined,
+      onToggle: () => this.placeUsagePanel(),
+    });
+    this.modelPopover.append(popHead, popBody, usageBtn);
+    this.modelPickerWrapEl.append(this.modelTriggerBtn, this.modelPopover, this.quotaView.element);
 
     this.syncModelsBtnTop = el(
       "button",
@@ -785,6 +868,10 @@ class ClaudeTeamworkUI {
       }
     });
     this.modalBodyEl = el("div", "cc-modal");
+    this.modalBodyEl.tabIndex = -1;
+    this.modalBodyEl.setAttribute("role", "dialog");
+    this.modalBodyEl.setAttribute("aria-modal", "true");
+    this.modalBodyEl.setAttribute("aria-label", "Claude Code setup");
     this.modalBackdropEl.appendChild(this.modalBodyEl);
 
     this.toastStackEl = el("div", "cc-toast-stack");
@@ -942,7 +1029,7 @@ class ClaudeTeamworkUI {
       onCopy: async (text) => {
         if (await copyTextSafe(text)) this.showToast("Copied response");
       },
-      buildErrorCard: (text) => this.buildErrorCard(text),
+      buildErrorCard: (text, title) => this.buildErrorCard(text, undefined, title),
       buildAttachments: buildMessageAttachments,
     });
 
@@ -1029,14 +1116,17 @@ class ClaudeTeamworkUI {
     this.geminiErrorEl = el("p", "cc-team-options-hint cc-gemini-error");
     this.geminiErrorEl.setAttribute("role", "status");
     this.geminiErrorEl.hidden = true;
+    this.geminiSignInBtn = this.createSignInButton("gemini");
+    this.geminiSignInBtn.hidden = true;
     gemini.append(
-      field("Gemini workers", this.geminiSelect),
+      field("Mix in Gemini workers", this.geminiSelect),
       el(
         "p",
         "cc-team-options-hint",
-        "The lead can give some tasks to Gemini. Uses your Google account through the Antigravity CLI (agy)."
+        "The lead gives some tasks to this model. To put every worker on Gemini, choose it in Workers. Uses your Google account through the Antigravity CLI (agy)."
       ),
-      this.geminiErrorEl
+      this.geminiErrorEl,
+      this.geminiSignInBtn
     );
 
     const nativeLabel = el("label", "cc-checkbox-label");
@@ -1082,7 +1172,7 @@ class ClaudeTeamworkUI {
       if (this.geminiRequest === request) {
         this.geminiStatus = status;
         this.geminiRequest = null;
-        this.renderGeminiSelect();
+        this.renderGeminiModels();
       }
       return status;
     });
@@ -1091,26 +1181,52 @@ class ClaudeTeamworkUI {
       if (this.geminiRequest !== request) return;
       this.geminiRequest = null;
       this.geminiFailure = err instanceof Error ? err.message : "Could not reach Gemini.";
-      this.renderGeminiSelect();
+      this.renderGeminiModels();
     });
-    this.renderGeminiSelect();
+    this.renderGeminiModels();
     return request;
+  }
+
+  /** Everything that lists Gemini models. */
+  private renderGeminiModels(): void {
+    this.renderGeminiSelect();
+    this.populateRoleModelSelects();
+    if (this.modelPopoverOpen && this.modelMenuProvider === "gemini") this.renderModelPopoverList();
+  }
+
+  /** Why Gemini cannot be used now; empty when it can, or when nobody asked yet. */
+  private geminiProblem(): string {
+    const status = this.geminiStatus;
+    if (this.geminiFailure) return this.geminiFailure;
+    if (!status) return "";
+    if (status.error) return status.error;
+    if (!status.installed) return "The Antigravity CLI (agy) was not found.";
+    return status.signedIn ? "" : "Sign in to the Antigravity CLI (agy) to use Gemini.";
+  }
+
+  /** Only an installed CLI, inside the editor, can be signed in from here. */
+  private canSignInGemini(): boolean {
+    const status = this.geminiStatus;
+    return Boolean(bridge.vscode && status?.installed && !status.signedIn);
+  }
+
+  /** Every worker is on Gemini, so there is nothing left to mix. */
+  private allWorkersGemini(): boolean {
+    const { workerModel, defaultModel, economy } = this.state.config;
+    return isGeminiModel(workerModel || (economy ? "" : defaultModel));
   }
 
   private renderGeminiSelect(): void {
     const select = this.geminiSelect;
     const value = this.state.config.geminiWorkerModel;
     const status = this.geminiStatus;
-    const problem =
-      this.geminiFailure ||
-      (status?.error ??
-        (status && !status.installed
-          ? "The Antigravity CLI (agy) was not found."
-          : status && !status.signedIn
-            ? "Sign in to the Antigravity CLI (agy) to use Gemini."
-            : ""));
+    const problem = this.geminiProblem();
+    const all = this.allWorkersGemini();
+    select.disabled = all;
+    select.title = all ? "Every worker already runs on Gemini" : "";
     this.geminiErrorEl.textContent = problem;
     this.geminiErrorEl.hidden = !problem;
+    this.geminiSignInBtn.hidden = !this.canSignInGemini();
     if (document.activeElement === select) return;
 
     const options: Array<[string, string]> = [["", "Off"]];
@@ -1186,10 +1302,10 @@ class ClaudeTeamworkUI {
     if (composer) {
       composer.controlsSlot.append(this.modelPickerWrapEl, this.modeCycleBtn);
       // Anchored to the whole input, so it can use the panel's width
-      this.modelDockEl(tab).appendChild(this.modelPopover);
+      this.modelDockEl(tab).append(this.modelPopover, this.quotaView.element);
     } else {
       this.modelGroupEl.prepend(this.modelPickerWrapEl);
-      this.modelPickerWrapEl.appendChild(this.modelPopover);
+      this.modelPickerWrapEl.append(this.modelPopover, this.quotaView.element);
     }
     this.renderSpendingControls();
   }
@@ -1200,15 +1316,48 @@ class ClaudeTeamworkUI {
 
   private setModelPopoverOpen(open: boolean): void {
     this.modelPopoverOpen = open;
+    this.quotaView.close(false);
     this.modelPopover.classList.toggle("is-hidden", !open);
+    this.modelTriggerBtn.setAttribute("aria-expanded", String(open));
     if (open) {
-      this.renderModelPopoverList();
-      // Opening upward, it must fit between the top of the view and the input
-      this.modelPopover.style.maxHeight =
-        this.activeTab === "code" || this.activeTab === "teamwork"
-          ? `${Math.max(140, Math.min(410, this.modelDockEl(this.activeTab).offsetTop - 8))}px`
-          : "";
+      const { defaultModel, economy } = this.state.config;
+      this.showModelsOf(!economy && isGeminiModel(defaultModel) ? "gemini" : "claude");
+      this.placeModelPopover();
     }
+  }
+
+  /** It must fit between the input and the top of the view, or below the button in Settings. */
+  private placeModelPopover(): void {
+    if (!this.modelPopoverOpen) return;
+    const upward = this.modelPopover.classList.contains("is-upward");
+    const dock = this.modelDockEl(this.activeTab);
+    const room = upward
+      ? dock.getBoundingClientRect().top - dock.parentElement!.getBoundingClientRect().top
+      : window.innerHeight - this.modelTriggerBtn.getBoundingClientRect().bottom;
+    const height = `${Math.max(120, Math.min(460, room - 12))}px`;
+    this.modelPopover.style.maxHeight = height;
+    this.quotaView.element.style.maxHeight = height;
+    this.placeUsagePanel();
+  }
+
+  /** Beside the menu when there is room, and otherwise over it, with a way back. */
+  private placeUsagePanel(): void {
+    const panel = this.quotaView.element;
+    const upward = this.modelPopover.classList.contains("is-upward");
+    const menu = this.modelPopover.getBoundingClientRect();
+    const limit = (upward ? this.modelDockEl(this.activeTab) : this.root).getBoundingClientRect();
+    const covers = limit.right - menu.right < USAGE_PANEL_WIDTH + 16;
+    // What is covered must not take the focus
+    this.modelPopover.inert = this.quotaView.isOpen && covers;
+    if (!this.quotaView.isOpen) return;
+
+    const parent = panel.parentElement!.getBoundingClientRect();
+    panel.classList.toggle("is-over", covers);
+    panel.style.left = `${(covers ? menu.left : menu.right + 6) - parent.left}px`;
+    panel.style.width = `${covers ? menu.width : USAGE_PANEL_WIDTH}px`;
+    panel.style.minHeight = covers ? `${menu.height}px` : "";
+    panel.style.top = upward ? "" : `${menu.top - parent.top}px`;
+    panel.style.bottom = upward ? `${parent.bottom - menu.bottom}px` : "";
   }
 
   private async saveWorkspacePath(): Promise<void> {
@@ -1260,6 +1409,12 @@ class ClaudeTeamworkUI {
     const menu = el("div", "cc-mode-menu is-hidden");
     menu.setAttribute("role", "menu");
     menu.setAttribute("aria-label", "Permission mode");
+    const head = el("div", "cc-mode-menu-head");
+    head.setAttribute("role", "presentation");
+    const keys = el("span", "cc-mode-menu-keys");
+    keys.append(el("kbd", "", "Shift"), el("kbd", "", "Tab"), "to switch");
+    head.append(el("span", "", "Mode"), keys);
+    menu.appendChild(head);
     this.modeMenuItems = PERMISSION_MODES.map((p) => {
       const item = el("button", "cc-mode-item") as HTMLButtonElement;
       item.type = "button";
@@ -1270,7 +1425,7 @@ class ClaudeTeamworkUI {
       mark.setAttribute("aria-hidden", "true");
       const text = el("span", "cc-mode-item-text");
       text.append(el("span", "cc-mode-item-name", p.label), el("span", "cc-mode-item-tip", p.tip));
-      item.append(mark, text);
+      item.append(createModeIcon(p.icon), text, mark);
       item.addEventListener("click", () => {
         this.setModeMenuOpen(false, true);
         void this.setPermissionMode(p.mode);
@@ -1281,6 +1436,11 @@ class ClaudeTeamworkUI {
     this.modeMenuNote = el("div", "cc-mode-menu-note", "The verifier can run commands for its checks in every mode.");
     this.modeMenuNote.setAttribute("role", "note");
     menu.appendChild(this.modeMenuNote);
+    // Stays at the bottom while part of the menu is hidden below it
+    this.modeMenuMore = el("div", "cc-mode-menu-more", "▾ Scroll for more");
+    this.modeMenuMore.setAttribute("aria-hidden", "true");
+    menu.appendChild(this.modeMenuMore);
+    menu.addEventListener("scroll", () => this.updateModeMenuMore());
 
     menu.addEventListener("keydown", (ev) => {
       const items = this.modeMenuItems;
@@ -1314,7 +1474,7 @@ class ClaudeTeamworkUI {
       // Anchored to the whole input, so it fits a narrow panel
       this.modelDockEl(this.activeTab).appendChild(this.modeMenu);
       this.modeMenuNote.classList.toggle("is-hidden", this.activeTab !== "teamwork");
-      this.modeMenu.style.maxHeight = `${Math.max(140, this.modelDockEl(this.activeTab).offsetTop - 8)}px`;
+      this.placeModeMenu();
       this.modeMenuItems
         .find((item) => item.dataset.perm === this.state.config.permissionMode)
         ?.focus();
@@ -1323,13 +1483,36 @@ class ClaudeTeamworkUI {
     }
   }
 
+  /**
+   * Fixed to the window, because the view would cut it: over the header there
+   * is room for every mode, even on a short panel.
+   */
+  private placeModeMenu(): void {
+    if (this.modeMenu.classList.contains("is-hidden")) return;
+    const dock = this.modelDockEl(this.activeTab).getBoundingClientRect();
+    const { style } = this.modeMenu;
+    style.left = `${dock.left + 10}px`;
+    style.width = `${Math.min(370, dock.width - 20)}px`;
+    style.bottom = `${window.innerHeight - dock.top + 4}px`;
+    style.maxHeight = `${Math.max(0, dock.top - 10)}px`;
+    this.updateModeMenuMore();
+  }
+
+  private updateModeMenuMore(): void {
+    const menu = this.modeMenu;
+    this.modeMenuMore.hidden = true;
+    this.modeMenuMore.hidden = menu.scrollHeight - menu.scrollTop - menu.clientHeight < 4;
+  }
+
   /** Picking a model by hand turns economy mode off, which would override it. */
   private async selectDefaultModel(modelId: string): Promise<void> {
-    this.state.config.defaultModel = modelId;
-    this.state.config.economy = false;
+    const patch: SaveConfigPayload = { defaultModel: modelId, economy: false };
+    // In a team, Gemini can only do the workers' part, so an older choice for them must not win
+    if (this.activeTab === "teamwork" && isGeminiModel(modelId)) patch.workerModel = "";
+    Object.assign(this.state.config, patch);
     this.setModelPopoverOpen(false);
     this.renderAllStaticControls();
-    await this.saveConfigPatch({ defaultModel: modelId, economy: false });
+    await this.saveConfigPatch(patch);
   }
 
   /** Effort slider and economy mode, at the bottom of the model menu. */
@@ -1353,10 +1536,18 @@ class ClaudeTeamworkUI {
     });
     row.append(this.effortLabelEl, this.effortSlider);
 
-    box.append(
-      row,
-      this.buildEconomyToggle()
-    );
+    const contextRow = el("label", "cc-effort-row");
+    contextRow.title =
+      "Claude summarizes the conversation when it gets near this size. A smaller size spends fewer tokens. It is never more than the model allows.";
+    this.contextSelect = el("select", "cc-select") as HTMLSelectElement;
+    for (const { id, label } of CONTEXT_SIZES) this.contextSelect.append(new Option(label, id));
+    this.contextSelect.addEventListener("change", () => {
+      this.state.config.contextWindow = this.contextSelect.value;
+      void this.saveConfigPatch({ contextWindow: this.contextSelect.value });
+    });
+    contextRow.append(el("span", "", "Context window"), this.contextSelect);
+
+    box.append(row, contextRow, this.buildEconomyToggle());
     return box;
   }
 
@@ -1385,28 +1576,37 @@ class ClaudeTeamworkUI {
     this.effortSlider.value = String(index);
     this.effortSlider.setAttribute("aria-valuetext", name);
     this.effortSlider.title = "Higher effort thinks more and spends more tokens";
+    this.contextSelect.value = this.state.config.contextWindow;
+    // In a team they still count for the Claude agents
+    const gemini = !economy && isGeminiModel(this.state.config.defaultModel);
+    const geminiChat = gemini && this.activeTab !== "teamwork";
+    this.effortSlider.disabled = geminiChat;
+    this.contextSelect.disabled = geminiChat;
+    if (geminiChat) this.effortLabelEl.textContent = "Effort (part of the Gemini model)";
     this.economyCheckbox.checked = economy;
     const economyText =
       this.activeTab === "teamwork"
         ? "Economy mode: chooses the models (Opus plans, each task gets the cheapest that can do it). You can still set the effort."
         : "Economy mode: chooses the model (Opus in Plan, Sonnet in Edit, Auto and Full). You can still set the effort.";
     this.economyTextEl.textContent = economyText;
-    for (const select of [
-      this.leadModelSelect,
-      this.workerModelSelect,
-      this.verifierModelSelect,
-    ]) {
+    // The workers can still go to Gemini
+    for (const select of [this.leadModelSelect, this.verifierModelSelect]) {
       select.disabled = economy;
       select.title = economy ? "Chosen by economy mode" : "";
     }
 
     const model = this.modelLabel(this.state.config.defaultModel) || "Model";
-    const effortSuffix = index > 0 ? ` · ${EFFORTS[index].label}` : "";
+    const effortSuffix = index > 0 && !geminiChat ? ` · ${EFFORTS[index].label}` : "";
     this.modelTriggerLabel.textContent = economy ? "Economy" : model;
     this.modelTriggerEffort.textContent = effortSuffix;
-    this.modelTriggerBtn.title = economy
+    const plan = describePlan(this.state.planLimits);
+    this.modelTriggerWarning.hidden = !plan.low;
+    const title = economy
       ? `${economyText}${effortSuffix}`
-      : `Model: ${model}${effortSuffix}`;
+      : gemini && this.activeTab === "teamwork"
+        ? `Workers: ${model}. The lead and the verifier use Claude${effortSuffix}`
+        : `Model: ${model}${effortSuffix}`;
+    this.modelTriggerBtn.title = plan.low ? `${title}\n\n${plan.tooltip}` : title;
   }
 
   /** The models offered to the user: real versions, without the aliases. */
@@ -1419,15 +1619,8 @@ class ClaudeTeamworkUI {
   /** Empty for an alias, which is never shown. */
   private modelLabel(id: string): string {
     const version = this.modelVersions().find((m) => m.id === id);
+    if (isGeminiModel(id)) return shortModelName(id);
     return version?.label ?? (EVERGREEN_ALIAS_IDS.has(id) ? "" : id);
-  }
-
-  private renderPlanLimits(): void {
-    const plan = describePlan(this.state.planLimits);
-    this.quotaBtn.textContent = plan.text;
-    this.quotaBtn.title = plan.tooltip;
-    this.quotaBtn.classList.toggle("is-low", plan.low);
-    this.quotaView.renderPlan();
   }
 
   private async addCustomModelFromQuickInput(): Promise<void> {
@@ -1560,9 +1753,11 @@ class ClaudeTeamworkUI {
       labelText = "⚠ Setup Claude CLI";
     }
     this.cliPillBtn.append(dot, document.createTextNode(labelText));
-    this.cliPillBtn.title = cli.installed
-      ? "Version of the installed Claude CLI. Click to open setup and update."
-      : "The Claude CLI was not detected. Click to open setup.";
+    this.cliPillBtn.title = !cli.installed
+      ? "The Claude CLI was not detected. Click to install it."
+      : cli.authenticated
+        ? "Version of the installed Claude CLI. Click to open setup and update."
+        : "Claude is not signed in. Click to sign in.";
 
     // Workspace input (avoid overwriting while user is actively typing)
     if (document.activeElement !== this.wsInput) {
@@ -1571,7 +1766,7 @@ class ClaudeTeamworkUI {
 
     // Active Model Trigger
     this.renderSpendingControls();
-    this.renderPlanLimits();
+    this.quotaView.renderPlan();
 
     this.renderPermissionPills();
     this.populateRoleModelSelects();
@@ -1597,9 +1792,11 @@ class ClaudeTeamworkUI {
       btn.classList.toggle("is-active", mode === active);
     }
 
-    const info = PERMISSION_MODES.find((p) => p.mode === active) || PERMISSION_MODES[1];
+    const info =
+      PERMISSION_MODES.find((p) => p.mode === active) ??
+      PERMISSION_MODES.find((p) => p.mode === "edit")!;
     this.modeCycleBtn.dataset.perm = info.mode;
-    this.modeCycleBtn.textContent = info.shortLabel;
+    this.modeCycleBtn.replaceChildren(createModeIcon(info.icon), info.shortLabel);
     this.modeCycleBtn.title = `${info.label}: ${info.tip} Click to choose, or press Shift+Tab.`;
     this.modeCycleBtn.setAttribute("aria-label", `Permission mode: ${info.label}`);
     for (const item of this.modeMenuItems) {
@@ -1607,8 +1804,50 @@ class ClaudeTeamworkUI {
     }
   }
 
+  private showModelsOf(provider: "claude" | "gemini"): void {
+    this.modelMenuProvider = provider;
+    for (const [key, tab] of this.providerTabs) {
+      tab.classList.toggle("is-active", key === provider);
+      tab.setAttribute("aria-pressed", String(key === provider));
+    }
+    this.renderModelPopoverList();
+    // Starts the Antigravity CLI, so only when its models are really needed
+    if (provider === "gemini" && !this.geminiStatus) void this.loadGemini(false).catch(() => {});
+  }
+
+  private renderGeminiModelList(): void {
+    const note = (text: string, className = "") =>
+      this.modelListEl.appendChild(el("p", `cc-team-options-hint cc-model-list-note ${className}`, text));
+    note(
+      this.activeTab === "teamwork"
+        ? "Gemini does the work of every worker. The lead and the verifier stay on Claude."
+        : "Uses your Google account and its Gemini quota, not your Claude plan."
+    );
+    const { defaultModel, economy } = this.state.config;
+    for (const group of groupGeminiModels(this.geminiStatus?.models ?? [])) {
+      const row = el("div", "cc-gemini-row");
+      const variants = el("div", "cc-gemini-variants");
+      for (const { id, name } of group.variants) {
+        const btn = el("button", "cc-gemini-variant", name) as HTMLButtonElement;
+        btn.type = "button";
+        btn.title = id;
+        btn.setAttribute("aria-label", `${group.name} ${name}`);
+        btn.classList.toggle("is-selected", id === defaultModel && !economy);
+        btn.addEventListener("click", () => void this.selectDefaultModel(id));
+        variants.appendChild(btn);
+      }
+      row.append(el("span", "cc-model-option-name", group.name), variants);
+      this.modelListEl.appendChild(row);
+    }
+    const problem = this.geminiProblem();
+    if (problem) note(problem, "cc-gemini-error");
+    else if (!this.geminiStatus) note("Loading the Gemini models…");
+    if (this.canSignInGemini()) this.modelListEl.appendChild(this.createSignInButton("gemini"));
+  }
+
   private renderModelPopoverList(): void {
     this.modelListEl.textContent = "";
+    if (this.modelMenuProvider === "gemini") return this.renderGeminiModelList();
     const versions = this.modelVersions();
     if (versions.length === 0) {
       const empty = el(
@@ -1651,7 +1890,8 @@ class ClaudeTeamworkUI {
   }
 
   private populateRoleModelSelects(): void {
-    const activeLabel = this.modelLabel(this.state.config.defaultModel);
+    const { defaultModel, economy } = this.state.config;
+    const activeLabel = this.modelLabel(defaultModel);
     const defaultLabel = activeLabel ? `Active Default (${activeLabel})` : "Active Default";
     const versions = this.modelVersions();
     const pairs: Array<{
@@ -1668,17 +1908,39 @@ class ClaudeTeamworkUI {
       sel.textContent = "";
       const inheritOpt = document.createElement("option");
       inheritOpt.value = "";
-      inheritOpt.textContent = defaultLabel;
+      const isWorker = sel === this.workerModelSelect;
+      inheritOpt.textContent =
+        isWorker && economy
+          ? "Chosen by economy mode"
+          : !isWorker && isGeminiModel(defaultModel)
+            ? "Claude's default model"
+            : defaultLabel;
       sel.appendChild(inheritOpt);
 
-      for (const m of versions) {
+      for (const m of isWorker && economy ? [] : versions) {
         const opt = document.createElement("option");
         opt.value = m.id;
         const newTag = m.isNew ? " [NEW]" : "";
         opt.textContent = `${m.label}${newTag} (${formatSourceLabel(m.source)})`;
         sel.appendChild(opt);
       }
-      if (val && !versions.some((m) => m.id === val)) {
+      if (isWorker) {
+        const models = [...(this.geminiStatus?.models ?? [])];
+        if (isGeminiModel(val) && !models.some((m) => m.id === val)) {
+          models.push({ id: val, label: shortModelName(val) });
+        }
+        if (models.length > 0) {
+          const group = document.createElement("optgroup");
+          group.label = "Gemini, for every worker";
+          group.append(...models.map((m) => new Option(m.label, m.id)));
+          sel.appendChild(group);
+        }
+        if (economy && !isGeminiModel(val)) {
+          sel.value = "";
+          continue;
+        }
+      }
+      if (val && !isGeminiModel(val) && !versions.some((m) => m.id === val)) {
         const opt = document.createElement("option");
         opt.value = val;
         opt.textContent = val;
@@ -2044,7 +2306,7 @@ class ClaudeTeamworkUI {
 
     const isRunning = session?.status === "running";
     this.composer.setRunning(isRunning);
-    this.composer.setStatus(isRunning ? "Claude is working…" : "");
+    this.composer.setStatus(isRunning ? `${isGeminiModel(this.activeSession?.model) ? "Gemini" : "Claude"} is working…` : "");
 
     this.historyPanel.setPanelSessions(
       this.state.sessions.map((s) => ({
@@ -2064,6 +2326,15 @@ class ClaudeTeamworkUI {
     const wasNearBottom =
       forceScrollBottom ||
       stream.scrollHeight - stream.scrollTop - stream.clientHeight < 75;
+
+    // Everything is drawn again: open outputs keep their place, and a row its focus
+    const focusKey = stream.contains(document.activeElement)
+      ? (document.activeElement as HTMLElement).dataset.toolKey
+      : undefined;
+    const scrolled = new Map<string, number>();
+    for (const box of stream.querySelectorAll<HTMLElement>(".cc-tool-output[data-output-key]")) {
+      if (box.scrollTop > 0) scrolled.set(box.dataset.outputKey!, box.scrollTop);
+    }
 
     stream.textContent = "";
 
@@ -2087,12 +2358,10 @@ class ClaudeTeamworkUI {
       onOpenUrl: (u: string) => void bridge.openExternalUrl(u),
     };
 
-    // Merge adjacent tool_result into preceding tool_use card when unpaired
-    const consumedSeqs = new Set<number>();
+    const { resultOf, paired } = pairToolResults(ordered);
 
-    for (let i = 0; i < ordered.length; i++) {
-      const item = ordered[i];
-      if (consumedSeqs.has(item.seq)) continue;
+    for (const item of ordered) {
+      if (paired.has(item.seq)) continue;
 
       if (item.role === "user") {
         const bubble = el("div", "cc-msg-user");
@@ -2120,33 +2389,24 @@ class ClaudeTeamworkUI {
       }
 
       if (item.kind === "tool_use") {
-        let attachedOutput = item.output;
-        let attachedError = item.isError;
-        const nextItem = ordered[i + 1];
-        if (
-          nextItem &&
-          nextItem.kind === "tool_result" &&
-          attachedOutput === undefined
-        ) {
-          attachedOutput = nextItem.output || nextItem.text;
-          attachedError = Boolean(item.isError || nextItem.isError);
-          consumedSeqs.add(nextItem.seq);
-        }
+        const result = resultOf.get(item.seq);
         stream.appendChild(
-          this.buildToolCard(item, attachedOutput, attachedError, ws)
+          this.buildToolRow(
+            item,
+            item.output ?? (result && (result.output || result.text || "")),
+            Boolean(item.isError || result?.isError),
+            ws
+          )
         );
         continue;
       }
 
       if (item.kind === "tool_result") {
         stream.appendChild(
-          this.buildToolCard(
-            {
-              ...item,
-              toolName: item.toolName || "Result",
-            },
-            item.output || item.text,
-            item.isError,
+          this.buildToolRow(
+            { ...item, toolName: item.toolName || "Result", text: undefined },
+            item.output || item.text || "",
+            Boolean(item.isError),
             ws
           )
         );
@@ -2154,7 +2414,7 @@ class ClaudeTeamworkUI {
       }
 
       if (item.kind === "error") {
-        stream.appendChild(this.buildErrorCard(item.text || item.output || "Error"));
+        stream.appendChild(this.buildErrorCard(item.text || item.output || "Error", item.provider));
         continue;
       }
 
@@ -2167,7 +2427,7 @@ class ClaudeTeamworkUI {
       if (item.text) {
         const card = el("div", "cc-msg-assistant");
         const head = el("div", "cc-msg-assistant-head");
-        const roleTag = el("span", "cc-msg-assistant-role", "Claude");
+        const roleTag = el("span", "cc-msg-assistant-role", item.provider ? "Gemini" : "Claude");
 
         const rightActions = el("div", "cc-composer-actions");
         if (bridge.canAttachContext()) {
@@ -2211,13 +2471,14 @@ class ClaudeTeamworkUI {
     }
 
     // Live Streaming Assistant Text
+    const answering = isGeminiModel(this.activeSession?.model) ? "Gemini" : "Claude";
     if (this.chatLiveText) {
       const liveCard = el("div", "cc-msg-assistant");
       const head = el("div", "cc-msg-assistant-head");
       const role = el("span", "cc-msg-assistant-role");
       role.append(
         el("span", "cc-status-dot working"),
-        document.createTextNode("Claude (streaming…)")
+        document.createTextNode(`${answering} (streaming…)`)
       );
       head.appendChild(role);
       liveCard.append(head, renderMarkdown(this.chatLiveText, mdCallbacks));
@@ -2228,7 +2489,7 @@ class ClaudeTeamworkUI {
     if (this.activeSession?.status === "running") {
       const runFooter = el("div", "cc-meta-footer");
       const soFar = describeUsage(this.activeSession.usage);
-      const left = el("span", "", `● Claude CLI running…${soFar ? ` ${soFar} in this chat` : ""}`);
+      const left = el("span", "", `● ${answering} is working…${soFar ? ` ${soFar} in this chat` : ""}`);
       const stopInline = el("button", "cc-btn-stop", "■ Stop") as HTMLButtonElement;
       stopInline.type = "button";
       stopInline.addEventListener("click", () => void this.stopActiveChat());
@@ -2243,6 +2504,14 @@ class ClaudeTeamworkUI {
       }
     }
 
+    for (const box of stream.querySelectorAll<HTMLElement>(".cc-tool-output[data-output-key]")) {
+      box.scrollTop = scrolled.get(box.dataset.outputKey!) ?? 0;
+    }
+    if (focusKey) {
+      stream
+        .querySelector<HTMLElement>(`[data-tool-key="${focusKey}"]`)
+        ?.focus({ preventScroll: true });
+    }
     if (wasNearBottom) {
       stream.scrollTop = stream.scrollHeight;
     }
@@ -2259,7 +2528,7 @@ class ClaudeTeamworkUI {
     const p = el(
       "p",
       "",
-      "Chats and teams run on your local Claude CLI account. Gemini workers are optional and use your Google account."
+      "Chats and teams run on your local Claude CLI account. Gemini is optional and uses your Google account."
     );
     titles.append(h2, p);
     head.append(icon, titles);
@@ -2310,6 +2579,8 @@ class ClaudeTeamworkUI {
     }
 
     card.appendChild(head);
+    const signInCard = this.buildSignInCard();
+    if (signInCard) card.appendChild(signInCard);
     if (!this.activeSessionId) {
       card.appendChild(this.buildWelcomeRecents());
     }
@@ -2415,126 +2686,203 @@ class ClaudeTeamworkUI {
     return card;
   }
 
-  private buildToolCard(
+  /**
+   * One line per call: its state, the tool, what it does and the size of the
+   * result. The button covers the whole line; a file link sits above it.
+   */
+  private buildToolRow(
     item: ChatStreamItem,
-    outputText: string | undefined,
-    isError: boolean | undefined,
+    /** Undefined while the call has no result. */
+    output: string | undefined,
+    isError: boolean,
     workspacePath?: string
   ): HTMLElement {
     const toolName = item.toolName || "Tool";
-    const lower = toolName.toLowerCase();
-    const card = el("div", `cc-tool-card${isError ? " is-error" : ""}`);
+    const state = output === undefined ? "" : isError ? " is-error" : " is-ok";
+    const row = el("div", `cc-tool-row${state}`);
+    const line = el("div", "cc-tool-line");
+    row.appendChild(line);
 
-    const head = el("div", "cc-tool-head");
-    const headLeft = el("div", "cc-tool-head-left");
+    const command = extractBashCommand(item.toolInput);
+    const filePath = extractToolFilePath(item);
+    const title = describeToolItem(item, command, filePath);
+    const diff = item.diff || buildFallbackDiffFromInput(toolName, item.toolInput);
+    const result = output?.trim() ? output : "";
+    const lines = result ? countLines(result.trimEnd()) : 0;
+    const size = lines > 0 ? `${lines} ${lines === 1 ? "line" : "lines"}` : "";
+    // Without a command, the full text may still be longer than the line
+    const details = command ?? (title.includes("\n") || title.length > 80 ? title : "");
+    const canOpen = Boolean(details || result);
 
-    const badgeClass =
-      lower === "read" || lower === "glob" || lower === "grep"
-        ? `tool-${lower}`
-        : lower === "write"
-          ? "tool-write"
-          : lower === "bash"
-            ? "tool-bash"
-            : "tool-edit";
-    headLeft.appendChild(el("span", `cc-tool-badge ${badgeClass}`, toolName));
-
-    const extractedPath = extractToolFilePath(item);
-    if (extractedPath) {
-      headLeft.appendChild(
-        createFileLinkButton(extractedPath, (p) => {
-          void bridge.openFileInSidePane(p, workspacePath);
-        })
+    const main = el(canOpen ? "button" : "span", "cc-tool-main");
+    const status = output === undefined ? "No result yet" : isError ? "Failed" : "Done";
+    const dot = el("span", "cc-tool-dot");
+    dot.title = status;
+    main.appendChild(dot);
+    // The lines that were read come after the file
+    const isRange = Boolean(filePath) && toolName.toLowerCase() === "read";
+    const shownTitle = isRange ? "" : title || (filePath ? "" : toolName);
+    // With nothing else to say, the name itself is the title
+    const shownName = shownTitle === toolName ? "" : toolName;
+    if (shownName) main.append(el("span", "cc-tool-name", shownName), " ");
+    if (shownTitle) main.append(el("strong", "cc-tool-title", firstLineOf(shownTitle)));
+    line.appendChild(main);
+    if (filePath) {
+      line.appendChild(
+        createFileLinkButton(filePath, (p) => void bridge.openFileInSidePane(p, workspacePath))
       );
+      if (isRange && title) line.appendChild(el("span", "cc-tool-range", title));
+    }
+    if (canOpen) {
+      const meta = el("span", "cc-tool-meta", size);
+      const arrow = el("span", "cc-tool-arrow", "›");
+      arrow.setAttribute("aria-hidden", "true");
+      meta.appendChild(arrow);
+      line.appendChild(meta);
     }
 
-    const summary = summarizeToolInput(toolName, item.toolInput, extractedPath);
-    if (summary) {
-      headLeft.appendChild(el("span", "cc-tool-summary", summary));
-    }
+    // The change itself is worth seeing without a click
+    if (diff) row.appendChild(renderDiffBlock(diff));
+    if (!canOpen) return row;
 
-    head.appendChild(headLeft);
-    card.appendChild(head);
+    const key = `tool-${item.seq}`;
+    const openByDefault = isError && result.length > 0 && result.length < 500;
+    const isOpen = () => this.expandedToolOutputKeys.get(key) ?? openByDefault;
+    let body: HTMLElement | null = null;
+    const button = main as HTMLButtonElement;
+    button.type = "button";
+    button.dataset.toolKey = key;
+    button.setAttribute(
+      "aria-label",
+      [shownName, firstLineOf(shownTitle), filePath, status, size].filter(Boolean).join(", ")
+    );
 
-    const body = el("div", "cc-tool-body");
-    let hasBodyChildren = false;
-
-    // Bash command block
-    if (lower === "bash") {
-      const cmd = extractBashCommand(item.toolInput) || item.text || "";
-      if (cmd) {
-        body.appendChild(el("div", "cc-bash-cmd", cmd));
-        hasBodyChildren = true;
-      }
-    }
-
-    // Unified Diff block for Edit / MultiEdit / Write
-    const diffStr =
-      item.diff || buildFallbackDiffFromInput(toolName, item.toolInput);
-    if (diffStr) {
-      body.appendChild(renderDiffBlock(diffStr));
-      hasBodyChildren = true;
-    }
-
-    // Collapsible Tool Output
-    if (outputText && outputText.trim()) {
-      const key = `tool-out-${item.seq}`;
-      const isShortError = Boolean(isError && outputText.length < 500);
-      const isOpen = isShortError || this.expandedToolOutputKeys.has(key);
-
-      const toggleBtn = el(
-        "button",
-        "cc-tool-output-toggle",
-        isOpen
-          ? "▾ Hide output"
-          : `▸ Show output (${countLines(outputText)} lines)`
-      ) as HTMLButtonElement;
-      toggleBtn.type = "button";
-
-      const outBox = el(
-        "div",
-        `cc-tool-output${isOpen ? "" : " is-hidden"}${isError ? " is-error" : ""}`,
-        outputText
-      );
-
-      toggleBtn.addEventListener("click", () => {
-        if (this.expandedToolOutputKeys.has(key)) {
-          this.expandedToolOutputKeys.delete(key);
-        } else {
-          this.expandedToolOutputKeys.add(key);
+    const update = () => {
+      const open = isOpen();
+      button.setAttribute("aria-expanded", String(open));
+      row.classList.toggle("is-open", open);
+      if (!open) {
+        body?.remove();
+        body = null;
+      } else if (!body) {
+        // Built only when open, as a long chat has many long outputs
+        body = el("div", "cc-tool-body");
+        if (details) body.appendChild(el("div", command ? "cc-bash-cmd" : "cc-tool-output", details));
+        if (result) {
+          const box = el("div", `cc-tool-output${isError ? " is-error" : ""}`, result);
+          box.dataset.outputKey = key;
+          box.tabIndex = 0;
+          body.appendChild(box);
         }
-        const openNow = this.expandedToolOutputKeys.has(key);
-        outBox.classList.toggle("is-hidden", !openNow);
-        toggleBtn.textContent = openNow
-          ? "▾ Hide output"
-          : `▸ Show output (${countLines(outputText)} lines)`;
-      });
+        line.after(body);
+      }
+    };
+    button.addEventListener("click", () => {
+      this.expandedToolOutputKeys.set(key, !isOpen());
+      update();
+    });
+    update();
+    return row;
+  }
 
-      body.append(toggleBtn, outBox);
-      hasBodyChildren = true;
+  private buildErrorCard(errText: string, provider?: "gemini", title?: string): HTMLElement {
+    const card = el("div", "cc-error-card");
+    const isGemini = provider === "gemini" || /\bagy\b|antigravity cli/i.test(errText);
+    card.append(
+      el("div", "cc-error-card-title", title ?? (isGemini ? "⚠ Gemini Notice" : "⚠ Claude CLI Notice")),
+      el("div", "cc-error-card-text", errText)
+    );
+
+    const notInstalled = isGemini
+      ? /not found|not installed/i.test(errText)
+      : this.stateLoaded && !this.state.cli.installed;
+    if (bridge.vscode && !notInstalled && SIGN_IN_ERROR.test(errText)) {
+      card.appendChild(this.createSignInButton(isGemini ? "gemini" : "claude"));
+    } else if (!isGemini && /claude|install|not found|enoent|login|auth/i.test(errText)) {
+      const btn = el("button", "cc-btn-xs cc-sign-in-btn", "Open Claude CLI Setup Guide") as HTMLButtonElement;
+      btn.type = "button";
+      btn.addEventListener("click", () => this.openSetupModal());
+      card.appendChild(btn);
     }
-
-    if (hasBodyChildren) {
-      card.appendChild(body);
-    }
-
     return card;
   }
 
-  private buildErrorCard(errText: string): HTMLElement {
-    const card = el("div", "cc-error-card");
-    card.appendChild(el("div", "cc-error-card-title", "⚠ Claude CLI Notice"));
-    card.appendChild(el("div", "", errText));
+  /* ========================================================================
+     Sign-in, in a terminal of the editor
+     ======================================================================== */
+  private signIn(provider: SignInProvider, action: "login" | "install" = "login"): void {
+    bridge.vscode?.signIn(provider, action);
+  }
 
-    if (/claude|install|not found|enoent|login|auth/i.test(errText)) {
-      const btn = el(
-        "button",
-        "cc-btn-xs",
-        "Open Claude CLI Setup Guide"
-      ) as HTMLButtonElement;
-      btn.type = "button";
-      btn.style.alignSelf = "flex-start";
-      btn.addEventListener("click", () => this.openSetupModal());
-      card.appendChild(btn);
+  private createSignInButton(provider: SignInProvider, primary = false): HTMLButtonElement {
+    const install = provider === "claude" && !this.state.cli.installed;
+    const btn = el(
+      "button",
+      `${primary ? "cc-btn-primary" : "cc-btn-xs"} cc-sign-in-btn`,
+      install ? "Install Claude Code" : provider === "claude" ? "Sign in to Claude" : "Sign in to Gemini"
+    ) as HTMLButtonElement;
+    btn.type = "button";
+    btn.addEventListener("click", () => this.signIn(provider, install ? "install" : "login"));
+    return btn;
+  }
+
+  /** The terminal was closed. Only the CLI knows whether the sign-in worked. */
+  private async checkSignIn(provider: SignInProvider): Promise<void> {
+    try {
+      if (provider === "gemini") {
+        const status = await this.loadGemini(true);
+        this.quotaView.reloadGemini();
+        this.showToast(
+          status.signedIn ? "Signed in to Gemini" : status.error || "Gemini is not signed in yet."
+        );
+        return;
+      }
+      const res = await bridge.callTool<{ cli?: unknown }>("app_sign_in", {
+        provider: "claude",
+        action: "check",
+      });
+      if (!res.cli) throw new Error("Could not check the Claude sign-in.");
+      this.state.cli = normalizeCli(res.cli);
+      this.renderAllStaticControls();
+      this.renderCliDetails();
+      const { installed, authenticated } = this.state.cli;
+      this.showToast(
+        !installed
+          ? "Claude Code was not found yet."
+          : authenticated
+            ? "Signed in to Claude"
+            : "Claude is not signed in yet."
+      );
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : "Could not check the sign-in.");
+    }
+  }
+
+  /** For the welcome screens; null when Claude is ready, or not checked yet. */
+  private buildSignInCard(): HTMLElement | null {
+    const { installed, authenticated } = this.state.cli;
+    if (!this.stateLoaded || (installed && authenticated)) return null;
+    const card = el("div", "cc-sign-in-card");
+    const text = el("div", "cc-sign-in-text");
+    text.append(
+      el("strong", "", installed ? "Sign in to Claude" : "Claude Code is not installed"),
+      el(
+        "span",
+        "",
+        !bridge.vscode
+          ? "Open the setup guide for the commands."
+          : installed
+            ? "A terminal opens, and your browser completes the sign-in."
+            : "A terminal opens and installs it. Then sign in."
+      )
+    );
+    if (bridge.vscode) {
+      card.append(text, this.createSignInButton("claude", true));
+    } else {
+      const guide = el("button", "cc-btn-primary cc-sign-in-btn", "Open setup") as HTMLButtonElement;
+      guide.type = "button";
+      guide.addEventListener("click", () => this.openSetupModal());
+      card.append(text, guide);
     }
     return card;
   }
@@ -2917,6 +3265,8 @@ class ClaudeTeamworkUI {
     );
     head.append(icon, titles);
     card.appendChild(head);
+    const signInCard = this.buildSignInCard();
+    if (signInCard) card.appendChild(signInCard);
     return card;
   }
 
@@ -2936,7 +3286,7 @@ class ClaudeTeamworkUI {
       el(
         "p",
         "",
-        "Chats, the team lead and the verifier use your Claude CLI account. Gemini workers are optional and use your Google account. Your normal Antigravity chat stays Gemini: switch back anytime by typing in the standard Antigravity chat pane."
+        "The team lead and the verifier use your Claude CLI account, and so do chats and workers, unless you choose a Gemini model for them. Gemini uses your Google account. Your normal Antigravity chat stays Gemini: switch back anytime by typing in the standard Antigravity chat pane."
       )
     );
     wrap.appendChild(geminiCard);
@@ -2972,7 +3322,7 @@ class ClaudeTeamworkUI {
     );
 
     const defaultSelectRow = el("div", "cc-field");
-    defaultSelectRow.appendChild(el("label", "", "Default Claude Model"));
+    defaultSelectRow.appendChild(el("label", "", "Default model"));
     const defSelect = el("select", "cc-select") as HTMLSelectElement;
     for (const m of models) {
       const opt = document.createElement("option");
@@ -3152,18 +3502,25 @@ class ClaudeTeamworkUI {
      macOS + Windows Claude CLI Setup Guide Modal & Toasts
      ======================================================================== */
   private openSetupModal(): void {
+    this.setModelPopoverOpen(false);
+    this.setupReturnFocus = document.activeElement as HTMLElement | null;
     this.setupModalOpen = true;
     this.renderSetupModalContent();
     this.modalBackdropEl.classList.remove("is-hidden");
+    this.modalBodyEl.focus();
   }
 
   private closeSetupModal(): void {
     this.setupModalOpen = false;
     this.modalBackdropEl.classList.add("is-hidden");
+    this.setupReturnFocus?.focus();
+    this.setupReturnFocus = null;
   }
 
   private renderSetupModalContent(): void {
+    const hadFocus = this.modalBodyEl.contains(document.activeElement);
     this.modalBodyEl.textContent = "";
+    if (hadFocus) this.modalBodyEl.focus();
     const { cli } = this.state;
 
     const head = el("div", "cc-modal-head");
@@ -3177,7 +3534,7 @@ class ClaudeTeamworkUI {
     const statusBanner = el("div", "cc-card");
     const statusText = cli.installed
       ? `● Detected Claude CLI ${cli.version || ""} at ${cli.binaryPath || "PATH"} (${
-          cli.authenticated ? "Signed in ✓" : "Run `claude` once in terminal to sign in"
+          cli.authenticated ? "Signed in ✓" : "Not signed in"
         })`
       : "⚠ Claude Code CLI was not detected yet. Install it below on macOS or Windows:";
     const recheckBtn = el(
@@ -3201,7 +3558,20 @@ class ClaudeTeamworkUI {
       updateBtn.addEventListener("click", () => void this.updateCli());
       actions.appendChild(updateBtn);
     }
-    statusBanner.append(el("div", "", statusText), actions);
+    statusBanner.append(el("div", "", statusText));
+    if (bridge.vscode && !(cli.installed && cli.authenticated)) {
+      statusBanner.append(
+        this.createSignInButton("claude", true),
+        el(
+          "p",
+          "",
+          cli.installed
+            ? "A terminal opens, and your browser completes the sign-in. Close the terminal when it is done."
+            : "A terminal opens and runs the install command. Close it when it is done, then sign in."
+        )
+      );
+    }
+    statusBanner.append(actions);
 
     // Step 1A: macOS / Linux
     const macSection = el("div", "cc-field");
@@ -3241,12 +3611,12 @@ class ClaudeTeamworkUI {
         "2. Sign in with your Claude Account (Pro, Max, Team, or Console)"
       )
     );
-    loginSection.appendChild(createCopyCommandRow("claude"));
+    loginSection.appendChild(createCopyCommandRow("claude auth login"));
     loginSection.appendChild(
       el(
         "p",
         "cc-ws-label",
-        "Run `claude` once in your terminal to complete browser sign-in, then click Re-detect CLI above."
+        "Run it in your terminal and finish in the browser, then click Re-detect CLI above."
       )
     );
 
@@ -3256,7 +3626,7 @@ class ClaudeTeamworkUI {
       el(
         "p",
         "",
-        "Chats, the team lead and the verifier use your own Claude account. Gemini workers are optional and use your Google account. Normal Antigravity chat windows stay Gemini, with no interference."
+        "The team lead and the verifier use your own Claude account, and so do chats and workers, unless you choose a Gemini model for them. Gemini uses your Google account. Normal Antigravity chat windows stay Gemini, with no interference."
       )
     );
 
@@ -3356,6 +3726,20 @@ function createClaudeSparkSvg(size: number): SVGSVGElement {
     "M4.9 4.9l14.2 14.2",
     "M19.1 4.9L4.9 19.1",
   ];
+  for (const d of paths) {
+    const p = document.createElementNS(ns, "path");
+    p.setAttribute("d", d);
+    svg.appendChild(p);
+  }
+  return svg;
+}
+
+function createModeIcon(paths: string[]): SVGSVGElement {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("class", "cc-mode-icon");
+  svg.setAttribute("viewBox", "0 0 16 16");
+  svg.setAttribute("aria-hidden", "true");
   for (const d of paths) {
     const p = document.createElementNS(ns, "path");
     p.setAttribute("d", d);
@@ -3556,38 +3940,70 @@ function extractBashCommand(
   return null;
 }
 
-function summarizeToolInput(
-  toolName: string,
-  toolInput: Record<string, unknown> | string | undefined,
-  alreadyShownPath?: string
-): string {
-  if (!toolInput) return "";
-  if (typeof toolInput === "string") return toolInput;
+/** What a call does, in full. Empty when the tool name and the file already say it all. */
+function describeToolItem(item: ChatStreamItem, command: string | null, filePath?: string): string {
+  const input = item.toolInput;
+  if (typeof input === "string" && input.trim()) return input.trim();
+  // Tools without an input here come with a ready line, such as "run_command: ls"
+  const text = item.text?.trim() ?? "";
+  const prefix = `${item.toolName}:`;
+  const readyLine = text.startsWith(prefix)
+    ? text.slice(prefix.length).trim()
+    : text === item.toolName
+      ? ""
+      : text;
+  if (!input || typeof input === "string") return readyLine;
 
-  const lower = toolName.toLowerCase();
-  if (lower === "bash") {
-    return typeof toolInput.description === "string" ? toolInput.description : "";
-  }
-  if (lower === "glob" || lower === "grep") {
-    const pat =
-      typeof toolInput.pattern === "string"
-        ? toolInput.pattern
-        : typeof toolInput.query === "string"
-          ? toolInput.query
-          : "";
-    const dir =
-      typeof toolInput.path === "string" && toolInput.path !== alreadyShownPath
-        ? ` in ${toolInput.path}`
-        : "";
-    return pat ? `"${pat}"${dir}` : "";
-  }
-  if (lower === "read") {
+  const field = (...names: string[]) => {
+    for (const name of names) {
+      const value = input[name];
+      if (typeof value === "string" && value.trim()) return value.trim();
+    }
+    return "";
+  };
+  if (command !== null) return field("description") || command.trim() || readyLine;
+  const pattern = field("pattern");
+  if (pattern) return `"${pattern}"`;
+  if (filePath) {
     const parts: string[] = [];
-    if (typeof toolInput.offset === "number") parts.push(`L${toolInput.offset}`);
-    if (typeof toolInput.limit === "number") parts.push(`+${toolInput.limit}`);
-    return parts.join(" ");
+    if (typeof input.offset === "number") parts.push(`from line ${input.offset}`);
+    if (typeof input.limit === "number") parts.push(`${input.limit} lines`);
+    return parts.join(", ");
   }
-  return "";
+  return field("description", "query", "url", "skill", "prompt") || readyLine;
+}
+
+function firstLineOf(text: string): string {
+  return text.trim().split("\n", 1)[0];
+}
+
+/**
+ * Finds the result of each call. Results carry no id, and those of calls made
+ * together come after all of them, so each goes to the oldest call of its tool
+ * still without one.
+ */
+function pairToolResults(items: ChatStreamItem[]): {
+  resultOf: Map<number, ChatStreamItem>;
+  paired: Set<number>;
+} {
+  const resultOf = new Map<number, ChatStreamItem>();
+  const paired = new Set<number>();
+  let waiting: ChatStreamItem[] = [];
+  for (const item of items) {
+    // A new message means that what was still open never finished
+    if (item.role === "user") waiting = [];
+    else if (item.kind === "tool_use" && item.output === undefined) waiting.push(item);
+    else if (item.kind === "tool_result") {
+      const at = waiting.findIndex(
+        (use) => !item.toolName || !use.toolName || use.toolName === item.toolName
+      );
+      if (at < 0) continue;
+      resultOf.set(waiting[at].seq, item);
+      paired.add(item.seq);
+      waiting.splice(at, 1);
+    }
+  }
+  return { resultOf, paired };
 }
 
 function countLines(text: string): number {

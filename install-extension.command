@@ -1,5 +1,6 @@
 #!/bin/bash
-# Double-click to install Claude Teamwork in Antigravity IDE (macOS).
+# Double-click to install Claude Teamwork in Antigravity IDE (macOS), or in Visual
+# Studio Code when Antigravity is not there. To choose VS Code, pass --vscode.
 # In the source folder it builds the current code first. Next to a .vsix file it
 # installs that file, so Node.js is not needed.
 cd "$(dirname "$0")" || exit 1
@@ -11,13 +12,33 @@ fail() {
 }
 
 CLI=""
-for app in "/Applications/Antigravity IDE.app" "$HOME/Applications/Antigravity IDE.app"; do
-  if [ -x "$app/Contents/Resources/app/bin/antigravity-ide" ]; then
-    CLI="$app/Contents/Resources/app/bin/antigravity-ide"
-    break
-  fi
-done
-[ -n "$CLI" ] || fail "Antigravity IDE was not found in the Applications folder."
+EDITOR_NAME=""
+# find_editor <app name> <command inside the app>
+find_editor() {
+  local folder cli
+  for folder in "/Applications" "$HOME/Applications"; do
+    cli="$folder/$1.app/Contents/Resources/app/bin/$2"
+    if [ -x "$cli" ]; then
+      CLI="$cli"
+      EDITOR_NAME="$1"
+      return 0
+    fi
+  done
+  return 1
+}
+
+case "${1:-}" in
+  "")
+    find_editor "Antigravity IDE" antigravity-ide || find_editor "Visual Studio Code" code ||
+      fail "neither Antigravity IDE nor Visual Studio Code was found in the Applications folder."
+    ;;
+  --vscode)
+    find_editor "Visual Studio Code" code ||
+      fail "Visual Studio Code was not found in the Applications folder."
+    ;;
+  *) fail "unknown option $1. The only option is --vscode." ;;
+esac
+echo "Installing in $EDITOR_NAME."
 
 VSIX="claude-teamwork.vsix"
 if [ -f package.json ]; then
@@ -32,10 +53,10 @@ if [ -f package.json ]; then
 fi
 [ -f "$VSIX" ] || fail "$VSIX is missing. Keep it next to this installer."
 
-"$CLI" --install-extension "$VSIX" --force || fail "Antigravity IDE refused the extension."
+"$CLI" --install-extension "$VSIX" --force || fail "$EDITOR_NAME refused the extension."
 INSTALLED="$("$CLI" --list-extensions 2>/dev/null)"
 grep -qx "local.claude-teamwork" <<<"$INSTALLED" || fail "the extension is not in the list."
 
 echo
-echo "INSTALLED. In Antigravity IDE press Cmd+Shift+P and run: Developer: Reload Window"
+echo "INSTALLED. In $EDITOR_NAME press Cmd+Shift+P and run: Developer: Reload Window"
 echo "Then click the Claude Teamwork icon in the left bar."

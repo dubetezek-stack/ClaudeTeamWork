@@ -3,7 +3,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import { ServerClient } from "./server-client";
-import type { FromHost, FromWebview, OpenTarget } from "../shared/webview-protocol";
+import type { FromHost, FromWebview, OpenTarget, SignInProvider } from "../shared/webview-protocol";
 
 const VIEW_ID = "claudeTeamwork.panel";
 
@@ -26,6 +26,9 @@ let panel: vscode.WebviewPanel | undefined;
 let panelReady = false;
 let pendingTarget: OpenTarget | undefined;
 
+const SIGN_IN_NAMES: Record<SignInProvider, string> = { claude: "Claude", gemini: "Gemini" };
+const signInTerminals = new Map<SignInProvider, vscode.Terminal>();
+
 export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Claude Teamwork");
   const sharedDir = context.globalStorageUri.fsPath;
@@ -43,6 +46,15 @@ export function activate(context: vscode.ExtensionContext): void {
 
   context.subscriptions.push(
     log,
+    vscode.window.onDidCloseTerminal((closed) => {
+      for (const [provider, terminal] of signInTerminals) {
+        if (terminal !== closed) continue;
+        signInTerminals.delete(provider);
+        for (const webview of webviews) {
+          void webview.postMessage({ type: "signInFinished", provider } satisfies FromHost);
+        }
+      }
+    }),
     vscode.window.registerWebviewViewProvider(
       VIEW_ID,
       {
@@ -133,6 +145,8 @@ function connectWebview(
         return;
       case "openFile":
         return openFile(message.path, message.cwd);
+      case "signIn":
+        return signIn(message.provider, message.action);
       case "openUrl":
         if (/^https?:\/\//i.test(message.url)) {
           await vscode.env.openExternal(vscode.Uri.parse(message.url));
@@ -147,6 +161,49 @@ function connectWebview(
     webviews.delete(webview);
     subscription.dispose();
   });
+}
+
+/** Opens a terminal where the user signs in. The command comes from the server, never from the webview. */
+async function signIn(provider: SignInProvider, action: "login" | "install"): Promise<void> {
+  if (!Object.hasOwn(SIGN_IN_NAMES, provider) || !["login", "install"].includes(action)) return;
+  const label = SIGN_IN_NAMES[provider];
+  try {
+    if (!signInTerminals.has(provider)) {
+      const reply = await server!.callTool("app_sign_in", { provider, action });
+      const { command, args, env } = readTerminalCommand(reply);
+      // A second click may have opened it in the meantime
+      if (!signInTerminals.has(provider)) {
+        signInTerminals.set(
+          provider,
+          vscode.window.createTerminal({
+            name: action === "install" ? `Install ${label}` : `Sign in to ${label}`,
+            shellPath: command,
+            shellArgs: args,
+            env,
+            isTransient: true,
+          })
+        );
+      }
+    }
+    signInTerminals.get(provider)?.show();
+  } catch (err) {
+    const what = action === "install" ? `install ${label}` : `sign in to ${label}`;
+    void vscode.window.showErrorMessage(`Could not ${what}: ${errorText(err)}`);
+  }
+}
+
+function readTerminalCommand(reply: unknown): {
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+} {
+  const { isError, structuredContent } = reply as {
+    isError?: boolean;
+    structuredContent?: { error?: string; command?: string; args?: string[]; env?: Record<string, string> };
+  };
+  const { error, command, args, env } = structuredContent ?? {};
+  if (isError || !command) throw new Error(error || "The server gave no command to run.");
+  return { command, args: args ?? [], env: env ?? {} };
 }
 
 /** Opens `path`, `path:line` or `path:line:col`, relative to the panel's folder. */

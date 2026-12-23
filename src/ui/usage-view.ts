@@ -1,6 +1,9 @@
 /* Text for token counts and plan limits. */
 import type { PlanLimits, PlanWindow, TokenUsage } from "./types";
 
+/** At this much left or less, a limit is shown as a warning. */
+export const LOW_PERCENT = 20;
+
 export function formatTokens(count: number): string {
   if (count < 1000) return String(count);
   if (count < 999_500) return `${(count / 1000).toFixed(count < 9950 ? 1 : 0)}k`;
@@ -61,24 +64,32 @@ export function formatWhen(iso: string | undefined): string {
   return date.toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" });
 }
 
-/** The button in the header: what is left in the windows that have not reset. */
-export function describePlan(limits?: PlanLimits): { text: string; tooltip: string; low: boolean } {
-  const windows: Array<[string, string, PlanWindow | undefined]> = [
-    ["5h", "5-hour limit", limits?.fiveHour],
-    ["7d", "Weekly limit", limits?.sevenDay],
+/** "3d 11h", "4h 12m" or "12m"; empty for a date that is past or cannot be read. */
+export function formatResetIn(iso: string | undefined): string {
+  const minutes = Math.ceil((Date.parse(iso ?? "") - Date.now()) / 60_000);
+  if (!(minutes > 0)) return "";
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  if (days > 0) return hours > 0 ? `${days}d ${hours}h` : `${days}d`;
+  const rest = minutes % 60;
+  if (hours > 0) return rest > 0 ? `${hours}h ${rest}m` : `${hours}h`;
+  return `${rest}m`;
+}
+
+/** What is left in the windows of the Claude plan that have not reset. */
+export function describePlan(limits?: PlanLimits): { tooltip: string; low: boolean } {
+  const windows: Array<[string, PlanWindow | undefined]> = [
+    ["5-hour limit", limits?.fiveHour],
+    ["Weekly limit", limits?.sevenDay],
   ];
-  const text: string[] = [];
   const tooltip = ["Left in your Claude plan, as of the last message"];
   let low = false;
-  for (const [short, long, window] of windows) {
+  for (const [label, window] of windows) {
     if (!window || hasReset(window)) continue;
     const left = percentLeft(window);
-    text.push(`${short} ${left}% left`);
     const when = formatWhen(window.resetsAt);
-    tooltip.push(`${long}: ${left}% left${when ? `, resets ${when}` : ""}`);
-    if (left <= 20) low = true;
+    tooltip.push(`${label}: ${left}% left${when ? `, resets ${when}` : ""}`);
+    if (left <= LOW_PERCENT) low = true;
   }
-  return text.length > 0
-    ? { text: text.join(" · "), tooltip: tooltip.join("\n"), low }
-    : { text: "Quota", tooltip: "How much of your plans is left", low: false };
+  return { tooltip: tooltip.join("\n"), low };
 }
