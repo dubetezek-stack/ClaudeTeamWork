@@ -1,10 +1,12 @@
 # Claude Teamwork
 
+Created by Eduardo Betezek Monteiro
+
 A team of Claude agents inside the editor. A lead plans the work, workers build in parallel, and a verifier checks the result. It uses your own Claude Code account.
 
 **Needs:** Antigravity IDE or Visual Studio Code. Node.js and Python are not needed.
 
-- **Claude Code** (needed for teams) and the **Antigravity CLI** (`agy`, optional, for Gemini) are not inside the extension. The panel has an **Install** button for each, which runs the official installer (needs internet), and then a **Sign in** button.
+- **Claude Code** (needed for teams) and the **Antigravity CLI** (`agy`, optional, for Gemini) are not inside the extension. Here Claude Code means its terminal version (CLI), which is separate from the Claude Code extension of the editor: having only that extension is not enough. The panel has an install button for each (**Install Claude Code CLI** for Claude), which runs the official installer (needs internet), and then a **Sign in** button.
 - The two accounts are separate. A CLI already installed and signed in on this computer is reused.
 - Gemini-only chats work without Claude.
 
@@ -57,10 +59,11 @@ Click the model name to open the menu. Claude and Gemini models are in one list,
 
 - **Effort** sets how much the model thinks. Higher effort spends more tokens. The bar has a dot for each level and changes with the selected AI: Claude goes from Default to Max, and Gemini shows only the levels that the chosen model has. In **Teamwork** with a Gemini model, a second bar sets the effort of the lead and the verifier, which stay on Claude.
 - **Context window** sets the size at which Claude summarizes the conversation: automatic, 200k, 400k, 600k or 1M tokens. A smaller size spends fewer tokens, and it is never more than the model allows. It also applies to the Claude agents of a team, but not to Gemini. **Automatic** follows Claude Code and any size you saved there.
-- **Economy mode** picks Claude models for you. In the **Code** tab, the permission mode decides, by a fixed rule: Opus answers in Plan mode and Sonnet works in Edit, Auto and Full. It is not shown there while a Gemini model is chosen. In **Teamwork**, the lead decides: Opus plans and chooses the model and effort of each agent: usually Sonnet does the work and Opus checks it, with Haiku for simple edits and Opus for hard ones. Work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort, and then it is used for every Claude agent; with **Default** the lead chooses it. Picking a model by hand turns the mode off.
+- **Economy mode** picks Claude models for you. In the **Code** tab, the permission mode decides, by a fixed rule: Opus answers in Plan mode and Sonnet works in Edit, Auto and Full. It is not shown there while a Gemini model is chosen. In **Teamwork**, the lead decides: Opus plans and chooses the model and effort of each agent: usually Sonnet does the work and checks it, with Haiku for simple edits and Opus for hard or risky ones. Work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort, and then it is used for every Claude agent; with **Default** the lead chooses it. Picking a model by hand turns the mode off.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
-- **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
-- **View Usage**, in the model menu, shows how much is left of your Claude plan (5-hour and weekly limits) and of your Gemini quota, and when each resets. The Claude numbers come with each answer and are kept after a restart; the panel shows when they were read.
+- **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The count of an agent covers the current request only; earlier requests stay in the team total. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
+- **View Usage**, in the model menu, opens when the mouse is over it, and a click keeps it open. It shows how much is left of your Claude plan (5-hour and weekly limits) and of your Gemini quota, and when each resets. The Claude numbers are read when the panel opens, without sending a message or spending tokens, and are also updated with each answer; with an older CLI they appear after the first message. They are kept after a restart, and the panel shows when they were read.
+- **Team compared with one model**: a finished team run shows an estimate of the tokens and API price, next to what a single model would use. It is an estimate, not a measurement: it assumes the same steps done in one conversation with the lead's model. The team can also come out more expensive.
 
 ## Gemini
 

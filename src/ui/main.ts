@@ -58,8 +58,15 @@ import {
   type GeminiModelGroup,
 } from "./model-name";
 import { QuotaView, createGaugeIcon } from "./quota-view";
+import {
+  compareWithSingleModel,
+  comparisonSummary,
+  describeDifference,
+  hasUsage,
+  usesGemini,
+} from "./team-comparison";
 import { AgentPanel, TeamConversation, teamSpending } from "./team-view";
-import { describePlan, describeUsage, usageTooltip } from "./usage-view";
+import { describePlan, describeUsage, formatTokens, totalTokens, usageTooltip } from "./usage-view";
 
 const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
   {
@@ -173,6 +180,9 @@ interface EffortSlider {
   input: HTMLInputElement;
   dots: HTMLElement;
 }
+
+const CLI_NEEDED =
+  "Claude Teamwork runs the terminal version of Claude Code (the CLI). It is separate from the Claude Code extension of the editor, so you may have that one and still need this.";
 
 class ClaudeTeamworkUI {
   private state: BackendAppState = {
@@ -338,6 +348,8 @@ class ClaudeTeamworkUI {
   private teamHeadEl!: HTMLElement;
   private teamStatusEl!: HTMLElement;
   private teamUsageEl!: HTMLElement;
+  private comparisonEl!: HTMLDetailsElement;
+  private comparisonSignature = "";
   private graphEl!: HTMLElement;
   private teamConversation!: TeamConversation;
   private agentPanel!: AgentPanel;
@@ -790,6 +802,13 @@ class ClaudeTeamworkUI {
       getPlanLimits: () => this.state.planLimits,
       loadGemini: (refresh) => this.loadGemini(refresh),
       createGeminiButton: bridge.vscode ? () => this.createSignInButton("gemini") : undefined,
+      loadPlan: (refresh) => this.loadPlanUsage(refresh),
+      claudeProblem: () => {
+        const { installed, authenticated } = this.state.cli;
+        if (!this.stateLoaded || (installed && authenticated)) return null;
+        return installed ? "signed-out" : "missing";
+      },
+      createClaudeButton: bridge.vscode ? () => this.createSignInButton("claude") : undefined,
       onToggle: () => this.placeUsagePanel(),
     });
     this.modelPopover.append(popHead, popBody, usageBtn);
@@ -1008,7 +1027,8 @@ class ClaudeTeamworkUI {
     });
     bar.append(this.teamStatusEl, this.teamUsageEl, graphBtn);
     this.graphEl = el("div", "cc-team-graph");
-    this.teamHeadEl.append(bar, this.graphEl);
+    this.comparisonEl = el("details", "cc-team-comparison is-hidden") as HTMLDetailsElement;
+    this.teamHeadEl.append(bar, this.comparisonEl, this.graphEl);
     if (typeof ResizeObserver === "function") {
       new ResizeObserver(() => this.renderTeamGraph()).observe(this.teamHeadEl);
     }
@@ -1884,7 +1904,7 @@ class ClaudeTeamworkUI {
     }
     this.cliPillBtn.append(dot, document.createTextNode(labelText));
     this.cliPillBtn.title = !cli.installed
-      ? "The Claude CLI was not detected. Click to install it."
+      ? "The terminal version of Claude Code (CLI) was not detected. It is separate from the editor extension. Click to install it."
       : cli.authenticated
         ? "Version of the installed Claude CLI. Click to open setup and update."
         : "Claude is not signed in. Click to sign in.";
@@ -3146,7 +3166,7 @@ class ClaudeTeamworkUI {
     const install = this.signInAction(btn) === "install";
     btn.textContent = install
       ? claude
-        ? "Install Claude Code"
+        ? "Install Claude Code CLI"
         : "Install Antigravity CLI"
       : claude
         ? "Sign in to Claude"
@@ -3158,6 +3178,25 @@ class ClaudeTeamworkUI {
     document.querySelectorAll<HTMLButtonElement>("button[data-sign-in]").forEach((btn) => {
       this.labelSignInButton(btn);
     });
+  }
+
+  private planUsageSeq = 0;
+
+  /** Plan limits for the Usage panel. It spends no tokens. */
+  private async loadPlanUsage(refresh: boolean): Promise<void> {
+    const seq = ++this.planUsageSeq;
+    const res = await bridge.callTool<{ planLimits?: unknown; error?: string }>("app_plan_usage", {
+      refresh,
+    });
+    if (seq !== this.planUsageSeq) return;
+    const limits = normalizePlanLimits(res.planLimits);
+    if (limits) {
+      this.state.planLimits = limits;
+      this.renderSpendingControls();
+    }
+    if (res.error || res.planLimits === undefined) {
+      throw new Error(res.error || "Could not read the Claude usage.");
+    }
   }
 
   /** The terminal was closed. Only the CLI knows whether the sign-in worked. */
@@ -3184,9 +3223,10 @@ class ClaudeTeamworkUI {
       this.renderAllStaticControls();
       this.renderCliDetails();
       const { installed, authenticated } = this.state.cli;
+      if (installed && authenticated) this.quotaView.reloadPlan();
       this.showToast(
         !installed
-          ? "Claude Code was not found yet."
+          ? "The terminal version of Claude Code (CLI) was not found yet."
           : authenticated
             ? "Signed in to Claude"
             : "Claude Code is installed, but not signed in yet."
@@ -3203,7 +3243,10 @@ class ClaudeTeamworkUI {
     const card = el("div", "cc-sign-in-card");
     const text = el("div", "cc-sign-in-text");
     text.append(
-      el("strong", "", installed ? "Sign in to Claude" : "Claude Code is not installed"),
+      el("strong", "", installed ? "Sign in to Claude" : "Claude Code for the terminal is needed")
+    );
+    if (!installed) text.append(el("span", "", CLI_NEEDED));
+    text.append(
       el(
         "span",
         "",
@@ -3211,7 +3254,7 @@ class ClaudeTeamworkUI {
           ? "Open the setup guide for the commands."
           : installed
             ? "A terminal opens, and your browser completes the sign-in."
-            : "A terminal opens and installs it. Then sign in."
+            : "Click Install: a terminal opens and runs the official installer. When it finishes, close the terminal and sign in."
       )
     );
     if (!installed) text.append(el("span", "", "Gemini chats can be used without Claude."));
@@ -3268,6 +3311,7 @@ class ClaudeTeamworkUI {
     this.teamHighestSeq = 0;
     this.openAgent = null;
     this.graphSignature = "";
+    this.comparisonEl.open = false;
     this.teamConversation.clear();
     this.setTeamTarget("team");
     this.renderTeam(true);
@@ -3542,8 +3586,13 @@ class ClaudeTeamworkUI {
     this.teamStatusEl.title = run.error || "";
     const { usage, costUsd } = teamSpending(run, this.teamMembers);
     this.teamUsageEl.textContent = describeUsage(usage, costUsd);
-    this.teamUsageEl.title = usageTooltip(usage);
+    const earlier = run.pastUsage ? totalTokens(run.pastUsage) : 0;
+    this.teamUsageEl.title = [
+      usageTooltip(usage),
+      ...(earlier > 0 ? [`Earlier requests: ${formatTokens(earlier)} tokens`] : []),
+    ].join("\n");
 
+    this.renderComparison(run, active);
     this.renderTeamGraph();
     this.teamConversation.update(
       this.teamMembers,
@@ -3551,6 +3600,57 @@ class ClaudeTeamworkUI {
       active,
       run.status === "error" ? run.error : undefined,
       forceScroll
+    );
+  }
+
+  /** The finished run against one model alone. Redrawn only when it changes, so it stays as it is. */
+  private renderComparison(run: TeamRunSummary, active: boolean): void {
+    const result = active ? null : compareWithSingleModel(run, this.teamMembers);
+    const lead = this.teamMembers.find((m) => m.role === "lead" && hasUsage(m));
+    this.comparisonEl.classList.toggle("is-hidden", !result);
+    if (!result || !lead) return;
+
+    const model = agentModelName(lead, this.state.models);
+    const hasGemini = this.teamMembers.some((m) => hasUsage(m) && usesGemini(m));
+    const signature = JSON.stringify([result, model, hasGemini]);
+    if (signature === this.comparisonSignature) return;
+    this.comparisonSignature = signature;
+
+    const { team, single } = result;
+    const hasPrice = team.costUsd !== undefined && single.costUsd !== undefined;
+    const price = (cost = 0) => `≈ $${cost.toFixed(cost < 0.1 ? 3 : 2)}`;
+    const row = (cellTag: "th" | "td", name: string, tokens: string, cost: string) => {
+      const tr = el("tr");
+      const head = el("th", "", name) as HTMLTableCellElement;
+      head.scope = cellTag === "th" ? "col" : "row";
+      tr.append(head, el(cellTag, "", tokens));
+      if (hasPrice) tr.append(el(cellTag, "", cost));
+      return tr;
+    };
+    const table = el("table");
+    const head = el("thead");
+    head.append(row("th", "", "Tokens", "API price"));
+    const body = el("tbody");
+    body.append(
+      row("td", "Team", formatTokens(team.tokens), price(team.costUsd)),
+      row("td", `${model} alone`, formatTokens(single.tokens), price(single.costUsd)),
+      row(
+        "td",
+        "Difference",
+        describeDifference(team.tokens, single.tokens, "fewer"),
+        describeDifference(team.costUsd ?? 0, single.costUsd ?? 0, "less")
+      )
+    );
+    table.append(head, body);
+
+    const notes = [
+      "Estimate, not a measurement: assumes the same steps in one conversation. Most tokens are cache reads, which cost much less.",
+    ];
+    if (hasGemini && hasPrice) notes.push("The cost of Gemini agents is not in the team price.");
+    this.comparisonEl.replaceChildren(
+      el("summary", "", comparisonSummary(result, model)),
+      table,
+      ...notes.map((note) => el("p", "", note))
     );
   }
 
@@ -3872,7 +3972,9 @@ class ClaudeTeamworkUI {
     let text = !status
       ? "Checking…"
       : !status.installed
-        ? "Not installed"
+        ? claude
+          ? "Terminal version (CLI) not installed"
+          : "Not installed"
         : status.signedIn
           ? "Ready ✓"
           : "Not signed in";
@@ -3883,6 +3985,7 @@ class ClaudeTeamworkUI {
 
     const row = el("div", "cc-card");
     row.append(el("h3", "", claude ? "Claude" : "Gemini"), el("p", "", text));
+    if (claude && status && !status.installed) row.append(el("p", "", CLI_NEEDED));
     if (bridge.vscode && status && !ready) {
       row.append(
         this.createSignInButton(provider, true),
@@ -3917,7 +4020,7 @@ class ClaudeTeamworkUI {
       ? `● Detected Claude CLI ${cli.version || ""} at ${cli.binaryPath || "PATH"} (${
           cli.authenticated ? "Signed in ✓" : "Not signed in"
         })`
-      : "⚠ Claude Code CLI was not detected yet. Install it below on macOS or Windows:";
+      : "⚠ The terminal version of Claude Code (CLI) was not detected yet. It is separate from the editor extension. Install it below on macOS or Windows:";
     const recheckBtn = el(
       "button",
       "cc-btn-xs",

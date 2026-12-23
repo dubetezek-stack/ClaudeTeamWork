@@ -247,7 +247,7 @@ const tests = {
     assert.deepEqual(models("lead"), ["opus"]);
     assert.deepEqual(models("w1"), ["haiku", "sonnet"]);
     assert.deepEqual(models("w2"), ["opus"]);
-    assert.deepEqual(models("verifier"), ["opus", "opus"]);
+    assert.deepEqual(models("verifier"), ["sonnet", "sonnet"]);
     for (const call of r.calls()) {
       assert.equal(flag(call, "--effort"), "medium");
       assert.equal(flag(call, "--tools"), flag(call, "--allowedTools"));
@@ -301,7 +301,7 @@ const tests = {
     assert.equal((await r.finish()).status, "done");
     const used = (role) => [flag(r.calls(role)[0], "--model"), flag(r.calls(role)[0], "--effort")];
     assert.deepEqual(used("w1"), ["sonnet", "medium"]);
-    assert.deepEqual(used("verifier"), ["opus", "medium"]);
+    assert.deepEqual(used("verifier"), ["sonnet", "medium"]);
   },
   async "a worker starts after those it depends on, and gets their reports"() {
     const lead = planWith([
@@ -880,6 +880,49 @@ const tests = {
     assert.equal((await r.finish()).status, "done");
     assert.equal(r.calls("verifier").length, 2);
   },
+  async "the audit after a fix checks the fix, unless the user changed files meanwhile"() {
+    const scenario = (delay) => ({
+      w1: [{}, { delay, text: "[done] fixed the typo" }],
+      verifier: [{ text: "[fix:@w1] typo in the title; tests passed" }, {}],
+    });
+    const r = start("recheck", scenario(0));
+    assert.equal((await r.finish()).status, "done");
+    const [full, focused] = r.calls("verifier").map((c) => c.prompt);
+    assert.match(full, /Worker Deliverables:/);
+    assert.match(focused, /Your first report:\n\[fix:@w1\] typo in the title[^]*Fix summary: \[done\] fixed the typo[^]*Check the fix/);
+    assert.doesNotMatch(focused, /Worker Deliverables:/);
+
+    // w2 is free and starts at once; w1 is busy with the fix, so its message waits in line
+    for (const to of ["w2", "w1"]) {
+      const edited = start(`recheck-edited-${to}`, scenario(600));
+      await edited.until(() => edited.calls("w1").length === 2, "the fix to start");
+      edited.say(to, "one more change");
+      assert.equal((await edited.finish()).status, "done");
+      assert.match(edited.calls(to).at(-1).prompt, /one more change/);
+      assert.equal(edited.calls("verifier").length, 2);
+      const again = edited.calls("verifier")[1].prompt;
+      assert.match(again, /Worker Deliverables:/, to);
+      assert.doesNotMatch(again, /Your first report/, to);
+    }
+  },
+  async "a verifier turn that is running when the new plan arrives is counted once"() {
+    const r = start("usage-race", {
+      lead: [{ text: PLAN }, { text: PLAN, delay: 400 }],
+      verifier: [{}, { delay: 1000, text: "sure" }, {}],
+    });
+    await r.finish();
+    r.say("team", "more");
+    await r.until(() => r.calls("lead").length === 2, "the new plan to start");
+    r.say("verifier", "is it fine?");
+    await r.until(() => r.calls("verifier").length === 2, "the verifier to answer");
+    const run = await r.finish();
+    assert.equal(run.status, "done");
+    const { members } = r.poll();
+    const output = members.reduce((sum, m) => sum + m.usage.output, run.pastUsage.output);
+    const cost = members.reduce((sum, m) => sum + m.costUsd, run.pastCostUsd);
+    assert.equal(output, 2 * r.calls().length);
+    assert.equal(cost, 0.5 * r.calls().length);
+  },
   async "a message to the team on a finished run starts a new round with the current settings"() {
     const next = JSON.parse(PLAN);
     next.workers = [{ ...next.workers[0], name: "w3", taskTitle: "w3" }];
@@ -900,20 +943,26 @@ const tests = {
     assert.equal(flag(r.calls("w3")[0], "--model"), "opus");
     assert.ok(!flag(r.calls("w3")[0], "--allowedTools").includes("Edit"));
     assert.match(r.calls("verifier")[1].prompt, /Goal: now make it blue/);
-    // The workers that left still count in the total
-    assert.equal(run.pastCostUsd, 1);
-    assert.equal(run.pastUsage.output, 4);
+    // Each agent counts this request only, and the first one stays in the total
+    assert.equal(run.pastCostUsd, 2);
+    assert.equal(run.pastUsage.output, 8);
+    for (const m of r.poll().members) assert.equal(m.usage.output, 2, m.name);
   },
   async "a follow-up that only needs an answer changes nothing else"() {
     for (const [name, text] of [["json", '{"answer": "It is red."}'], ["prose", "It is red. See [1]."]]) {
       const r = start(`answer-${name}`, { lead: [{ text: PLAN }, { text }], w1: [{ exit: 1, stderr: "disk full" }] });
       const before = await r.finish();
       assert.equal(before.status, "error");
+      const spent = () => r.poll().members.filter((m) => m.role !== "lead").map((m) => [m.usage, m.costUsd]);
+      const first = spent();
       r.say("team", "what color is it?");
       const run = await r.finish();
       assert.equal(run.status, "error");
       assert.equal(run.error, before.error);
       assert.equal(r.poll().members.length, 4);
+      assert.deepEqual(spent(), first);
+      assert.equal(r.member("lead").usage.output, 2);
+      assert.equal(run.pastUsage.output, 2);
       const last = r.poll().board.at(-1);
       assert.equal(last.from, "lead");
       assert.match(last.text, /^@user It is red\./);

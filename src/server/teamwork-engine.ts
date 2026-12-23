@@ -68,6 +68,7 @@ import {
   type TeamRunRecord,
   type TeamRunStatus,
   type TeamRunSummary,
+  type TokenUsage,
 } from "./types";
 
 export interface PlannedWorkerSpec {
@@ -145,8 +146,8 @@ const ATTACHMENT_RULE = `Describe in the instructions what matters in each attac
 
 const ECONOMY_PLANNING_RULES = [
   `Spend as few tokens as possible. You decide the model and effort of each worker and of the verifier:`,
-  `- Usual choice: "sonnet" for workers and "opus" for the verifier, with "medium" effort.`,
-  `- "haiku" for mechanical, fully specified edits; "opus" for a worker only when its task is really subtle; "sonnet" for the verifier when the check is simple.`,
+  `- Usual choice: "sonnet" for workers and for the verifier, with "medium" effort.`,
+  `- "haiku" for mechanical, fully specified edits; "opus" for a worker only when its task is really subtle; "opus" for the verifier only when the change is subtle or risky.`,
   `- "difficulty" decides the model of a worker only when you leave its "model" out.`,
 ];
 
@@ -590,6 +591,15 @@ function workerAccess(mode: PermissionMode) {
   return { allowedTools: allowedToolsForMode(mode), permissionMode: mode };
 }
 
+/** What a member spent stays in the team total, and its own count starts again. */
+function moveToPast(run: TeamRunRecord["run"], member: TeamMember): void {
+  if (!member.usage && member.costUsd === undefined) return;
+  if (member.usage) run.pastUsage = addUsage(run.pastUsage, member.usage);
+  run.pastCostUsd = (run.pastCostUsd ?? 0) + (member.costUsd ?? 0);
+  member.usage = undefined;
+  member.costUsd = undefined;
+}
+
 /** The verifier runs checks, except in a run that may only read. */
 function verifierTools(mode: PermissionMode): string {
   return mode === "plan" ? allowedToolsForMode("plan") : "Read,Glob,Grep,Bash";
@@ -693,7 +703,7 @@ export class TeamworkEngine {
         .map((s) => s.record)
         .sort((a, b) => Date.parse(b.run.updatedAt) - Date.parse(a.run.updatedAt))
         .slice(0, 35);
-      writePrivateFile(this.runsFilePath, JSON.stringify(list, null, 2));
+      writePrivateFile(this.runsFilePath, JSON.stringify(list));
     } catch {
       // ignore write errors
     }
@@ -1002,9 +1012,9 @@ export class TeamworkEngine {
       }
 
       // The new workers replace those of the previous request, whose spending still counts.
-      for (const old of record.members.filter((m) => m.role === "worker")) {
-        if (old.usage) record.run.pastUsage = addUsage(record.run.pastUsage, old.usage);
-        record.run.pastCostUsd = (record.run.pastCostUsd ?? 0) + (old.costUsd ?? 0);
+      // The verifier starts this request from zero too.
+      for (const old of record.members.filter((m) => m.role !== "lead")) {
+        moveToPast(record.run, old);
       }
       if (followUp) {
         state.runProblem = undefined;
@@ -1316,6 +1326,8 @@ export class TeamworkEngine {
     configuredApiKey?: string
   ): Promise<void> {
     const { record } = state;
+    /** The audit that asked for a fix, so that the next one only checks the fix. */
+    let firstAudit: { report: string; fixed: TeamMember; edits: number } | undefined;
 
     while (!state.cancelled) {
       // Never audit files that a worker is still changing on the user's request.
@@ -1352,6 +1364,20 @@ export class TeamworkEngine {
         )
         .join("\n\n");
 
+      // Changes the user asked for since then need a full audit again
+      const deliverables = () =>
+        firstAudit && firstAudit.edits === state.userEdits
+          ? [
+              `You already audited this work and asked for a fix. Your first report:`,
+              firstAudit.report,
+              ``,
+              `@${firstAudit.fixed.name} (${firstAudit.fixed.status}) then replied. Owned files: ${firstAudit.fixed.ownedFiles.join(", ") || "(assigned slice)"}`,
+              `Fix summary: ${firstAudit.fixed.summary || "(no summary)"}`,
+              ``,
+              `Check the fix, rerun the checks it can affect, and run those your first report did not list as passed. Do not audit the rest again.`,
+            ]
+          : [`Worker Deliverables:`, workerReports];
+
       const verifierPrompt = async () => [
         `[TEAMWORK_ROLE: @verifier]`,
         `You are @verifier, the quality & integration verifier for this Claude Teamwork run.`,
@@ -1359,8 +1385,7 @@ export class TeamworkEngine {
         `Goal: ${goal}`,
         `Verification Criteria: ${record.run.verificationCriteria || "Check all modified files and run relevant checks."}`,
         ``,
-        `Worker Deliverables:`,
-        workerReports,
+        ...deliverables(),
         ...userChanges(record),
         ...filesSection(record.files),
         ...(await this.contextSection(
@@ -1370,11 +1395,13 @@ export class TeamworkEngine {
         )),
         ``,
         `Inspect the modified files/diffs and run read-only or test checks as needed (do NOT edit code yourself).`,
-        `- In a git repository, start with \`git status\` and \`git diff\`. Read only the changed parts, and new files.`,
-        `- Make independent tool calls together in one step, and run each full check once.`,
+        `- In a git repository, start with \`git status\` and \`git diff --stat\`, then diff only the files of this request. Read only the changed parts, and new files.`,
+        `- Cut long command output (e.g. \`| tail -n 40\`) but keep the exit status (\`set -o pipefail\`).`,
+        `- Make independent tool calls together in one step, and run each full check once. Do not build new test tools when existing tests cover the change.`,
+        `- Keep the report short.`,
         `- If everything satisfies the goal and briefs, start your response with "[verified]" followed by a concise verification report.`,
         record.run.fixRound < 1
-          ? `- If a specific worker introduced a concrete bug or missed a requirement, start your response with "[fix:@<worker-name>]" followed by exact actionable feedback for that worker.`
+          ? `- If a specific worker introduced a concrete bug or missed a requirement, start your response with "[fix:@<worker-name>]" followed by exact actionable feedback for that worker. List every problem you found and which checks passed.`
           : `- This is the final pass. If a problem remains, start your response with "[failed]" followed by what is still wrong.`,
         `- Your response must start with one of these tags. Never report [verified] if a worker's deliverable is missing or broken.`,
         `- Only if you learned something lasting and not obvious that other agents need, add this block at the very end of your response:`,
@@ -1421,6 +1448,11 @@ export class TeamworkEngine {
           : null;
 
       if (fixDirective) {
+        firstAudit = {
+          report: verRes.assistantText.trim(),
+          fixed: fixDirective.worker,
+          edits: editsBefore,
+        };
         record.run.fixRound += 1;
         record.run.status = "fixing";
         verifier.status = "waiting";
@@ -1747,8 +1779,9 @@ export class TeamworkEngine {
       const textChunks: string[] = [];
       let stderrBuf = "";
       const plainLines: string[] = [];
-      const usageBefore = member.usage;
-      const costBefore = member.costUsd ?? 0;
+      /** What this turn has already added to the member, whose count may be moved meanwhile. */
+      let counted: TokenUsage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+      let countedCost = 0;
       let child: ChildProcess;
       // A stopped agent may still print a few lines after its next turn began.
       const isCurrent = () => state.activeProcs.get(member.name) === child;
@@ -1781,8 +1814,15 @@ export class TeamworkEngine {
         },
         setUsage: (usage, costUsd) => {
           if (!isCurrent()) return;
-          member.usage = addUsage(usageBefore, usage);
-          member.costUsd = costBefore + costUsd;
+          member.usage = addUsage(member.usage, {
+            input: usage.input - counted.input,
+            output: usage.output - counted.output,
+            cacheRead: usage.cacheRead - counted.cacheRead,
+            cacheWrite: usage.cacheWrite - counted.cacheWrite,
+          });
+          member.costUsd = (member.costUsd ?? 0) + costUsd - countedCost;
+          counted = usage;
+          countedCost = costUsd;
         },
       };
 
@@ -2054,6 +2094,9 @@ export class TeamworkEngine {
         member.currentActivity = "Queued for parallel execution";
       }
 
+      // Also when the message waits in line: the worker will change files because of it
+      if (member.role === "worker") state.userEdits += 1;
+
       const busy = state.activeProcs.has(member.name) || state.preparing.has(member.name);
       if (busy || (state.orchestrating && !state.cancelled && member.status === "waiting")) {
         const queued = state.inbox.get(member.name) ?? [];
@@ -2095,7 +2138,6 @@ export class TeamworkEngine {
       if (!state.orchestrating && ["done", "stopped", "error"].includes(run.status)) {
         run.status = "executing";
       }
-      if (member.role === "worker") state.userEdits += 1;
 
       const followUp = this.runTurnWithInbox({
         state,
@@ -2187,6 +2229,7 @@ export class TeamworkEngine {
     run.status = "planning";
     run.error = undefined;
     run.fixRound = 0;
+    moveToPast(run, lead);
     lead.status = "working";
     lead.currentActivity = "Reading the new request...";
 

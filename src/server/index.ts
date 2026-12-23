@@ -28,6 +28,7 @@ import {
   runClaudeQuickCommand,
   writePrivateFile,
 } from "./platform";
+import { readPlanUsage } from "./plan-usage";
 import { MAX_PARALLEL_WORKERS, TeamworkEngine } from "./teamwork-engine";
 import { initPlanLimits, latestPlanLimits } from "./usage";
 import { VoiceInput } from "./voice";
@@ -415,6 +416,10 @@ const ATTACHMENTS_JSON_SCHEMA = {
 };
 
 const GeminiInputSchema = z.object({
+  refresh: z.boolean().optional(),
+});
+
+const PlanUsageInputSchema = z.object({
   refresh: z.boolean().optional(),
 });
 
@@ -962,6 +967,18 @@ async function main(): Promise<void> {
           _meta: APP_ONLY_META,
         },
         {
+          name: "app_plan_usage",
+          description:
+            "Read how much of the Claude plan limits is used, without sending a message or spending tokens.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              refresh: { type: "boolean" },
+            },
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
           name: "app_voice",
           description: "Dictate a message with the microphone (macOS): start, poll, stop or cancel.",
           inputSchema: {
@@ -1165,6 +1182,12 @@ async function main(): Promise<void> {
         case "app_gemini": {
           const { refresh } = GeminiInputSchema.parse(args);
           return formatAppToolResponse({ ...(await getGeminiInfo(refresh)) });
+        }
+
+        case "app_plan_usage": {
+          const { refresh } = PlanUsageInputSchema.parse(args);
+          const apiKey = configStore.getRaw().anthropicApiKey;
+          return formatAppToolResponse({ ...(await readPlanUsage({ refresh, apiKey })) });
         }
 
         case "app_voice": {

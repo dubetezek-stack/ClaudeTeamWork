@@ -16,7 +16,7 @@ export interface ModelChoice {
 }
 
 export const PLANNER: ModelChoice = { model: "opus", effort: "medium" };
-export const VERIFIER: ModelChoice = { model: "opus", effort: "medium" };
+export const VERIFIER: ModelChoice = { model: "sonnet", effort: "medium" };
 
 /** The models the lead can choose from, weakest first. */
 const LEAD_MODELS = ["haiku", "sonnet", "opus"];

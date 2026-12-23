@@ -2,6 +2,7 @@
   "name": "claude-teamwork-plugin",
   "version": "1.0.0",
   "private": true,
+  "author": { "name": "Eduardo Betezek Monteiro" },
   "description": "Cross-platform Antigravity MCP App plugin bringing Claude Code & Multi-Agent Teamwork alongside Gemini.",
   "scripts": {
     "build": "node scripts/build.mjs",
@@ -12,7 +13,7 @@
     "export:extension": "npm run build && npm run package:extension",
     "publish:extension": "node scripts/publish-extension.mjs",
     "install:extension": "./install-extension.command",
-    "test": "node tests/behavior.mjs && node tests/shared-context.mjs && node tests/chat-features.mjs && node tests/voice.mjs && node tests/verify.mjs && node tests/distribution.mjs && node tests/security.mjs && node tests/security-ui.mjs"
+    "test": "node tests/behavior.mjs && node tests/shared-context.mjs && node tests/chat-features.mjs && node tests/voice.mjs && node tests/plan-usage.mjs && node tests/team-comparison.mjs && node tests/verify.mjs && node tests/distribution.mjs && node tests/security.mjs && node tests/security-ui.mjs"
   },
   "dependencies": {
     "@modelcontextprotocol/ext-apps": "^1.0.0",

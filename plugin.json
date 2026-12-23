@@ -2,6 +2,7 @@
   "name": "claude-teamwork",
   "displayName": "Claude Code + Teamwork",
   "version": "1.0.0",
+  "author": { "name": "Eduardo Betezek Monteiro" },
   "description": "Dedicated Claude Code and multi-agent Teamwork workspace panel powered by your Claude CLI subscription, featuring automatic discovery of new Claude models alongside Gemini.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

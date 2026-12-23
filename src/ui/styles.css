@@ -1820,6 +1820,7 @@ button.cc-tool-main:focus-visible::after {
 
 .cc-team-head.is-hidden,
 .cc-team-graph.is-hidden,
+.cc-team-comparison.is-hidden,
 .cc-team-target.is-hidden,
 .cc-team-options.is-hidden {
   display: none;
@@ -1843,6 +1844,54 @@ button.cc-tool-main:focus-visible::after {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.cc-team-comparison {
+  padding: 2px 10px 4px;
+  font-size: 11px;
+  color: var(--cc-text-secondary);
+}
+
+.cc-team-comparison > summary {
+  cursor: pointer;
+  overflow-wrap: anywhere;
+}
+
+.cc-team-comparison > summary:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 1px;
+}
+
+.cc-team-comparison table {
+  width: 100%;
+  max-width: 420px;
+  margin: 4px 0;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-team-comparison th,
+.cc-team-comparison td {
+  padding: 3px 8px 3px 0;
+  border-bottom: 1px solid var(--cc-border-secondary);
+  font-weight: 400;
+  text-align: right;
+}
+
+.cc-team-comparison th:first-child {
+  text-align: left;
+  overflow-wrap: anywhere;
+}
+
+.cc-team-comparison tbody tr:last-child > * {
+  border-bottom: 0;
+  font-weight: 600;
+  color: var(--cc-text-primary);
+}
+
+.cc-team-comparison p {
+  margin: 2px 0;
+  color: var(--cc-text-tertiary);
 }
 
 .cc-team-graph {

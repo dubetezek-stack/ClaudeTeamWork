@@ -31,6 +31,7 @@ const PANEL_TOOLS = new Set([
   "app_team_poll",
   "app_team_context",
   "app_gemini",
+  "app_plan_usage",
   "app_voice",
 ]);
 

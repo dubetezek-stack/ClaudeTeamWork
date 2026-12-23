@@ -102,7 +102,8 @@ export class HomeView {
 
     const top = make("div", "cc-home-top");
     top.append(head, actions, this.searchInput);
-    this.element.append(top, scroll, makeVersion("cc-home-list-version"));
+    const author = make("div", "cc-home-author", "Created by Eduardo Betezek Monteiro");
+    this.element.append(top, scroll, author, makeVersion("cc-home-list-version"));
   }
 
   update(data: HomeData): void {

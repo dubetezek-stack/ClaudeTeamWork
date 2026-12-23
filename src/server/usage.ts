@@ -96,6 +96,24 @@ function readWindow(raw: unknown): PlanWindow | undefined {
   };
 }
 
+/** Saves the `rate_limits` of a `get_usage` answer, in 0-100. False when it has no limits. */
+export function savePlanUsage(raw: unknown): boolean {
+  const read = (value: unknown): PlanWindow | undefined => {
+    const { utilization, resets_at } = asObject(value);
+    if (typeof utilization !== "number" || !Number.isFinite(utilization)) return undefined;
+    const reset = typeof resets_at === "string" ? Date.parse(resets_at) : NaN;
+    return {
+      usedPercent: Math.round(utilization),
+      resetsAt: Number.isNaN(reset) ? undefined : new Date(reset).toISOString(),
+    };
+  };
+  const { five_hour, seven_day } = asObject(raw);
+  const fiveHour = read(five_hour);
+  const sevenDay = read(seven_day);
+  updatePlanLimits(fiveHour, sevenDay);
+  return Boolean(fiveHour || sevenDay);
+}
+
 interface LimitWindow {
   label: string;
   left: number;

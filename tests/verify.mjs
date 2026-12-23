@@ -55,6 +55,7 @@ const REQUIRED_APP_TOOLS = [
   "app_list_files",
   "app_voice",
   "app_gemini",
+  "app_plan_usage",
 ];
 
 const EVERGREEN_ALIASES = ["default", "sonnet", "opus", "haiku", "opusplan"];

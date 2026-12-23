@@ -48,8 +48,10 @@ Manual (qualquer sistema)
 
 Depois
   Rode "Developer: Reload Window" e clique no ícone Claude Teamwork na barra esquerda.
-  O Claude Code e o Antigravity CLI (agy) não vêm dentro do VSIX. No painel, use o botão
-  Install (instalador oficial, precisa de internet) e depois Sign in, em cada um. São contas
+  O Claude Code e o Antigravity CLI (agy) não vêm dentro do VSIX. Aqui, Claude Code é a versão
+  de terminal (CLI), separada da extensão Claude Code do editor: ter só a extensão não basta.
+  No painel, use o botão de instalar (no Claude, "Install Claude Code CLI"; instalador oficial,
+  precisa de internet) e depois Sign in, em cada um. São contas
   separadas; o que já estiver instalado e com login é aproveitado.
   Equipes precisam do Claude. O Gemini é opcional, e chats só com Gemini funcionam sem Claude.
   Logins, configurações e histórico não são copiados. A voz funciona só no macOS.
@@ -76,9 +78,11 @@ Manual (any system)
 
 Then
   Run "Developer: Reload Window" and click the Claude Teamwork icon in the left bar.
-  Claude Code and the Antigravity CLI (agy) are not inside the VSIX. In the panel, use
-  Install (official installer, needs internet), then Sign in, for each one. The accounts are
-  separate; a CLI already installed and signed in is reused.
+  Claude Code and the Antigravity CLI (agy) are not inside the VSIX. Here, Claude Code
+  means the terminal version (CLI), which is separate from the Claude Code extension of the
+  editor: having only that extension is not enough. In the panel, use the install button
+  ("Install Claude Code CLI" for Claude; official installer, needs internet), then Sign in,
+  for each one. The accounts are separate; a CLI already installed and signed in is reused.
   Teams need Claude. Gemini is optional, and Gemini-only chats work without Claude.
   Logins, settings and history are not copied. Voice works on macOS only.
 `;
