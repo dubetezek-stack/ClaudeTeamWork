@@ -1586,7 +1586,7 @@ class ClaudeTeamworkUI {
     this.economyCheckbox.checked = economy;
     const economyText =
       this.activeTab === "teamwork"
-        ? "Economy mode: chooses the models (Opus plans, each task gets the cheapest that can do it). You can still set the effort."
+        ? "Economy mode: Opus plans and chooses the model of each agent, usually Sonnet to do the work and Opus to check it. You can still set the effort."
         : "Economy mode: chooses the model (Opus in Plan, Sonnet in Edit, Auto and Full). You can still set the effort.";
     this.economyTextEl.textContent = economyText;
     // The workers can still go to Gemini

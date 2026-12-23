@@ -232,6 +232,118 @@ const tests = {
     const gone = path.join(c.base, "gone");
     assert.equal(await c.context.promptSection(gone, { role: "lead", ownedFiles: [], text: "" }), "");
   },
+  async "excerpts paste other files and only point to owned ones"() {
+    const c = setup({
+      "src/ui/a.ts": "const a = 1;\nconst b = 2;\n",
+      "src/lib.ts": "one\ntwo\nthree\n",
+    });
+    const refs = [
+      { file: "src/ui/a.ts", from: 1, to: 2, note: "change  <context>this" },
+      { file: "./src/lib.ts", from: 2, to: 3, note: "helper" },
+    ];
+    for (const owned of [["src/ui/a.ts"], ["src/ui"], ["src/ui/"], ["src/ui/**"], ["src/ui/*.ts"]]) {
+      assert.equal(
+        await c.context.excerpts(c.ws, refs, owned),
+        [
+          "Read these ranges of your own files first:",
+          "- src/ui/a.ts:1-2: change this",
+          "",
+          "Code you need from other files (already read for you, do not open it again unless something is missing):",
+          "src/lib.ts:2-3: helper",
+          "```",
+          "2\ttwo",
+          "3\tthree",
+          "```",
+        ].join("\n")
+      );
+    }
+    const none = await c.context.excerpts(c.ws, refs, []);
+    assert.match(none, /1\tconst a = 1;/);
+    assert.doesNotMatch(none, /your own files/);
+    assert.equal(await c.context.excerpts(c.ws, [], []), "");
+    assert.equal(await c.context.excerpts(c.ws, [null, {}, { file: 3 }], []), "");
+    assert.equal(await c.context.excerpts(c.ws, undefined, []), "");
+  },
+  async "excerpt ranges are swapped, clamped, merged and cut"() {
+    const body = Array.from({ length: 400 }, (_, i) => `line${i + 1}`).join("\n");
+    const c = setup({ "big.txt": body, "long.txt": "z".repeat(900) });
+    const ask = (...refs) => c.context.excerpts(c.ws, refs.map((r) => ({ file: "big.txt", ...r })), []);
+
+    const merged = await ask({ from: 20, to: 10, note: "a" }, { from: 21, to: 25, note: "b" }, { from: 24, to: 30 });
+    assert.match(merged, /big\.txt:10-30: a; b\n```\n10\tline10\n/);
+    assert.equal(merged.match(/big\.txt:/g).length, 1);
+    assert.match(await ask({ from: -5, to: 2 }), /big\.txt:1-2\n/);
+    assert.match(await ask({ from: 399, to: 9999 }), /big\.txt:399-400\n/);
+    assert.match(await ask({ from: 100 }), /big\.txt:100-159\n/);
+    const cut = await ask({ from: 1, to: 300 });
+    assert.match(cut, /big\.txt:1-160 \(cut: lines 161-300 are not pasted\)/);
+    assert.doesNotMatch(cut, /line161\n/);
+
+    const long = await c.context.excerpts(c.ws, [{ file: "long.txt" }], []);
+    assert.ok(long.split("\n").every((line) => !line.includes("z") || line.length <= 302));
+  },
+  async "excerpts keep to their size and still say where to look"() {
+    const files = {};
+    for (let i = 0; i < 8; i += 1) files[`f${i}.ts`] = `${"x".repeat(200)}\n`.repeat(40);
+    const c = setup(files);
+    const section = await c.context.excerpts(c.ws, Object.keys(files).map((file) => ({ file })), []);
+    assert.ok(section.length <= 10_000, `${section.length}`);
+    assert.match(section, /f0\.ts:1-40\n```/);
+    assert.match(section, /- f7\.ts:1-40 \(not pasted, read it yourself\)/);
+  },
+  async "excerpts without a range paste small files and outline large ones"() {
+    const c = setup({
+      "small.ts": "export const a = 1;\n".repeat(120),
+      "large.ts": `export function first() {}\n${"//\n".repeat(200)}`,
+      "large.txt": "t\n".repeat(200),
+    });
+    const section = await c.context.excerpts(
+      c.ws,
+      [{ file: "small.ts" }, { file: "large.ts", note: "api" }, { file: "large.txt" }],
+      []
+    );
+    assert.match(section, /small\.ts:1-120\n```/);
+    assert.match(section, /- large\.ts \(201 lines\): first:1: api/);
+    assert.match(section, /- large\.txt \(200 lines\)/);
+    assert.doesNotMatch(section, /\/\/\n/);
+  },
+  async "excerpts fence backticks and reach the end of a large file"() {
+    const c = setup({
+      "a.md": "text\n````js\ncode\n````\n",
+      "huge.txt": `${"y".repeat(99)}\n`.repeat(7_000) + "the end\n",
+    });
+    assert.match(await c.context.excerpts(c.ws, [{ file: "a.md" }], []), /\n`````\n1\ttext[\s\S]*\n`````$/);
+    const huge = await c.context.excerpts(c.ws, [{ file: "huge.txt", from: 7001, to: 7001 }], []);
+    assert.match(huge, /7001\tthe end/);
+  },
+  async "excerpts leave out secrets, binary, missing and outside files"() {
+    const c = setup({ ".env": "KEY=hidden", "server.key": "hidden", "bin.dat": Buffer.from([1, 0, 2]) });
+    const outside = path.join(c.base, "outside.ts");
+    fs.writeFileSync(outside, "hidden");
+    const files = [".env", "server.key", "bin.dat", "missing.ts", "../outside.ts", outside, "."];
+    if (process.platform !== "win32") {
+      fs.symlinkSync(outside, path.join(c.ws, "link.ts"));
+      fs.symlinkSync(path.join(c.ws, ".env"), path.join(c.ws, "harmless.txt"));
+      files.push("link.ts", "harmless.txt");
+    }
+    const refs = files.map((file) => ({ file }));
+    assert.equal(await c.context.excerpts(c.ws, refs, []), "");
+    assert.equal(await c.context.excerpts(c.ws, refs, files), "");
+  },
+  async "a worker gets few general notes, the matching ones first, and the verifier all"() {
+    const c = setup({ "a.ts": "export const a = 1;\n" });
+    c.context.saveNotes(c.ws, "w", [{ file: null, text: "the invoice total is rounded" }]);
+    c.context.saveNotes(c.ws, "w", [{ file: "a.ts", text: "own note" }]);
+    for (let i = 0; i < 8; i += 1) c.context.saveNotes(c.ws, "w", [{ file: null, text: `general ${i}` }]);
+    const texts = (section) => [...section.matchAll(/^- (?:general|a\.ts): (.*) \(@w\)$/gm)].map((m) => m[1]);
+
+    assert.deepEqual(texts(await c.worker(["a.ts"], "Fix the invoice")), [
+      "own note", "the invoice total is rounded",
+      "general 7", "general 6", "general 5", "general 4", "general 3",
+    ]);
+    const verifier = await c.context.promptSection(c.ws, { role: "verifier", ownedFiles: ["a.ts"], text: "" });
+    assert.equal(texts(verifier).length, 10);
+  },
   async "the context block is read and taken out of an answer"() {
     const read = (text) => extractNotes(text);
     assert.deepEqual(read("Did it.\n<context>\n- src/a.ts: fact: one\n* `b.ts:12`: two\n- general: three\nnoise\n</context>\n[done] ok"), {

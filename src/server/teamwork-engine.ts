@@ -12,14 +12,18 @@ import {
 } from "./chat-runner";
 import {
   chooseForTask,
+  chooseForVerifier,
   contextArgs,
   harder,
   leanArgs,
   modeArgs,
   modelArgs,
   PLANNER,
+  readLeadChoice,
+  strongerModel,
   VERIFIER,
   withEffort,
+  type ModelChoice,
 } from "./economy";
 import {
   AGY_ENV,
@@ -37,7 +41,7 @@ import {
   resolveValidWorkingDirectory,
   spawnClaudeProcess,
 } from "./platform";
-import { extractNotes, SharedContext, type NewNote } from "./shared-context";
+import { extractNotes, SharedContext, type FileRef, type NewNote } from "./shared-context";
 import { describeToolCall } from "./tool-label";
 import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
@@ -65,7 +69,13 @@ export interface PlannedWorkerSpec {
   ownedFiles: string[];
   instructions: string;
   difficulty: TaskDifficulty;
+  /** What the lead chose; used in economy mode only. */
+  choice: Partial<ModelChoice>;
   agent: "claude" | "gemini";
+  /** Names of other workers in the plan, never in a circle. */
+  dependsOn: string[];
+  /** The code this worker needs, so that it does not search for it. */
+  context: FileRef[];
 }
 
 export interface ParsedLeadPlan {
@@ -74,6 +84,7 @@ export interface ParsedLeadPlan {
   leadNotes?: string;
   /** What the lead learned and the workers should know. */
   sharedNotes: NewNote[];
+  verifierChoice: Partial<ModelChoice>;
 }
 
 /** The lead decides the team's size; this only stops a runaway plan. */
@@ -97,18 +108,32 @@ function filesSection(files: TeamRunRecord["files"]): string[] {
   return ["", FILES_HEADER, ...files.map((f) => `- ${f.path} (${f.name})`)];
 }
 
+const MAX_WORKER_GOAL_CHARS = 800;
+const MAX_WORKER_PLAN_CHARS = 600;
+
 const TEAM_SIZE_RULES = [
-  `You decide how many workers the team has, from 1 to ${MAX_TEAM_SIZE}:`,
-  `- If the user says how many agents or workers to use, plan that many.`,
-  `- Otherwise use one for each part that can really be done independently: one or two for small work, and ten, twenty or more when there are that many separate files, pages or topics.`,
-  `- Never split work only to have more workers, because each one spends tokens.`,
+  `You decide how many workers the team has, from 1 to ${MAX_TEAM_SIZE}. If the user says how many agents or workers to use, plan that many. Otherwise:`,
+  `- Prefer focused tasks: about 1 to 3 files, one concern, few steps. Split a big task by file or concern. Every step of an agent sends its whole conversation again, so one long task costs much more than several short ones.`,
+  `- Do not split when two workers would have to read the same large code, or for tiny edits, because each worker has a fixed starting cost.`,
 ];
 
+const DEPENDENCY_RULES = [
+  `CRITICAL RULE: Workers that run at the same time must NEVER own the same file. Give the same file to two workers only when one depends on the other, directly or through a chain.`,
+  `"dependsOn" is optional: the names of workers that must end before this one starts. It then gets their reports. Use it only when needed, since it makes the run slower.`,
+];
+
+const CONTEXT_RULES = [
+  `Workers do not see this conversation. They get your instructions, your summary and only the first ${MAX_WORKER_GOAL_CHARS} characters of the request, so put what you learned into the instructions (paths, function names, decisions).`,
+  `"context" is optional: the exact line ranges a worker needs, so that it does not search. Ranges of files it does not own are pasted into its prompt. For files it owns it only gets the range, because it must read a file before editing it.`,
+];
+
+const ATTACHMENT_RULE = `Describe in the instructions what matters in each attached file or image, so that workers rarely have to open it.`;
+
 const ECONOMY_PLANNING_RULES = [
-  `Spend as few tokens as possible:`,
-  `- Every worker has a fixed cost. Use one worker when the work is small or cannot really run in parallel.`,
-  `- Rate each task's difficulty. It decides the model: "simple" for mechanical, fully specified edits; "normal" for ordinary coding; "hard" only for subtle logic, architecture or tricky bugs.`,
-  `- Put what you learned into the instructions (paths, function names, decisions), so that workers do not explore the project again.`,
+  `Spend as few tokens as possible. You decide the model and effort of each worker and of the verifier:`,
+  `- Usual choice: "sonnet" for workers and "opus" for the verifier, with "medium" effort.`,
+  `- "haiku" for mechanical, fully specified edits; "opus" for a worker only when its task is really subtle; "sonnet" for the verifier when the check is simple.`,
+  `- "difficulty" decides the model of a worker only when you leave its "model" out.`,
 ];
 
 const ALL_GEMINI_PLANNING_RULES = [
@@ -127,6 +152,16 @@ const NOTES_FORMAT = [
   `- path/to/file.ts: one short fact, with line numbers`,
   `- general: one short fact about the whole project`,
   `</context>`,
+];
+
+/** Keeps the conversation of a worker short, since each step sends all of it again. */
+const WORKING_RULES = [
+  `Working rules (each step sends your whole conversation again, so take few steps):`,
+  `- Start from the files and line ranges given here. Read with offset and limit.`,
+  `- Make independent tool calls together in one step.`,
+  `- Do not read a file again after editing it.`,
+  `- Run only the checks that concern your task; @verifier runs the full ones.`,
+  `- Stop when the assignment is done. Keep the final report under 900 characters.`,
 ];
 
 const MAX_EARLIER_REQUESTS_CHARS = 3_000;
@@ -222,6 +257,7 @@ export function parseLeadPlan(
     "Verify all worker deliverables match their briefs, owned file boundaries are respected, and there are no syntax or runtime errors.";
   let leadNotes: string | undefined;
   let sharedNotes: NewNote[] = [];
+  let verifierChoice: Partial<ModelChoice> = {};
 
   if (Array.isArray(parsed)) {
     rawWorkers = parsed;
@@ -244,9 +280,13 @@ export function parseLeadPlan(
       leadNotes = obj.summary.trim();
     }
     if (Array.isArray(obj.sharedContext)) sharedNotes = obj.sharedContext.flatMap(readLeadNote);
+    verifierChoice = readLeadChoice(obj.verifier);
   }
 
   const workers: PlannedWorkerSpec[] = [];
+  /** The names as the lead wrote them; the final ones may differ. */
+  const finalNames = new Map<string, string>();
+  const wantedDependencies = new Map<string, string[]>();
   for (let i = 0; i < rawWorkers.length && workers.length < MAX_TEAM_SIZE; i++) {
     const item = rawWorkers[i];
     if (!item || typeof item !== "object") continue;
@@ -259,6 +299,9 @@ export function parseLeadPlan(
           ? w.id
           : `worker-${i + 1}`;
     const name = sanitizeWorkerName(rawName, i, usedNames);
+    const nameKey = plainName(rawName);
+    if (!finalNames.has(nameKey)) finalNames.set(nameKey, name);
+    wantedDependencies.set(name, readNames(w.dependsOn));
 
     const taskTitle =
       (typeof w.taskTitle === "string" && w.taskTitle.trim()) ||
@@ -291,7 +334,10 @@ export function parseLeadPlan(
       ownedFiles,
       instructions,
       difficulty: w.difficulty === "simple" || w.difficulty === "hard" ? w.difficulty : "normal",
+      choice: readLeadChoice(w),
       agent: geminiReady && w.agent === "gemini" ? "gemini" : "claude",
+      dependsOn: [],
+      context: Array.isArray(w.context) ? w.context.flatMap(readFileRef) : [],
     });
   }
 
@@ -303,7 +349,10 @@ export function parseLeadPlan(
         taskTitle: "Core implementation & logic",
         ownedFiles: [],
         difficulty: "normal",
+        choice: {},
         agent: "claude",
+        dependsOn: [],
+        context: [],
         instructions: `Execute the primary implementation slice for goal: ${goal}\n\nLead context:\n${rawText.slice(0, 1500)}`,
       },
       {
@@ -311,13 +360,85 @@ export function parseLeadPlan(
         taskTitle: "Edge cases, integration & polish",
         ownedFiles: [],
         difficulty: "normal",
+        choice: {},
         agent: "claude",
+        dependsOn: [],
+        context: [],
         instructions: `Inspect and complete supporting integration, edge cases, and documentation/tests for goal: ${goal}\n\nLead context:\n${rawText.slice(0, 1500)}`,
       }
     );
   }
 
-  return { workers, verificationCriteria, leadNotes, sharedNotes };
+  linkWorkers(workers, (worker) =>
+    (wantedDependencies.get(worker) ?? []).flatMap((raw) => {
+      const key = plainName(raw);
+      return finalNames.get(key) ?? workers.find((w) => w.name === key)?.name ?? [];
+    })
+  );
+  return { workers, verificationCriteria, leadNotes, sharedNotes, verifierChoice };
+}
+
+function plainName(raw: string): string {
+  return raw.trim().replace(/^@+/, "").trim().toLowerCase();
+}
+
+function readNames(value: unknown): string[] {
+  const list = typeof value === "string" ? value.split(",") : Array.isArray(value) ? value : [];
+  return list.filter((v): v is string => typeof v === "string");
+}
+
+function readFileRef(value: unknown): FileRef[] {
+  const { file, lines, note } = (value ?? {}) as Record<string, unknown>;
+  if (typeof file !== "string" || !file.trim()) return [];
+  const ref: FileRef = { file: file.trim() };
+  const range = /^\s*(\d+)(?:\s*-\s*(\d+))?\s*$/.exec(String(lines ?? ""));
+  if (range) {
+    const from = Number(range[1]);
+    const to = Number(range[2] ?? range[1]);
+    if (from > 0 && to >= from) Object.assign(ref, { from, to });
+  }
+  if (typeof note === "string" && note.trim()) ref.note = note.trim();
+  return [ref];
+}
+
+/** Everyone a worker waits for, directly or through others. */
+function dependencyChain(
+  name: string,
+  workers: Array<Pick<TeamMember, "name" | "dependsOn">>
+): Set<string> {
+  const chain = new Set<string>();
+  const visit = (current: string) => {
+    for (const next of workers.find((w) => w.name === current)?.dependsOn ?? []) {
+      if (chain.has(next)) continue;
+      chain.add(next);
+      visit(next);
+    }
+  };
+  visit(name);
+  return chain;
+}
+
+/** Fills in dependsOn without circles, and puts workers that share a file one after the other. */
+function linkWorkers(workers: PlannedWorkerSpec[], wanted: (name: string) => string[]): void {
+  const dependsOn = (a: string, b: string) => dependencyChain(a, workers).has(b);
+  for (const worker of workers) {
+    for (const name of wanted(worker.name)) {
+      if (name === worker.name || worker.dependsOn.includes(name)) continue;
+      if (!dependsOn(name, worker.name)) worker.dependsOn.push(name);
+    }
+  }
+  const files = workers.map((w) => new Set(w.ownedFiles.map(plainPath)));
+  workers.forEach((later, i) => {
+    workers.slice(0, i).forEach((earlier, j) => {
+      if (![...files[i]].some((f) => files[j].has(f))) return;
+      if (dependsOn(later.name, earlier.name) || dependsOn(earlier.name, later.name)) return;
+      later.dependsOn.push(earlier.name);
+    });
+  });
+}
+
+function plainPath(file: string): string {
+  return path.posix.normalize(file.replace(/\\/g, "/"));
 }
 
 function readLeadNote(value: unknown): NewNote[] {
@@ -389,6 +510,9 @@ function resolveTeamSettings(input: Omit<StartTeamInput, "goal">, defaults: Team
 interface InternalRunState {
   record: TeamRunRecord;
   instructionsByMember: Map<string, string>;
+  contextByMember: Map<string, FileRef[]>;
+  /** Workers whose turn in the pipeline has not started yet. */
+  queued: Set<string>;
   activeProcs: Map<string, ChildProcess>;
   /** Members whose prompt is being built, just before their process starts. */
   preparing: Set<string>;
@@ -398,8 +522,8 @@ interface InternalRunState {
   orchestrating: boolean;
   /** User messages waiting for a member that is busy or has not started yet. */
   inbox: Map<string, string[]>;
-  /** Turns started by a user message, outside the pipeline. */
-  followUps: Set<Promise<void>>;
+  /** Turns started by a user message, outside the pipeline, and the member of each. */
+  followUps: Map<Promise<void>, string>;
   /** Counts worker turns started by user messages, so the audit can be repeated. */
   userEdits: number;
   /** Why the run cannot count as successful, apart from failed workers. */
@@ -453,13 +577,15 @@ function newRunState(record: TeamRunRecord): InternalRunState {
   return {
     record,
     instructionsByMember: new Map(),
+    contextByMember: new Map(),
+    queued: new Set(),
     activeProcs: new Map(),
     preparing: new Set(),
     stoppedMembers: new Set(),
     cancelled: false,
     orchestrating: false,
     inbox: new Map(),
-    followUps: new Set(),
+    followUps: new Map(),
     userEdits: 0,
   };
 }
@@ -673,7 +799,7 @@ export class TeamworkEngine {
   private async orchestrateRun(
     state: InternalRunState,
     binaryPath: string,
-    { anthropicApiKey: configuredApiKey, geminiWorkerModel }: TeamDefaults,
+    { anthropicApiKey: configuredApiKey, geminiWorkerModel, effort: userEffort }: TeamDefaults,
     /** A new request on a finished run; without it, the run's goal is planned. */
     followUp?: { request: string; previous: Pick<TeamRunSummary, "status" | "error"> }
   ): Promise<void> {
@@ -706,11 +832,13 @@ export class TeamworkEngine {
           ...(followUp ? followUpContext(record, !resumeLead) : []),
           ...(await this.contextSection(record, lead, followUp?.request ?? goal)),
           ``,
-          `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into non-overlapping parallel worker tasks.`,
+          `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into worker tasks.`,
           ...TEAM_SIZE_RULES,
           ...(record.run.economy ? ECONOMY_PLANNING_RULES : []),
           ...(!geminiReady ? [] : allGemini ? ALL_GEMINI_PLANNING_RULES : GEMINI_PLANNING_RULES),
-          `CRITICAL RULE: Two workers must NEVER edit the same file. Assign non-overlapping ownedFiles to each worker.`,
+          ...DEPENDENCY_RULES,
+          ...CONTEXT_RULES,
+          ...(record.files?.length ? [ATTACHMENT_RULE] : []),
           ``,
           `Output ONLY a valid JSON object matching this exact schema (no extra commentary needed):`,
           `{`,
@@ -720,11 +848,22 @@ export class TeamworkEngine {
           `      "name": "worker-1",`,
           `      "taskTitle": "Short imperative task title",`,
           `      "ownedFiles": ["relative/path1.ts", "relative/path2.ts"],`,
-          ...(record.run.economy ? [`      "difficulty": "simple | normal | hard",`] : []),
+          ...(record.run.economy && !(geminiReady && allGemini)
+            ? [
+                `      "difficulty": "simple | normal | hard",`,
+                `      "model": "haiku | sonnet | opus",`,
+                `      "effort": "low | medium | high | xhigh | max",`,
+              ]
+            : []),
           ...(geminiReady && !allGemini ? [`      "agent": "claude | gemini",`] : []),
+          `      "dependsOn": ["worker-name"],`,
+          `      "context": [{"file": "relative/path.ts", "lines": "120-180", "note": "why it matters"}],`,
           `      "instructions": "Detailed self-contained instructions for what this worker owns, must implement, and must not touch."`,
           `    }`,
           `  ],`,
+          ...(record.run.economy
+            ? [`  "verifier": {"model": "sonnet | opus", "effort": "low | medium | high | xhigh | max"},`]
+            : []),
           `  "verificationCriteria": "Concrete checks @verifier should run to confirm correctness",`,
           `  "sharedContext": [{"file": "relative/path.ts or null", "note": "Fact useful to other agents, with line numbers"}]`,
           `}`,
@@ -800,23 +939,33 @@ export class TeamworkEngine {
 
       const workerMembers: TeamMember[] = plan.workers.map((spec) => {
         state.instructionsByMember.set(spec.name, spec.instructions);
+        state.contextByMember.set(spec.name, spec.context);
         return {
           name: spec.name,
           role: "worker",
           ...(geminiReady && geminiModel && (allGemini || spec.agent === "gemini")
             ? { provider: "gemini" as const, model: geminiModel }
             : record.run.economy
-              ? { ...chooseForTask(spec.difficulty, lead.effort), difficulty: spec.difficulty }
+              ? {
+                  ...chooseForTask(spec.difficulty, userEffort, spec.choice),
+                  difficulty: spec.difficulty,
+                }
               : { model: allGemini ? "default" : record.run.workerModel, effort: lead.effort }),
           status: "waiting",
           taskTitle: spec.taskTitle,
           ownedFiles: spec.ownedFiles,
+          ...(spec.dependsOn.length > 0 ? { dependsOn: spec.dependsOn } : {}),
           currentActivity: "Queued for parallel execution",
           recentTools: [],
           outputText: "",
           claudeSessionId: null,
         };
       });
+
+      if (record.run.economy) {
+        Object.assign(verifier, chooseForVerifier(userEffort, plan.verifierChoice));
+        record.run.verifierModel = verifier.model;
+      }
 
       // The new workers replace those of the previous request, whose spending still counts.
       for (const old of record.members.filter((m) => m.role === "worker")) {
@@ -837,12 +986,14 @@ export class TeamworkEngine {
           spec.ownedFiles.length > 0
             ? `Owned files: ${spec.ownedFiles.join(", ")}`
             : "Owned scope: assigned slice";
+        const startsAfter =
+          spec.dependsOn.length > 0 ? `\nStarts after: ${mentions(spec.dependsOn)}` : "";
         this.postBoard(
           state,
           "lead",
           spec.name,
           "brief",
-          `@${spec.name} [${spec.taskTitle}]\n${filesBadge}\n\n${spec.instructions}`
+          `@${spec.name} [${spec.taskTitle}]\n${filesBadge}${startsAfter}\n\n${spec.instructions}`
         );
       }
       this.saveRuns();
@@ -853,88 +1004,75 @@ export class TeamworkEngine {
       this.saveRuns();
 
       const access = workerAccess(record.run.permissionMode);
-      const queue = [...workerMembers];
-      const poolSize = Math.min(parallelLimit(record.run.parallelWorkers), queue.length);
+      const request = clip(withoutFiles(followUp?.request ?? goal), MAX_WORKER_GOAL_CHARS);
 
-      const runNextFromQueue = async (): Promise<void> => {
-        while (queue.length > 0 && !state.cancelled) {
-          const worker = queue.shift();
-          if (!worker) break;
-          if (state.stoppedMembers.has(worker.name)) {
+      const runWorker = async (worker: TeamMember): Promise<void> => {
+        const instructions = state.instructionsByMember.get(worker.name) || worker.taskTitle;
+
+        // Built when the worker starts, so it has the notes and reports of those that already finished
+        const workerPrompt = async () => [
+          `[TEAMWORK_ROLE: @${worker.name}]`,
+          `You are worker @${worker.name} in a parallel Claude Code Teamwork swarm.`,
+          `Overall Goal: ${request}`,
+          `Plan: ${clip(lead.summary ?? "", MAX_WORKER_PLAN_CHARS)}`,
+          `Your Task: ${worker.taskTitle}`,
+          `Your Owned Files: ${worker.ownedFiles.length > 0 ? worker.ownedFiles.join(", ") : "(see instructions — stay strictly inside your assigned scope)"}`,
+          ...peerSection(worker, workerMembers),
+          ...dependencyReports(worker, workerMembers),
+          `\nYour Assignment:\n${instructions}`,
+          ...filesSection(record.files),
+          ...(await this.contextSection(record, worker, instructions)),
+          ...(await this.excerptSection(state, worker)),
+          ``,
+          ...WORKING_RULES,
+          `\nIf you learned something lasting and not obvious that other agents need (a decision, a contract, a trap), put this block before your final "[done]". Otherwise leave it out. Do not list your changes in it.`,
+          ...NOTES_FORMAT,
+          `\nExecute your assignment thoroughly. End your final response with "[done] <concise summary of what you implemented or found>".`,
+        ].join("\n");
+
+        const res = await this.runTurnWithInbox({
+          state,
+          member: worker,
+          prompt: workerPrompt,
+          ...access,
+          binaryPath,
+          configuredApiKey,
+        });
+
+        if (state.cancelled || res.stopped) {
+          // A new user message may already have restarted this worker.
+          if (!state.activeProcs.has(worker.name)) {
             worker.status = "stopped";
-            continue;
+            worker.currentActivity = "Stopped";
           }
-
-          const instructions =
-            state.instructionsByMember.get(worker.name) || worker.taskTitle;
-          const peerList = workerMembers
-            .filter((w) => w.name !== worker.name)
-            .map(
-              (w) =>
-                `- @${w.name}: ${w.taskTitle} (owns: ${w.ownedFiles.join(", ") || "separate slice"})`
-            )
-            .join("\n");
-
-          // Built when the worker starts, so it has the notes of those that already finished
-          const workerPrompt = async () => [
-            `[TEAMWORK_ROLE: @${worker.name}]`,
-            `You are worker @${worker.name} in a parallel Claude Code Teamwork swarm.`,
-            `Overall Goal: ${goal}`,
-            `Your Task: ${worker.taskTitle}`,
-            `Your Owned Files: ${worker.ownedFiles.length > 0 ? worker.ownedFiles.join(", ") : "(see instructions — stay strictly inside your assigned scope)"}`,
-            peerList ? `\nPeer Workers (DO NOT touch their files):\n${peerList}` : "",
-            `\nYour Assignment:\n${instructions}`,
-            ...filesSection(record.files),
-            ...(await this.contextSection(record, worker, instructions)),
-            `\nIf you learned something lasting and not obvious that other agents need (a decision, a contract, a trap), put this block before your final "[done]". Otherwise leave it out. Do not list your changes in it.`,
-            ...NOTES_FORMAT,
-            `\nExecute your assignment thoroughly. End your final response with "[done] <concise summary of what you implemented or found>".`,
-          ].join("\n");
-
-          const res = await this.runTurnWithInbox({
-            state,
-            member: worker,
-            prompt: workerPrompt,
-            ...access,
-            binaryPath,
-            configuredApiKey,
-          });
-
-          if (state.cancelled || res.stopped) {
-            // A new user message may already have restarted this worker.
-            if (!state.activeProcs.has(worker.name)) {
-              worker.status = "stopped";
-              worker.currentActivity = "Stopped";
-            }
-            continue;
-          }
-
-          if (!res.ok) {
-            worker.status = "error";
-            worker.currentActivity = "Failed";
-            worker.summary = res.error || "Worker execution error";
-            this.postBoard(
-              state,
-              worker.name,
-              "verifier",
-              "error",
-              `@verifier Error in @${worker.name}: ${worker.summary}`
-            );
-          } else {
-            worker.status = "done";
-            worker.currentActivity = "Completed";
-            const summary = extractConciseDoneSummary(res.assistantText, worker.taskTitle);
-            worker.summary = summary;
-            const donePost = summary.toLowerCase().startsWith("[done]")
-              ? `@verifier ${summary}`
-              : `@verifier [done] ${summary}`;
-            this.postBoard(state, worker.name, "verifier", "done", donePost);
-          }
-          this.saveRuns();
+          return;
         }
+
+        if (!res.ok) {
+          worker.status = "error";
+          worker.currentActivity = "Failed";
+          worker.summary = res.error || "Worker execution error";
+          this.postBoard(
+            state,
+            worker.name,
+            "verifier",
+            "error",
+            `@verifier Error in @${worker.name}: ${worker.summary}`
+          );
+        } else {
+          worker.status = "done";
+          worker.currentActivity = "Completed";
+          const summary = extractConciseDoneSummary(res.assistantText, worker.taskTitle);
+          worker.summary = summary;
+          const donePost = summary.toLowerCase().startsWith("[done]")
+            ? `@verifier ${summary}`
+            : `@verifier [done] ${summary}`;
+          this.postBoard(state, worker.name, "verifier", "done", donePost);
+        }
+        this.saveRuns();
       };
 
-      await Promise.all(Array.from({ length: poolSize }, () => runNextFromQueue()));
+      await this.runInOrder(state, workerMembers, runWorker);
       if (state.cancelled) return;
 
       // ================= PHASE 3: @verifier AUDIT & AUTO-FIX LOOP =================
@@ -958,8 +1096,52 @@ export class TeamworkEngine {
       }
     } finally {
       state.orchestrating = false;
+      state.queued.clear();
       this.reportUndelivered(state);
     }
+  }
+
+  /** Runs each worker once, after those it depends on, with only some at the same time. */
+  private async runInOrder(
+    state: InternalRunState,
+    workers: TeamMember[],
+    runWorker: (worker: TeamMember) => Promise<void>
+  ): Promise<void> {
+    const { queued, followUps } = state;
+    const slots = Math.max(1, parallelLimit(state.record.run.parallelWorkers));
+    const running = new Map<string, Promise<void>>();
+    // The whole chain counts, because a worker may share a file with an indirect dependency
+    const chains = new Map(workers.map((w) => [w.name, [...dependencyChain(w.name, workers)]]));
+    for (const { name } of workers) queued.add(name);
+
+    while (queued.size > 0 && !state.cancelled) {
+      let changed = false;
+      for (const worker of workers) {
+        const { name } = worker;
+        if (!queued.has(name)) continue;
+        // A user message may have restarted a worker that had already ended
+        const restarted = new Set(followUps.values());
+        const unfinished = (chains.get(name) ?? []).filter(
+          (d) => queued.has(d) || running.has(d) || restarted.has(d)
+        );
+        const stopped = state.stoppedMembers.has(name);
+        if (unfinished.length === 0 && (stopped || running.size < slots)) {
+          queued.delete(name);
+          changed = true;
+          if (stopped) worker.status = "stopped";
+          else running.set(name, runWorker(worker).finally(() => running.delete(name)));
+        } else if (!stopped) {
+          const direct = unfinished.filter((d) => worker.dependsOn?.includes(d));
+          worker.currentActivity =
+            unfinished.length > 0
+              ? `Waiting for ${mentions(direct.length > 0 ? direct : unfinished)}`
+              : "Queued for parallel execution";
+        }
+      }
+      // Without circles, a worker that cannot start always waits for one of these
+      if (!changed) await Promise.race([...running.values(), ...followUps.keys()]);
+    }
+    await Promise.all(running.values());
   }
 
   /** Sets the final status: a run with failed workers or a failed audit is an error. */
@@ -995,7 +1177,7 @@ export class TeamworkEngine {
         "user",
         "error",
         // The file paths are for the agents, not for the board
-        `@user Not delivered, @${name} is no longer running: ${messages.map((m) => m.split(`\n\n${FILES_HEADER}`)[0]).join(" | ")}`
+        `@user Not delivered, @${name} is no longer running: ${messages.map(withoutFiles).join(" | ")}`
       );
     }
     if (state.inbox.size > 0) {
@@ -1081,6 +1263,15 @@ export class TeamworkEngine {
     return section ? ["", section] : [];
   }
 
+  /** The code the lead pointed to, read when the worker starts. */
+  private async excerptSection(state: InternalRunState, worker: TeamMember): Promise<string[]> {
+    const refs = state.contextByMember.get(worker.name) ?? [];
+    if (refs.length === 0) return [];
+    const { workspacePath } = state.record.run;
+    const section = await this.sharedContext.excerpts(workspacePath, refs, worker.ownedFiles);
+    return section ? ["", section] : [];
+  }
+
   private async runVerificationLoop(
     state: InternalRunState,
     workerMembers: TeamMember[],
@@ -1095,7 +1286,7 @@ export class TeamworkEngine {
     while (!state.cancelled) {
       // Never audit files that a worker is still changing on the user's request.
       while (state.followUps.size > 0) {
-        await Promise.all(state.followUps);
+        await Promise.all(state.followUps.keys());
       }
       if (state.cancelled) return;
 
@@ -1145,6 +1336,8 @@ export class TeamworkEngine {
         )),
         ``,
         `Inspect the modified files/diffs and run read-only or test checks as needed (do NOT edit code yourself).`,
+        `- In a git repository, start with \`git status\` and \`git diff\`. Read only the changed parts, and new files.`,
+        `- Make independent tool calls together in one step, and run each full check once.`,
         `- If everything satisfies the goal and briefs, start your response with "[verified]" followed by a concise verification report.`,
         record.run.fixRound < 1
           ? `- If a specific worker introduced a concrete bug or missed a requirement, start your response with "[fix:@<worker-name>]" followed by exact actionable feedback for that worker.`
@@ -1213,7 +1406,7 @@ export class TeamworkEngine {
           // Gemini workers have one model
           if (record.run.economy && targetWorker.provider !== "gemini") {
             targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
-            Object.assign(targetWorker, chooseForTask(targetWorker.difficulty, targetWorker.effort));
+            targetWorker.model = strongerModel(targetWorker.model);
           }
           const fixPrompt = [
             `[TEAMWORK_ROLE: @${targetWorker.name}]`,
@@ -1811,6 +2004,12 @@ export class TeamworkEngine {
       // Un-stop member if user explicitly messages them
       state.stoppedMembers.delete(member.name);
 
+      // Its turn is still to come, so it goes back in line instead of starting now
+      if (state.queued.has(member.name) && !state.cancelled && member.status === "stopped") {
+        member.status = "waiting";
+        member.currentActivity = "Queued for parallel execution";
+      }
+
       const busy = state.activeProcs.has(member.name) || state.preparing.has(member.name);
       if (busy || (state.orchestrating && !state.cancelled && member.status === "waiting")) {
         const queued = state.inbox.get(member.name) ?? [];
@@ -1904,7 +2103,7 @@ export class TeamworkEngine {
         }
         this.saveRuns();
       });
-      state.followUps.add(followUp);
+      state.followUps.set(followUp, member.name);
     }
 
     return { ok: true };
@@ -2015,6 +2214,52 @@ function userChanges(record: TeamRunRecord): string[] {
     `Messages the user sent during this run. They override the goal, the criteria and the briefs wherever they differ:`,
     toBullets(messages.map((p) => p.text)),
   ];
+}
+
+function mentions(names: string[]): string {
+  return names.map((n) => `@${n}`).join(", ");
+}
+
+function clip(text: string, max: number): string {
+  return text.length > max ? `${text.slice(0, max)}...` : text;
+}
+
+/** Takes out what filesSection added to a message. */
+function withoutFiles(text: string): string {
+  return text.split(`\n\n${FILES_HEADER}`)[0];
+}
+
+/** Workers close to this one in full, and only the files of the others. */
+function peerSection(worker: TeamMember, workers: TeamMember[]): string[] {
+  const linksOf = (w: TeamMember) => [w.name, ...(w.dependsOn ?? [])];
+  const foldersOf = (w: TeamMember) => w.ownedFiles.map((f) => path.posix.dirname(plainPath(f)));
+  const links = new Set(linksOf(worker));
+  const folders = new Set(foldersOf(worker));
+  const peers = workers.filter((w) => w.name !== worker.name);
+  if (peers.length === 0) return [];
+  const isClose = (w: TeamMember) =>
+    linksOf(w).some((n) => links.has(n)) || foldersOf(w).some((f) => folders.has(f));
+  const owns = (w: TeamMember) => w.ownedFiles.join(", ") || "separate slice";
+  const others = peers.filter((w) => !isClose(w));
+  return [
+    ``,
+    `Peer Workers (DO NOT touch their files, unless you own them too):`,
+    ...peers.filter(isClose).map((w) => `- @${w.name}: ${w.taskTitle} (owns: ${owns(w)})`),
+    ...(others.length > 0
+      ? [`- Others: ${others.map((w) => `@${w.name} (${owns(w)})`).join("; ")}`]
+      : []),
+  ];
+}
+
+function dependencyReports(worker: TeamMember, workers: TeamMember[]): string[] {
+  const reports = workers
+    .filter((w) => worker.dependsOn?.includes(w.name))
+    .map((w) => {
+      const warning =
+        w.status === "done" ? "" : " It did not finish, so check its files before you rely on them.";
+      return `- @${w.name} (${w.status}) [${w.taskTitle}]: ${w.summary || "(no report)"}${warning}`;
+    });
+  return reports.length > 0 ? [``, `Results of the workers you depend on:`, ...reports] : [];
 }
 
 function toBullets(messages: string[]): string {

@@ -129,6 +129,18 @@ const PLAN = JSON.stringify({
   verificationCriteria: "check",
 });
 
+/** PLAN with these fields added to the worker of each position, and to the plan itself. */
+const planWith = (workers, top = {}) => {
+  const [base] = JSON.parse(PLAN).workers;
+  return [{
+    text: JSON.stringify({
+      ...JSON.parse(PLAN),
+      ...top,
+      workers: workers.map((w, i) => ({ ...base, name: `w${i + 1}`, ownedFiles: [`w${i + 1}.txt`], ...w })),
+    }),
+  }];
+};
+
 /** The same plan, with the first worker on Gemini. */
 const MIXED = JSON.stringify({
   ...JSON.parse(PLAN),
@@ -163,7 +175,8 @@ function start(name, scenario, options = {}, parallelWorkers = 2, input = {}, fi
     calls: (role) => {
       const f = path.join(ws, "calls.jsonl");
       const all = fs.existsSync(f)
-        ? fs.readFileSync(f, "utf8").trim().split("\n").map((l) => JSON.parse(l))
+        // The last line may still be being written
+        ? fs.readFileSync(f, "utf8").split("\n").slice(0, -1).map((l) => JSON.parse(l))
         : [];
       return role ? all.filter((c) => c.role === role) : all;
     },
@@ -205,7 +218,7 @@ const tests = {
     assert.deepEqual(models("lead"), ["opus"]);
     assert.deepEqual(models("w1"), ["haiku", "sonnet"]);
     assert.deepEqual(models("w2"), ["opus"]);
-    assert.deepEqual(models("verifier"), ["sonnet", "sonnet"]);
+    assert.deepEqual(models("verifier"), ["opus", "opus"]);
     for (const call of r.calls()) {
       assert.equal(flag(call, "--effort"), "medium");
       assert.equal(flag(call, "--tools"), flag(call, "--allowedTools"));
@@ -224,6 +237,145 @@ const tests = {
     assert.ok(r.calls().every((c) => flag(c, "--effort") === "high"));
     assert.deepEqual(r.calls("w1").map((c) => flag(c, "--model")), ["haiku", "sonnet"]);
     assert.deepEqual(r.calls("w2").map((c) => flag(c, "--model")), ["sonnet"]);
+  },
+  async "in economy mode the lead chooses models and effort, and a fix goes one step up"() {
+    const lead = planWith(
+      [{ model: "haiku", effort: "low", difficulty: "hard" }, { model: "gpt", effort: "default", difficulty: "hard" }, { model: "opus" }],
+      { verifier: { model: "sonnet", effort: "high" } }
+    );
+    const scenario = { lead, verifier: [{ text: "[fix:@w1] typo" }, {}] };
+    const used = (r, role) => r.calls(role).map((c) => [flag(c, "--model"), flag(c, "--effort")]);
+    const r = start("leadchoice", scenario, { economy: true });
+    assert.equal((await r.finish()).status, "done");
+    assert.match(r.calls("lead")[0].prompt, /"model": "haiku \| sonnet \| opus"[^]*"verifier": \{"model"/);
+    assert.deepEqual(used(r, "w1"), [["haiku", "low"], ["sonnet", "low"]]);
+    assert.deepEqual(used(r, "w2"), [["opus", "medium"]]);
+    assert.deepEqual(used(r, "w3"), [["opus", "medium"]]);
+    assert.deepEqual(used(r, "verifier"), [["sonnet", "high"], ["sonnet", "high"]]);
+    assert.equal(r.poll().run.verifierModel, "sonnet");
+
+    const own = start("leadchoice-effort", scenario, { economy: true, effort: "max" });
+    await own.finish();
+    assert.ok(own.calls().every((c) => flag(c, "--effort") === "max"));
+    assert.deepEqual(own.calls("w1").map((c) => flag(c, "--model")), ["haiku", "sonnet"]);
+
+    const off = start("leadchoice-off", scenario, { workerModel: "opus", verifierModel: "opus" });
+    await off.finish();
+    assert.doesNotMatch(off.calls("lead")[0].prompt, /"model"|"effort"/);
+    for (const role of ["w1", "verifier"]) {
+      assert.ok(used(off, role).every(([model, effort]) => model === "opus" && effort === undefined));
+    }
+  },
+  async "invalid models of the lead are ignored, also for the verifier"() {
+    const lead = planWith([{ model: 5, effort: "huge" }], { verifier: { model: "claude", effort: "default" } });
+    const r = start("badchoice", { lead }, { economy: true });
+    assert.equal((await r.finish()).status, "done");
+    const used = (role) => [flag(r.calls(role)[0], "--model"), flag(r.calls(role)[0], "--effort")];
+    assert.deepEqual(used("w1"), ["sonnet", "medium"]);
+    assert.deepEqual(used("verifier"), ["opus", "medium"]);
+  },
+  async "a worker starts after those it depends on, and gets their reports"() {
+    const lead = planWith([
+      { name: "Last One", dependsOn: ["@API Server", "w3", "nobody", "Last One"] },
+      { name: "API Server" },
+      {},
+    ]);
+    const r = start("depends", {
+      lead,
+      "api-server": [{ delay: 300, text: "[done] the port is 4100" }],
+      w3: [{ exit: 1, stderr: "disk full" }],
+    }, {}, 3);
+    await r.until(() => r.calls("api-server").length === 1, "the dependency to start");
+    assert.match(r.member("last-one").currentActivity, /^Waiting for @api-server/);
+    assert.deepEqual(r.member("last-one").dependsOn, ["api-server", "w3"]);
+    assert.equal((await r.finish()).status, "error");
+    assert.deepEqual(r.calls().map((c) => c.role).slice(-2), ["last-one", "verifier"]);
+    const [{ prompt }] = r.calls("last-one");
+    assert.match(prompt, /Results of the workers you depend on:\n- @api-server \(done\)[^\n]*the port is 4100\n- @w3 \(error\)[^\n]*disk full[^\n]*did not finish/);
+    assert.doesNotMatch(r.calls("api-server")[0].prompt, /Results of the workers/);
+  },
+  async "circles are cut, and workers that share a file run one after the other"() {
+    const lead = planWith([
+      { dependsOn: ["w2"] }, { dependsOn: ["w3"] }, { dependsOn: ["w1"] },
+      { ownedFiles: ["./same.txt"] }, { ownedFiles: ["same.txt"] },
+    ]);
+    const r = start("circle", { lead, w4: [{ delay: 200 }] }, {}, 5);
+    await r.until(() => r.calls("w4").length === 1, "w4 to start");
+    assert.equal(r.calls("w5").length, 0);
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual(
+      ["w1", "w2", "w3", "w4", "w5"].map((w) => r.member(w).dependsOn),
+      [["w2"], ["w3"], undefined, undefined, ["w4"]]
+    );
+    const order = r.calls().map((c) => c.role).filter((n) => /w[123]/.test(n));
+    assert.deepEqual(order, ["w3", "w2", "w1"]);
+    assert.equal(r.calls("w5").length, 1);
+  },
+  async "stopping a run while a worker waits for another one ends it"() {
+    const lead = planWith([{}, { dependsOn: ["w1"] }]);
+    const r = start("stopwaiting", { lead: [...lead, ...lead], w1: [{ delay: 5000 }, {}] });
+    await r.until(() => r.calls("w1").length === 1, "w1 to start");
+    r.stop();
+    assert.equal(r.poll().run.status, "stopped");
+    assert.equal(r.member("w2").status, "stopped");
+    // It only accepts a new request once the old pipeline has ended
+    await r.until(() => { try { return r.say("team", "again"); } catch { return false; } }, "the stop");
+    assert.equal((await r.finish()).status, "done");
+    assert.equal(r.calls("w2").length, 1);
+  },
+  async "a stopped dependency lets the next worker start, also when a message restarts it"() {
+    const lead = planWith([{}, { dependsOn: ["w1"] }]);
+    const r = start("stopdependency", { lead, w1: [{ delay: 5000 }] });
+    await r.until(() => r.calls("w1").length === 1, "w1 to start");
+    r.stop("w1");
+    assert.equal((await r.finish()).status, "done");
+    assert.match(r.calls("w2")[0].prompt, /- @w1 \(stopped\)/);
+
+    const again = start("restartdependency", { lead, w1: [{ delay: 5000 }, { delay: 300, text: "[done] used blue" }] });
+    await again.until(() => again.calls("w1").length === 1, "w1 to start");
+    again.stop("w1");
+    again.say("w1", "use blue");
+    assert.equal((await again.finish()).status, "done");
+    assert.match(again.calls("w2")[0].prompt, /- @w1 \(done\)[^\n]*used blue/);
+    assert.equal(again.calls("w1").length, 2);
+  },
+  async "a waiting worker that is stopped and then gets a message runs once, in its turn"() {
+    const lead = planWith([{}, { dependsOn: ["w1"] }]);
+    const r = start("requeue", { lead, w1: [{ delay: 400 }] });
+    await r.until(() => r.calls("w1").length === 1, "w1 to start");
+    r.stop("w2");
+    r.say("w2", "use blue");
+    assert.equal(r.member("w2").status, "waiting");
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual(r.calls().map((c) => c.role), ["lead", "w1", "w2", "verifier"]);
+    assert.match(r.calls("w2")[0].prompt, /do w1[^]*use blue/);
+  },
+  async "the code the lead points to is pasted for files the worker does not own"() {
+    const text = Array.from({ length: 30 }, (_, i) => `const line${i + 1} = "text ${i + 1}";`).join("\n");
+    const context = [
+      { file: "other.ts", lines: "10-12", note: "the contract" },
+      { file: "own.ts", lines: "20" },
+      { lines: "1-2" }, null,
+    ];
+    const lead = planWith([{ ownedFiles: ["own.ts"], context }, {}]);
+    const r = start("excerpt", { lead }, {}, 2, {}, { "other.ts": text, "own.ts": text.replaceAll("text", "mine") });
+    assert.equal((await r.finish()).status, "done");
+    const [{ prompt }] = r.calls("w1");
+    assert.match(prompt, /"text 10"[^]*"text 12"/);
+    assert.match(prompt, /the contract/);
+    assert.doesNotMatch(prompt, /"text 9"|"text 13"|"mine/);
+    assert.doesNotMatch(r.calls("w2")[0].prompt, /"text 1/);
+  },
+  async "a worker gets a short goal and the plan, and the verifier the full goal"() {
+    const goal = `start ${"x".repeat(1500)} end-of-goal`;
+    const lead = planWith([{ ownedFiles: ["a/1.ts"] }, { ownedFiles: ["a/2.ts"], taskTitle: "near" }, { ownedFiles: ["b/3.ts"], taskTitle: "far away" }]);
+    const r = start("shortgoal", { lead }, {}, 2, { goal });
+    assert.equal((await r.finish()).status, "done");
+    const [{ prompt }] = r.calls("w1");
+    assert.match(prompt, /Overall Goal: start x+\.\.\.\nPlan: plan\n/);
+    assert.match(prompt, /- @w2: near \(owns: a\/2\.ts\)\n- Others: @w3 \(b\/3\.ts\)/);
+    assert.doesNotMatch(prompt, /end-of-goal|far away/);
+    assert.match(r.calls("verifier")[0].prompt, /end-of-goal[^]*git diff/);
   },
   async "attached files are saved and given to every agent"() {
     const file = (name, text) => ({
@@ -268,7 +420,9 @@ const tests = {
   },
   async "the lead decides the team size, and only some workers run at once"() {
     const plan = JSON.parse(PLAN);
-    plan.workers = Array.from({ length: 60 }, (_, i) => ({ ...plan.workers[0], name: `n${i}` }));
+    plan.workers = Array.from({ length: 60 }, (_, i) => ({
+      ...plan.workers[0], name: `n${i}`, ownedFiles: [`n${i}.txt`],
+    }));
     const r = start("large", { lead: [{ text: JSON.stringify(plan) }] }, { parallelWorkers: 5 }, 0);
     let most = 0;
     await r.until(() => {

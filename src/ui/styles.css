@@ -1957,6 +1957,46 @@ button.cc-tool-main:focus-visible::after {
   stroke-width: 2.4;
 }
 
+/* Shown instead of the workers while the lead plans */
+.cc-node-group.is-dimmed {
+  opacity: 0.5;
+}
+
+.cc-node-group.is-dimmed:hover .cc-node-box {
+  stroke: var(--cc-border-primary);
+}
+
+.cc-planning-box {
+  fill: var(--cc-bg-primary);
+  stroke: #d97757;
+  stroke-width: 1.5;
+  stroke-dasharray: 6 5;
+}
+
+.cc-planning-dot {
+  fill: #d97757;
+  animation: cc-planning-dot 1.2s ease-in-out infinite;
+}
+
+.cc-planning-dot:nth-of-type(2) {
+  animation-delay: 0.2s;
+}
+
+.cc-planning-dot:nth-of-type(3) {
+  animation-delay: 0.4s;
+}
+
+@keyframes cc-planning-dot {
+  0%, 80%, 100% { opacity: 0.25; }
+  40% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-planning-dot {
+    animation: none;
+  }
+}
+
 /* Conversation */
 .cc-team-posts,
 .cc-team-live {

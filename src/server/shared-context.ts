@@ -35,6 +35,31 @@ const REST_LINE_CHARS = 60;
 /** A bare name such as "index.ts" that fits more files than this says nothing. */
 const MAX_SAME_NAME = 3;
 
+/** Code pasted into a prompt, so that the agent spends no step reading it. */
+const EXCERPT_CHARS = 10_000;
+const MAX_EXCERPT_LINES = 160;
+/** A file named without a range is pasted when it is this short, otherwise only outlined. */
+const MAX_WHOLE_FILE_LINES = 120;
+/** Lines taken when only the first one is given. */
+const DEFAULT_EXCERPT_LINES = 60;
+const MAX_EXCERPT_REFS = 40;
+/** Bigger files are only pointed to. */
+const MAX_EXCERPT_FILE_BYTES = 5 * 1024 * 1024;
+/** General notes a worker gets; the verifier gets all that fit. */
+const MAX_WORKER_GENERAL_NOTES = 6;
+
+const OWN_RANGES_TITLE = "Read these ranges of your own files first:";
+const EXCERPTS_TITLE =
+  "Code you need from other files (already read for you, do not open it again unless something is missing):";
+
+/** Lines an agent needs, 1-based and inclusive. */
+export interface FileRef {
+  file: string;
+  from?: number;
+  to?: number;
+  note?: string;
+}
+
 export interface NewNote {
   file: string | null;
   text: string;
@@ -339,15 +364,26 @@ function requestWords(text: string): string[] {
   return [...new Set(words)].slice(0, 200);
 }
 
+/**
+ * What each owned entry stands for: a file itself, and the start of the paths under it.
+ * "src/ui", "src/ui/**" and "src/*.ts" all stand for the files under a folder.
+ */
+function ownedPaths(root: string, ownedFiles: string[]): Array<{ exact: string; folder: string }> {
+  return ownedFiles.flatMap((owned) => {
+    const clean = path.relative(root, path.resolve(root, owned)).split(path.sep).join("/");
+    if (!clean || clean.startsWith("..")) return [];
+    const star = clean.indexOf("*");
+    return star < 0
+      ? [{ exact: clean, folder: `${clean}/` }]
+      : [{ exact: "", folder: clean.slice(0, star) }];
+  });
+}
+
 /** The files an agent owns, then those its instructions name. */
 function relevantFiles(root: string, all: string[], ownedFiles: string[], text: string): string[] {
   const found = new Set<string>();
-  for (const owned of ownedFiles) {
-    const clean = path.relative(root, path.resolve(root, owned)).split(path.sep).join("/");
-    if (!clean || clean.startsWith("..")) continue;
-    if (!clean.includes("*")) found.add(clean);
-    // "src/ui", "src/ui/**" and "src/*.ts" all stand for the files under a folder
-    const folder = clean.includes("*") ? clean.slice(0, clean.indexOf("*")) : `${clean}/`;
+  for (const { exact, folder } of ownedPaths(root, ownedFiles)) {
+    if (exact) found.add(exact);
     if (!folder) continue;
     for (const file of all) if (file.startsWith(folder)) found.add(file);
   }
@@ -369,6 +405,184 @@ function relevantFiles(root: string, all: string[], ownedFiles: string[], text: 
     if (files.length <= MAX_SAME_NAME) for (const file of files) found.add(file);
   }
   return [...found];
+}
+
+// ---------------------------------------------------------------- excerpts
+
+interface Range {
+  from: number;
+  to: number;
+  notes: string[];
+}
+
+interface Excerpt {
+  owned: boolean;
+  full: string;
+  /** Used when the full text does not fit: it still says where to look. */
+  short: string;
+}
+
+interface RequestedFile {
+  file: string;
+  refs: FileRef[];
+}
+
+/** The requested files in the order they were first named, without those that must not be read. */
+function requestedFiles(root: string, refs: FileRef[]): RequestedFile[] {
+  const files = new Map<string, FileRef[]>();
+  for (const ref of refs.slice(0, MAX_EXCERPT_REFS)) {
+    if (!ref || typeof ref.file !== "string") continue;
+    const file = toWorkspaceFile(root, ref.file);
+    if (!file || mayHoldSecrets(file)) continue;
+    files.set(file, [...(files.get(file) ?? []), ref]);
+  }
+  return [...files].map(([file, list]) => ({ file, refs: list }));
+}
+
+function lineNumber(value: unknown): number | null {
+  const number = Math.floor(Number(value ?? NaN));
+  return Number.isFinite(number) ? number : null;
+}
+
+/** Null when no range was asked for. A length of null means the file was not counted. */
+function toRange(ref: FileRef, length: number | null): Range | null {
+  let from = lineNumber(ref.from);
+  let to = lineNumber(ref.to);
+  if (from === null && to === null) return null;
+  from ??= 1;
+  to ??= from + DEFAULT_EXCERPT_LINES - 1;
+  if (from > to) [from, to] = [to, from];
+  const clamp = (line: number) => Math.max(1, Math.min(line, length ?? line));
+  const note = typeof ref.note === "string" ? cleanText(ref.note) : "";
+  return { from: clamp(from), to: clamp(to), notes: note ? [note] : [] };
+}
+
+/** Joins the ranges that overlap or touch. */
+function mergeRanges(ranges: Range[]): Range[] {
+  const merged: Range[] = [];
+  for (const range of [...ranges].sort((a, b) => a.from - b.from || a.to - b.to)) {
+    const last = merged[merged.length - 1];
+    if (last && range.from <= last.to + 1) {
+      last.to = Math.max(last.to, range.to);
+      last.notes = [...new Set([...last.notes, ...range.notes])];
+    } else {
+      merged.push(range);
+    }
+  }
+  return merged;
+}
+
+function noteSuffix(notes: string[]): string {
+  const text = cleanText(notes.join("; "));
+  return text ? `: ${text}` : "";
+}
+
+/** The code with its line numbers, in a fence that the code cannot close. */
+function fenced(lines: string[], from: number, to: number): string {
+  const code = lines
+    .slice(from - 1, to)
+    .map((line, i) => {
+      const cut = line.length > MAX_LINE_CHARS ? `${line.slice(0, MAX_LINE_CHARS - 1)}\u2026` : line;
+      return `${from + i}\t${cut}`;
+    })
+    .join("\n");
+  const longest = (code.match(/`+/g) ?? []).reduce((max, run) => Math.max(max, run.length), 0);
+  const fence = "`".repeat(Math.max(3, longest + 1));
+  return `${fence}\n${code}\n${fence}`;
+}
+
+async function fileExcerpts(
+  root: string,
+  { file, refs }: RequestedFile,
+  owned: boolean
+): Promise<Excerpt[]> {
+  const target = path.join(root, file);
+  // A link with a harmless name may point to a secret
+  if (mayHoldSecrets((await fs.promises.realpath(target)).split(path.sep).join("/"))) return [];
+  const { size } = await fs.promises.stat(target);
+  const tooBig = size > MAX_EXCERPT_FILE_BYTES;
+  const buffer = tooBig ? await readStart(target, size) : await fs.promises.readFile(target);
+  if (buffer.length === 0 || buffer.includes(0)) return [];
+
+  const lines = tooBig ? [] : buffer.toString("utf8").split(/\r?\n/);
+  if (lines[lines.length - 1] === "") lines.pop();
+  const length = tooBig ? null : lines.length;
+
+  const ranges: Range[] = [];
+  const unranged: string[] = [];
+  let wantsOverview = false;
+  for (const ref of refs) {
+    let range = toRange(ref, length);
+    if (!range && !owned && length !== null && length <= MAX_WHOLE_FILE_LINES) {
+      range = toRange({ ...ref, from: 1, to: length }, length);
+    }
+    if (range) {
+      ranges.push(range);
+      continue;
+    }
+    wantsOverview = true;
+    const note = typeof ref.note === "string" ? cleanText(ref.note) : "";
+    if (note) unranged.push(note);
+  }
+
+  const excerpts: Excerpt[] = [];
+  if (wantsOverview) {
+    let line = `- ${file}${length === null ? "" : ` (${length} lines)`}`;
+    if (!owned && length !== null && Object.hasOwn(RULES, extensionOf(file))) {
+      const outline = buildOutline(file, buffer, false);
+      if (outline) line = formatOutline(outline, MAX_SYMBOLS);
+    }
+    excerpts.push({
+      owned,
+      full: owned ? `- ${file}${noteSuffix(unranged)}` : `${line}${noteSuffix(unranged)}`,
+      short: `- ${file}`,
+    });
+  }
+
+  for (const { from, to, notes } of mergeRanges(ranges)) {
+    const where = `${file}:${from}-${to}`;
+    if (owned) {
+      excerpts.push({ owned, full: `- ${where}${noteSuffix(notes)}`, short: `- ${where}` });
+      continue;
+    }
+    const short = `- ${where} (not pasted, read it yourself)`;
+    if (length === null) {
+      excerpts.push({ owned, full: `${short}${noteSuffix(notes)}`, short });
+      continue;
+    }
+    const end = Math.min(to, from + MAX_EXCERPT_LINES - 1);
+    const cut = end < to ? ` (cut: lines ${end + 1}-${to} are not pasted)` : "";
+    excerpts.push({
+      owned,
+      full: `${file}:${from}-${end}${cut}${noteSuffix(notes)}\n${fenced(lines, from, end)}`,
+      short,
+    });
+  }
+  return excerpts;
+}
+
+/** Room is first kept for every short line, then as many as fit are shown in full. */
+function formatExcerpts(excerpts: Excerpt[]): string {
+  const titles = OWN_RANGES_TITLE.length + EXCERPTS_TITLE.length + 3;
+  let used = titles;
+  const kept = excerpts.filter(({ short }) => {
+    if (used + short.length + 1 > EXCERPT_CHARS) return false;
+    used += short.length + 1;
+    return true;
+  });
+  const texts = kept.map(({ owned, full, short }) => {
+    const extra = full.length - short.length;
+    if (used + extra > EXCERPT_CHARS) return { owned, text: short };
+    used += extra;
+    return { owned, text: full };
+  });
+
+  const sections: string[] = [];
+  for (const [title, owned] of [[OWN_RANGES_TITLE, true], [EXCERPTS_TITLE, false]] as const) {
+    const lines = texts.filter((t) => t.owned === owned).map((t) => t.text);
+    if (lines.length > 0) sections.push([title, ...lines].join("\n"));
+  }
+  return sections.join("\n\n");
 }
 
 // ---------------------------------------------------------------- store
@@ -543,6 +757,32 @@ export class SharedContext {
     }
   }
 
+  /**
+   * The code the lead pointed to, ready for a prompt. Owned files are only listed, because an
+   * agent has to read a file itself before it can edit it. An empty string when there is nothing.
+   */
+  public async excerpts(workspacePath: string, refs: FileRef[], ownedFiles: string[]): Promise<string> {
+    try {
+      const root = path.resolve(workspacePath);
+      const owned = ownedPaths(root, ownedFiles);
+      const found: Excerpt[] = [];
+      for (const requested of requestedFiles(root, refs)) {
+        const isOwned = owned.some(
+          ({ exact, folder }) =>
+            requested.file === exact || (folder !== "" && requested.file.startsWith(folder))
+        );
+        try {
+          found.push(...(await fileExcerpts(root, requested, isOwned)));
+        } catch {
+          // deleted or unreadable
+        }
+      }
+      return formatExcerpts(found);
+    } catch {
+      return "";
+    }
+  }
+
   private async leadSection(root: string, files: string[], text: string): Promise<string> {
     const words = requestWords(text);
     const score = (value: string) => {
@@ -580,13 +820,27 @@ export class SharedContext {
   private async memberSection(
     root: string,
     files: string[],
-    { ownedFiles, text }: PromptSectionOptions
+    { role, ownedFiles, text }: PromptSectionOptions
   ): Promise<string> {
     const relevant = relevantFiles(root, files, ownedFiles, text);
     const known = new Set(relevant);
-    const notes = this.readNotes(root).filter(
-      (n) => !n.outdated && (n.file === null || known.has(n.file))
-    );
+    const current = this.readNotes(root).filter((n) => !n.outdated);
+    let general = current.filter((n) => n.file === null);
+    if (role === "worker") {
+      const words = requestWords(text);
+      const shared = new Map(
+        general.map((note) => {
+          const own = new Set(requestWords(note.text));
+          return [note, words.filter((word) => own.has(word)).length];
+        })
+      );
+      // The sort is stable, so the newest come first among equals
+      general = general
+        .sort((a, b) => shared.get(b)! - shared.get(a)!)
+        .slice(0, MAX_WORKER_GENERAL_NOTES);
+    }
+    // Notes about the agent's files first, so they are the last to be left out
+    const notes = [...current.filter((n) => n.file !== null && known.has(n.file)), ...general];
     const { found } = await this.outline(root, isBroadFolder(root) ? [] : relevant.filter(isMappable));
 
     const parts = [INTRO];

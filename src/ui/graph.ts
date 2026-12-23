@@ -68,6 +68,9 @@ export function renderPipelineGraph(
   runStatus: string,
   { compact = false, selected, onSelectMember, models = [] }: GraphOptions = {}
 ): SVGSVGElement {
+  // While the lead plans, the workers still listed are those of the previous request
+  const isPlanning = runStatus === "planning";
+
   const leadNode: TeamMember =
     members.find(
       (m) => m.role.toLowerCase() === "lead" || stripAt(m.name) === "lead"
@@ -81,10 +84,11 @@ export function renderPipelineGraph(
       recentTools: [],
     };
 
+  const verifierMember = members.find(
+    (m) => m.role.toLowerCase() === "verifier" || stripAt(m.name) === "verifier"
+  );
   const verifierNode: TeamMember =
-    members.find(
-      (m) => m.role.toLowerCase() === "verifier" || stripAt(m.name) === "verifier"
-    ) || {
+    (!isPlanning && verifierMember) || {
       name: "verifier",
       role: "verifier",
       model: "default",
@@ -99,36 +103,15 @@ export function renderPipelineGraph(
       recentTools: [],
     };
 
-  let workerNodes = members.filter(
-    (m) =>
-      m !== leadNode &&
-      m !== verifierNode &&
-      m.role.toLowerCase() !== "lead" &&
-      m.role.toLowerCase() !== "verifier"
-  );
-
-  if (workerNodes.length === 0) {
-    workerNodes = [
-      {
-        name: "worker-1",
-        role: "worker",
-        model: "pending",
-        status: "waiting",
-        taskTitle: "Awaiting @lead plan…",
-        ownedFiles: [],
-        recentTools: [],
-      },
-      {
-        name: "worker-2",
-        role: "worker",
-        model: "pending",
-        status: "waiting",
-        taskTitle: "Awaiting @lead plan…",
-        ownedFiles: [],
-        recentTools: [],
-      },
-    ];
-  }
+  const workerNodes = isPlanning
+    ? []
+    : members.filter(
+        (m) =>
+          m !== leadNode &&
+          m !== verifierNode &&
+          m.role.toLowerCase() !== "lead" &&
+          m.role.toLowerCase() !== "verifier"
+      );
 
   const isGrid = workerNodes.length > MAX_WORKERS_IN_COLUMN;
   const size: NodeSize = compact
@@ -147,12 +130,18 @@ export function renderPipelineGraph(
   const colWorkerX = isStacked ? padX + 4 : colLeadX + nodeW + gapX;
   const gridCols = !isGrid ? 1 : compact ? 3 : Math.min(5, Math.ceil(workerNodes.length / 5));
   const gridRows = Math.ceil(workerNodes.length / gridCols);
-  const workersW = gridCols * nodeW + (gridCols - 1) * gapY;
-  const colVerifierX = isStacked ? colLeadX : colWorkerX + workersW + gapX;
+  // The planning block has its own size, which does not hint at a number of workers
+  const planningW = compact ? nodeW : 230;
+  const planningH = nodeH * 2 + gapY;
+  const workersW = isPlanning ? planningW : gridCols * nodeW + (gridCols - 1) * gapY;
+  // Without workers nor a plan in progress, the verifier follows the lead directly
+  const hasMiddle = isPlanning || workerNodes.length > 0;
+  const colVerifierX = isStacked ? colLeadX : hasMiddle ? colWorkerX + workersW + gapX : colWorkerX;
   const totalWidth = isStacked ? workersW + (padX + 4) * 2 : colVerifierX + nodeW + padX;
 
-  const workersStackH =
-    gridRows * nodeH + Math.max(0, gridRows - 1) * gapY;
+  const workersStackH = isPlanning
+    ? planningH
+    : gridRows * nodeH + Math.max(0, gridRows - 1) * gapY;
   const stackGap = 18;
   const workersY = isStacked ? padY + nodeH + stackGap : padY;
   const totalHeight = isStacked
@@ -186,11 +175,34 @@ export function renderPipelineGraph(
   const edgesGroup = createSvgEl("g");
   const nodesGroup = createSvgEl("g");
 
+  const midY = totalHeight / 2;
+  if (isPlanning) {
+    edgesGroup.append(
+      createSvgEl("path", {
+        d: `M ${colLeadX + nodeW} ${midY} L ${colWorkerX} ${midY}`,
+        class: "cc-edge-active",
+      }),
+      createSvgEl("path", {
+        d: `M ${colWorkerX + planningW} ${midY} L ${colVerifierX} ${midY}`,
+        class: "cc-edge-base",
+      })
+    );
+    nodesGroup.appendChild(
+      drawPlanningBlock(colWorkerX, midY - planningH / 2, planningW, planningH, compact)
+    );
+  } else if (!hasMiddle) {
+    edgesGroup.appendChild(
+      createSvgEl("path", {
+        d: `M ${colLeadX + nodeW} ${midY} L ${colVerifierX} ${midY}`,
+        class: "cc-edge-base",
+      })
+    );
+  }
+
   if (isGrid) {
     const states = workerNodes.map((w) => classifyMemberStatus(w.status));
     const allDone = states.every((s) => s === "done");
     const pad = 4;
-    const midY = totalHeight / 2;
     const midX = totalWidth / 2;
     const workersEnd = workersY + workersStackH;
     const line = (side: "lead" | "verifier", className: string) => {
@@ -286,13 +298,62 @@ export function renderPipelineGraph(
     nodesGroup.appendChild(draw(worker, colWorkerX, wy));
   });
 
-  nodesGroup.append(
-    draw(leadNode, colLeadX, isStacked ? padY : centerY),
-    draw(verifierNode, colVerifierX, isStacked ? totalHeight - padY - nodeH : centerY)
+  const verifierEl = draw(
+    verifierNode,
+    colVerifierX,
+    isStacked ? totalHeight - padY - nodeH : centerY
   );
+  if (isPlanning) verifierEl.classList.add("is-dimmed");
+  nodesGroup.append(draw(leadNode, colLeadX, isStacked ? padY : centerY), verifierEl);
 
   svg.append(edgesGroup, nodesGroup);
   return svg;
+}
+
+/** Stands where the workers go while the lead has not decided the team. */
+function drawPlanningBlock(
+  x: number,
+  y: number,
+  w: number,
+  h: number,
+  compact: boolean
+): SVGGElement {
+  const g = createSvgEl("g", { class: "cc-planning", transform: `translate(${x}, ${y})` });
+  const tooltip = createSvgEl("title");
+  tooltip.textContent = "@lead is planning\nDeciding how many workers are needed";
+  g.append(
+    tooltip,
+    createSvgEl("rect", { x: 0, y: 0, width: w, height: h, rx: 10, ry: 10, class: "cc-planning-box" })
+  );
+
+  const text = (textY: number, size: string, content: string, attrs: Record<string, string> = {}) => {
+    const el = createSvgEl("text", {
+      x: w / 2,
+      y: textY,
+      fill: "currentColor",
+      "font-size": size,
+      "text-anchor": "middle",
+      ...attrs,
+    });
+    el.textContent = content;
+    g.appendChild(el);
+  };
+  const mid = h / 2;
+  text(compact ? mid - 2 : mid - 11, compact ? "10.5" : "13", "Planning…", { "font-weight": "700" });
+  if (!compact) text(mid + 8, "10", "Deciding how many workers are needed", { opacity: "0.68" });
+
+  const dotsY = compact ? mid + 13 : mid + 27;
+  for (const offset of [-1, 0, 1]) {
+    g.appendChild(
+      createSvgEl("circle", {
+        cx: w / 2 + offset * (compact ? 10 : 12),
+        cy: dotsY,
+        r: compact ? 2.6 : 3.2,
+        class: "cc-planning-dot",
+      })
+    );
+  }
+  return g;
 }
 
 const STATE_LABELS: Record<NormalizedNodeState, string> = {

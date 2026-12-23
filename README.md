@@ -30,7 +30,7 @@ Both share the same engine and interface. The extension keeps sessions and runs 
    - **Parallel `@worker-*` Agents** execute concurrently via your local `claude` CLI while the conversation shows what each one is doing.
    - **`@verifier` Auditor** inspects modified files, diffs, and tests against the briefs — automatically triggering a targeted worker fix loop if issues are found before marking `[verified]`.
    - **One conversation**: the tab works like the **Code** tab, with the same input at the bottom. Your goal, the plan, each agent's result and the final check appear as messages.
-   - **Agents at the top**: click one in the graph to see its task, files, tokens and live output, to stop it, or to write only to it.
+   - **Agents at the top**: click one in the graph to see its task, files, tokens and live output, to stop it, or to write only to it. While the lead is planning, the drawing shows an animation instead of workers, until the team is decided.
    - **Live User Steering**: write while the team works. A busy agent gets the message as soon as it finishes its current step, before its work is audited.
    - **Follow-ups**: write to a finished team and it plans, works and checks again in the same conversation. If you only ask something, `@lead` answers and nothing is changed.
    - **Honest results**: a run ends as an error, with the reason, if a worker fails or `@verifier` does not confirm the result.
@@ -171,7 +171,7 @@ Click the model name to open the menu.
 
 - **Effort** sets how much Claude thinks, from Low to Max. Higher effort spends more tokens.
 - **Context window** sets the size at which Claude summarizes the conversation: automatic, 200k, 400k, 600k or 1M tokens. A smaller size spends fewer tokens, and it is never more than the model allows. It also applies to the Claude agents of a team, but not to Gemini. **Automatic** follows Claude Code and any size you saved there.
-- **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit, Auto and Full. In **Teamwork**, Opus plans and rates each task, then Haiku, Sonnet or Opus does it; work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort; with **Default** it is automatic. Picking a model by hand turns the mode off.
+- **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit, Auto and Full. In **Teamwork**, Opus plans and chooses the model and effort of each agent: usually Sonnet does the work and Opus checks it, with Haiku for simple edits and Opus for hard ones. Work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort, and then it is used for every Claude agent; with **Default** the lead chooses it. Picking a model by hand turns the mode off.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
 - **View Usage**, in the model menu, shows how much is left of your Claude plan (5-hour and weekly limits) and of your Gemini quota, and when each resets. The Claude numbers come with each answer and are kept after a restart; the panel shows when they were read.
@@ -205,6 +205,8 @@ Teamwork agents share what is already known about the project, so they do not ea
 - **Notes**: short facts the agents write down for each other, also for later requests and runs. A note is marked as outdated when its file changes, and removed when its file is deleted.
 
 It is kept on this computer, separately for each project. Only the parts useful to an agent are sent to Claude, in that agent's prompt. To see or clear it, open the **Shared context** window in the **Teamwork** tab. Clearing removes the notes; the map is built again when the team needs it.
+
+The lead also points to the exact lines each worker needs. Code from files that the worker does not edit is already in its prompt, and a worker that depends on another one starts after it and gets its report. Large jobs are split into small tasks, because a short conversation spends fewer tokens than a long one.
 
 ---
 

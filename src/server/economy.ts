@@ -2,7 +2,13 @@
  * Economy mode: a strong model plans, cheaper ones execute, and agents start
  * without the tools they are not allowed to use anyway.
  */
-import type { ContextWindow, EffortSetting, PermissionMode, TaskDifficulty } from "./types";
+import {
+  EFFORT_SETTINGS,
+  type ContextWindow,
+  type EffortSetting,
+  type PermissionMode,
+  type TaskDifficulty,
+} from "./types";
 
 export interface ModelChoice {
   model: string;
@@ -10,8 +16,12 @@ export interface ModelChoice {
 }
 
 export const PLANNER: ModelChoice = { model: "opus", effort: "medium" };
-export const VERIFIER: ModelChoice = { model: "sonnet", effort: "medium" };
+export const VERIFIER: ModelChoice = { model: "opus", effort: "medium" };
 
+/** The models the lead can choose from, weakest first. */
+const LEAD_MODELS = ["haiku", "sonnet", "opus"];
+
+/** Used for what the lead leaves open. */
 const WORKER_CHOICE: Record<TaskDifficulty, ModelChoice> = {
   simple: { model: "haiku", effort: "medium" },
   normal: { model: "sonnet", effort: "medium" },
@@ -23,13 +33,39 @@ export function withEffort(choice: ModelChoice, effort: EffortSetting = "default
   return effort === "default" ? choice : { ...choice, effort };
 }
 
-export function chooseForTask(difficulty: TaskDifficulty, effort?: EffortSetting): ModelChoice {
-  return withEffort(WORKER_CHOICE[difficulty], effort);
+/** Reads the model and effort the lead wrote in its plan; anything unknown is left out. */
+export function readLeadChoice(value: unknown): Partial<ModelChoice> {
+  const raw = (value ?? {}) as Record<string, unknown>;
+  const clean = (v: unknown) => (typeof v === "string" ? v.trim().toLowerCase() : "");
+  const model = LEAD_MODELS.find((m) => m === clean(raw.model));
+  const effort = EFFORT_SETTINGS.find((e) => e !== "default" && e === clean(raw.effort));
+  return { ...(model && { model }), ...(effort && { effort }) };
+}
+
+/** `userEffort` is the user's own setting, not one already filled in by economy mode. */
+export function chooseForTask(
+  difficulty: TaskDifficulty,
+  userEffort?: EffortSetting,
+  lead: Partial<ModelChoice> = {}
+): ModelChoice {
+  return withEffort({ ...WORKER_CHOICE[difficulty], ...lead }, userEffort);
+}
+
+export function chooseForVerifier(
+  userEffort?: EffortSetting,
+  lead: Partial<ModelChoice> = {}
+): ModelChoice {
+  return withEffort({ ...VERIFIER, ...lead }, userEffort);
 }
 
 /** One step up, for a worker whose result did not pass the audit. */
 export function harder(difficulty: TaskDifficulty): TaskDifficulty {
   return difficulty === "simple" ? "normal" : "hard";
+}
+
+export function strongerModel(model: string): string {
+  const index = LEAD_MODELS.indexOf(model);
+  return index < 0 ? model : LEAD_MODELS[Math.min(index + 1, LEAD_MODELS.length - 1)];
 }
 
 export function chooseForChat(mode: PermissionMode, effort?: EffortSetting): ModelChoice {

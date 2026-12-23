@@ -191,8 +191,10 @@ export interface TeamMember {
   /** What resumes its conversation; for a Gemini worker, the agy conversation id. */
   claudeSessionId?: string | null;
   effort?: EffortSetting;
-  /** Set by the lead in economy mode; decides the worker's model. */
+  /** Set by the lead in economy mode; decides the worker's model when the lead names none. */
   difficulty?: TaskDifficulty;
+  /** Workers that must end before this one starts. */
+  dependsOn?: string[];
   usage?: TokenUsage;
   costUsd?: number;
 }
