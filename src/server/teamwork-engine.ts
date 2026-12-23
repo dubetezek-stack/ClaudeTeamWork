@@ -43,7 +43,7 @@ import {
 } from "./platform";
 import { extractNotes, SharedContext, type FileRef, type NewNote } from "./shared-context";
 import { describeToolCall } from "./tool-label";
-import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
+import { addUsage, latestPlanLimits, limitsSection, lowestGeminiLimit, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
   availableToolsForMode,
@@ -52,6 +52,7 @@ import {
   type ChatAttachment,
   type ContextWindow,
   type EffortSetting,
+  type GeminiQuota,
   type PermissionMode,
   type PlanLimits,
   type TaskDifficulty,
@@ -145,6 +146,9 @@ const GEMINI_PLANNING_RULES = [
   `- Use "gemini" for self-contained tasks with clear, complete instructions, and "claude" for the rest.`,
   `- If the user asks for a certain split between them, follow it.`,
 ];
+
+/** In a mixed team, Gemini gets no task when it has this much left or less. */
+const MIN_GEMINI_PERCENT = 5;
 
 /** How agents write what they learned; read by extractNotes. */
 const NOTES_FORMAT = [
@@ -819,10 +823,12 @@ export class TeamworkEngine {
       const resumeLead = !(followUp && record.run.economy);
       let geminiReady = false;
       const leadPrompt = async () => {
+        let geminiQuota: GeminiQuota[] | null = null;
         if (geminiModel) {
           lead.currentActivity = "Checking the Antigravity CLI...";
-          geminiReady = await this.checkGemini(state, geminiModel);
+          geminiQuota = await this.checkGemini(state, geminiModel, allGemini);
         }
+        geminiReady = geminiQuota !== null;
         return [
           `[TEAMWORK_ROLE: @lead]`,
           `You are @lead, the Team Lead architect for a parallel Claude Code Teamwork swarm.`,
@@ -839,6 +845,12 @@ export class TeamworkEngine {
           ...DEPENDENCY_RULES,
           ...CONTEXT_RULES,
           ...(record.files?.length ? [ATTACHMENT_RULE] : []),
+          ...limitsSection({
+            claude: latestPlanLimits(),
+            gemini: geminiQuota,
+            allGemini,
+            economy: Boolean(record.run.economy),
+          }),
           ``,
           `Output ONLY a valid JSON object matching this exact schema (no extra commentary needed):`,
           `{`,
@@ -1479,9 +1491,19 @@ export class TeamworkEngine {
     }
   }
 
-  /** Asks the Antigravity CLI if Gemini can work now; if not, the board says why. */
-  private async checkGemini(state: InternalRunState, model: string): Promise<boolean> {
-    const problem = geminiProblem(await getGeminiInfo(), model);
+  /** The Gemini quota when Gemini can work now; otherwise null, and the board says why. */
+  private async checkGemini(
+    state: InternalRunState,
+    model: string,
+    allGemini: boolean
+  ): Promise<GeminiQuota[] | null> {
+    const info = await getGeminiInfo();
+    let problem = geminiProblem(info, model);
+    // The user who chose Gemini for every worker keeps it while anything is left
+    const lowest = allGemini ? null : lowestGeminiLimit(info.quota);
+    if (!problem && lowest && lowest.left <= MIN_GEMINI_PERCENT) {
+      problem = `Gemini has only ${lowest.left}% left (${lowest.label}).`;
+    }
     if (problem && !state.cancelled) {
       this.postBoard(
         state,
@@ -1491,7 +1513,7 @@ export class TeamworkEngine {
         `@all Gemini workers are not available, so the team uses Claude only. ${problem}`
       );
     }
-    return !problem;
+    return problem ? null : info.quota;
   }
 
   private runMemberTurn(opts: MemberTurnOptions): Promise<MemberTurnResult> {

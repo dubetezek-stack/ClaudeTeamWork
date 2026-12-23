@@ -1,7 +1,7 @@
-/** Token counts and plan limits, read from the CLI's stream-json events. */
+/** Token counts and plan limits, read from the CLI's stream-json events, and what the lead is told about limits. */
 import fs from "node:fs";
 import path from "node:path";
-import type { PlanLimits, PlanWindow, TokenUsage } from "./types";
+import type { GeminiQuota, PlanLimits, PlanWindow, TokenUsage } from "./types";
 
 type JsonObject = Record<string, unknown>;
 
@@ -93,6 +93,143 @@ function readWindow(raw: unknown): PlanWindow | undefined {
     resetsAt:
       typeof w.resetsAt === "number" ? new Date(w.resetsAt * 1000).toISOString() : undefined,
   };
+}
+
+interface LimitWindow {
+  label: string;
+  left: number;
+  resetsAt?: string;
+}
+
+/** Limits that are still running; one that was reset says nothing about what is left. */
+function openWindows(windows: LimitWindow[], now: number): LimitWindow[] {
+  return windows
+    .filter((w) => !(w.resetsAt && Date.parse(w.resetsAt) <= now))
+    .map((w) => ({ ...w, left: Math.round(Math.min(100, Math.max(0, w.left)) * 10) / 10 }));
+}
+
+function claudeWindows(limits: PlanLimits | null, now: number): LimitWindow[] {
+  const window = (label: string, w?: PlanWindow) =>
+    w ? [{ label, left: 100 - w.usedPercent, resetsAt: w.resetsAt }] : [];
+  return openWindows(
+    [...window("5-hour limit", limits?.fiveHour), ...window("Weekly limit", limits?.sevenDay)],
+    now
+  );
+}
+
+function geminiWindows(quota: GeminiQuota[], now: number): LimitWindow[] {
+  return openWindows(
+    quota.map((q) => ({ label: q.label, left: q.remainingPercent, resetsAt: q.resetsAt })),
+    now
+  );
+}
+
+function lowest(windows: LimitWindow[]): LimitWindow | null {
+  return windows.reduce<LimitWindow | null>((min, w) => (min && min.left <= w.left ? min : w), null);
+}
+
+/** The Gemini limit with the least left, or null when nothing is known. */
+export function lowestGeminiLimit(
+  quota: GeminiQuota[],
+  now = Date.now()
+): { label: string; left: number } | null {
+  return lowest(geminiWindows(quota, now));
+}
+
+/** For example "40m", "2h 10m" or "3d". */
+function duration(ms: number): string {
+  const minutes = Math.max(1, Math.round(ms / 60_000));
+  const days = Math.floor(minutes / 1440);
+  const hours = Math.floor((minutes % 1440) / 60);
+  const parts = days > 0 ? [`${days}d`, hours && `${hours}h`] : [hours && `${hours}h`, minutes % 60 && `${minutes % 60}m`];
+  return parts.filter(Boolean).join(" ");
+}
+
+function describeWindows(windows: LimitWindow[], now: number): string {
+  if (windows.length === 0) return "unknown";
+  return windows
+    .map(({ label, left, resetsAt }) => {
+      const wait = resetsAt ? Date.parse(resetsAt) - now : NaN;
+      return `${label} ${left}% left${wait > 0 ? ` (resets in ${duration(wait)})` : ""}`;
+    })
+    .join(", ");
+}
+
+const LOW_PERCENT = 30;
+const VERY_LOW_PERCENT = 10;
+const OLD_LIMITS_MS = 60 * 60_000;
+
+/** What the lead must know about the limits of each AI, with rules only when one is low. */
+export function limitsSection(opts: {
+  claude: PlanLimits | null;
+  /** Null when no worker can run on Gemini. */
+  gemini: GeminiQuota[] | null;
+  allGemini: boolean;
+  economy: boolean;
+  now?: number;
+}): string[] {
+  const now = opts.now ?? Date.now();
+  const claude = claudeWindows(opts.claude, now);
+  const gemini = opts.gemini && geminiWindows(opts.gemini, now);
+  const age = opts.claude?.updatedAt ? now - Date.parse(opts.claude.updatedAt) : 0;
+  const measured = claude.length > 0 && age > OLD_LIMITS_MS ? ` (measured ${duration(age)} ago)` : "";
+  return [
+    ``,
+    `Limits left now:`,
+    `- Claude: ${describeWindows(claude, now)}${measured}`,
+    ...(gemini ? [`- Gemini: ${describeWindows(gemini, now)}`] : []),
+    ...limitRules(
+      lowest(claude)?.left ?? 100,
+      gemini && (lowest(gemini)?.left ?? 100),
+      opts.allGemini,
+      opts.economy
+    ),
+  ];
+}
+
+/** An unknown limit counts as 100 here, so it never causes a rule. */
+function limitRules(
+  claude: number,
+  gemini: number | null,
+  allGemini: boolean,
+  economy: boolean
+): string[] {
+  const claudeLow = claude < LOW_PERCENT;
+  const geminiLow = gemini !== null && gemini < LOW_PERCENT;
+  if (!claudeLow && !geminiLow) return [];
+
+  const rules: string[] = [];
+  if (gemini === null) {
+    rules.push(
+      `Claude is low: use fewer workers with small, simple tasks${economy ? ", and cheaper models" : ""}.`
+    );
+  } else if (allGemini) {
+    if (gemini < VERY_LOW_PERCENT) {
+      rules.push(`Gemini is almost used up: plan as few and as small tasks as possible.`);
+    } else if (geminiLow) {
+      rules.push(`Gemini is low: plan only small, simple tasks.`);
+    }
+  } else if (claude < VERY_LOW_PERCENT && gemini < VERY_LOW_PERCENT) {
+    rules.push(
+      `Both are almost used up: plan as few and as small tasks as possible, for the one with more left.`
+    );
+  } else {
+    for (const [name, left] of [["Claude", claude], ["Gemini", gemini]] as const) {
+      if (left < VERY_LOW_PERCENT) {
+        rules.push(`${name} is almost used up: give it no task that the other AI can do.`);
+      } else if (left < LOW_PERCENT) {
+        rules.push(`${name} is low: give it only small, simple tasks.`);
+      }
+    }
+    if (claude < gemini) rules.push(`Prefer Gemini for the workers.`);
+  }
+  if (claudeLow) {
+    rules.push(`You and @verifier always run on Claude, so leave some of its limit for the verification.`);
+  }
+  rules.push(
+    `What the user asked about the split or the team still wins, but mention the low limit in your summary.`
+  );
+  return [`The lowest limit of an AI decides how much work it gets:`, ...rules.map((r) => `- ${r}`)];
 }
 
 /** Counts what one CLI process spends. `resumed` is true when it continues a conversation. */

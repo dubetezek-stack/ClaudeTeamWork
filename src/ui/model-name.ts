@@ -4,7 +4,8 @@ export function isGeminiModel(id: string | undefined): boolean {
 
 export interface GeminiModelGroup {
   name: string;
-  variants: Array<{ id: string; name: string }>;
+  /** `level` is the effort in the ID, and is empty for a model without one. */
+  variants: Array<{ id: string; name: string; level: string }>;
 }
 
 const VARIANT_ORDER = ["low", "medium", "high", "xhigh", "max"];
@@ -15,16 +16,34 @@ export function groupGeminiModels(
 ): GeminiModelGroup[] {
   const groups = new Map<string, GeminiModelGroup>();
   for (const { id, label } of models) {
-    const [, name, variant] = /^(.+?)\s*\(([^()]+)\)$/.exec(label) ?? [null, label, "Use"];
+    const [, name, variant] = /^(.+?)\s*\(([^()]+)\)$/.exec(label) ?? [null, label, ""];
     const group = groups.get(name) ?? { name, variants: [] };
-    group.variants.push({ id, name: variant });
+    const level = geminiLevel(id);
+    group.variants.push({ id, name: EFFORT_NAMES[level] ?? variant, level });
     groups.set(name, group);
   }
-  const rank = (name: string) => VARIANT_ORDER.indexOf(name.toLowerCase());
   for (const group of groups.values()) {
-    group.variants.sort((a, b) => rank(a.name) - rank(b.name));
+    group.variants.sort((a, b) => VARIANT_ORDER.indexOf(a.level) - VARIANT_ORDER.indexOf(b.level));
   }
   return [...groups.values()];
+}
+
+/** "gemini-4-neon-high" -> "high". Empty when the ID has no effort. */
+export function geminiLevel(id: string): string {
+  const last = id.split("-").pop()!.toLowerCase();
+  return VARIANT_ORDER.includes(last) ? last : "";
+}
+
+/** "gemini-4-neon-high" -> "Gemini 4 Neon" and "High", for places that show them apart. */
+export function splitGeminiName(id: string): { name: string; effort: string } {
+  const effort = EFFORT_NAMES[geminiLevel(id)] ?? "";
+  const name = shortModelName(id);
+  return { name: effort ? name.replace(/ \([^()]*\)$/, "") : name, effort };
+}
+
+/** "claude-opus-5-6" and "claude-3-opus-20240229" -> "opus". */
+export function claudeFamily(id: string): string {
+  return /^claude-(?:\d+-)*([a-z]+)/i.exec(id)?.[1].toLowerCase() ?? "";
 }
 
 /** "claude-opus-5-6-20261221" -> "Opus 5.6". Empty when the ID says nothing, as "default" does. */

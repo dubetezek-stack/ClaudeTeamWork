@@ -45,7 +45,17 @@ import {
   type TeamRunSummary,
   normalizePlanLimits,
 } from "./types";
-import { agentModelName, groupGeminiModels, isGeminiModel, shortModelName } from "./model-name";
+import { createAiIcon, createClaudeSparkSvg } from "./ai-icons";
+import {
+  agentModelName,
+  claudeFamily,
+  geminiLevel,
+  groupGeminiModels,
+  isGeminiModel,
+  shortModelName,
+  splitGeminiName,
+  type GeminiModelGroup,
+} from "./model-name";
 import { QuotaView, createGaugeIcon } from "./quota-view";
 import { AgentPanel, TeamConversation, teamSpending } from "./team-view";
 import { describePlan, describeUsage, usageTooltip } from "./usage-view";
@@ -154,6 +164,14 @@ const HOME_REFRESH_MS = 5_000;
 const CLI_REFRESH_MS = 5 * 60_000;
 const CLI_REFRESH_MIN_GAP_MS = 30_000;
 const CLI_UPDATE_TIMEOUT_MS = 200_000;
+
+/** A slider with a dot on each level. */
+interface EffortSlider {
+  row: HTMLElement;
+  label: HTMLElement;
+  input: HTMLInputElement;
+  dots: HTMLElement;
+}
 
 class ClaudeTeamworkUI {
   private state: BackendAppState = {
@@ -267,8 +285,12 @@ class ClaudeTeamworkUI {
   private modelTriggerLabel!: HTMLElement;
   private modelPopover!: HTMLElement;
   private modelTriggerEffort!: HTMLElement;
-  private effortLabelEl!: HTMLElement;
-  private effortSlider!: HTMLInputElement;
+  private modelTriggerIcon!: HTMLElement;
+  /** For the selected model, of either AI. */
+  private effortSlider!: EffortSlider;
+  /** For the agents that stay on Claude when a team's model is Gemini. */
+  private claudeEffortSlider!: EffortSlider;
+  private geminiHintEl!: HTMLElement;
   private economyCheckbox!: HTMLInputElement;
   private modelTriggerWarning!: HTMLElement;
   private quotaView!: QuotaView;
@@ -280,9 +302,12 @@ class ClaudeTeamworkUI {
   private geminiFailure = "";
   private geminiRequest: Promise<GeminiStatus> | null = null;
   private modelListEl!: HTMLElement;
-  /** Whose models the menu lists. */
-  private modelMenuProvider: "claude" | "gemini" = "claude";
-  private providerTabs = new Map<"claude" | "gemini", HTMLButtonElement>();
+  private modelRowsEl!: HTMLElement;
+  private moreModelsBtn!: HTMLButtonElement;
+  private moreModelsEl!: HTMLElement;
+  private olderModelRowsEl!: HTMLElement;
+  /** What the model list shows now, so that it is only redrawn when that changes. */
+  private modelListSignature = "";
   private contextSelect!: HTMLSelectElement;
   private customModelQuickInput!: HTMLInputElement;
   private syncModelsBtnTop!: HTMLButtonElement;
@@ -707,6 +732,7 @@ class ClaudeTeamworkUI {
 
     this.modelTriggerBtn = el("button", "cc-model-trigger") as HTMLButtonElement;
     this.modelTriggerBtn.type = "button";
+    this.modelTriggerIcon = el("span", "cc-ai-icon");
     this.modelTriggerLabel = el("span", "cc-model-trigger-label", "Model");
     const caret = el("span", "", "▾");
     this.modelTriggerEffort = el("span", "cc-model-trigger-effort");
@@ -716,6 +742,7 @@ class ClaudeTeamworkUI {
     this.modelTriggerWarning.appendChild(createGaugeIcon(14));
     this.modelTriggerWarning.hidden = true;
     this.modelTriggerBtn.append(
+      this.modelTriggerIcon,
       this.modelTriggerLabel,
       this.modelTriggerEffort,
       this.modelTriggerWarning,
@@ -732,60 +759,23 @@ class ClaudeTeamworkUI {
     // Rich Model Popover
     this.modelPopover = el("div", "cc-model-popover is-hidden");
     const popHead = el("div", "cc-model-popover-head");
-    const providers = el("div", "cc-provider-tabs");
-    for (const [provider, label] of [["claude", "Claude"], ["gemini", "Gemini"]] as const) {
-      const tab = el("button", "cc-provider-tab", label) as HTMLButtonElement;
-      tab.type = "button";
-      tab.addEventListener("click", (ev) => {
-        ev.stopPropagation();
-        // The options take the place of the list
-        (this.teamOptionsEl as HTMLDetailsElement).open = false;
-        this.showModelsOf(provider);
-      });
-      this.providerTabs.set(provider, tab);
-      providers.appendChild(tab);
-    }
-    popHead.appendChild(providers);
-    this.syncModelsBtnPop = el(
-      "button",
-      "cc-btn-xs",
-      "↻ Sync New Models"
-    ) as HTMLButtonElement;
+    this.syncModelsBtnPop = el("button", "cc-btn-xs", "↻") as HTMLButtonElement;
     this.syncModelsBtnPop.type = "button";
-    this.syncModelsBtnPop.addEventListener("click", (ev) => {
-      ev.stopPropagation();
-      if (this.modelMenuProvider === "gemini") void this.loadGemini(true).catch(() => {});
-      else void this.refreshModels();
+    this.syncModelsBtnPop.title = "Refresh the Claude and Gemini models";
+    this.syncModelsBtnPop.setAttribute("aria-label", this.syncModelsBtnPop.title);
+    this.syncModelsBtnPop.addEventListener("click", () => {
+      void this.refreshModels();
+      void this.loadGemini(true).catch(() => {});
     });
-    popHead.appendChild(this.syncModelsBtnPop);
-
-    this.modelListEl = el("div", "cc-model-list");
-
-    const customBar = el("div", "cc-model-custom-bar");
-    this.customModelQuickInput = el("input", "cc-input-sm") as HTMLInputElement;
-    this.customModelQuickInput.type = "text";
-    this.customModelQuickInput.placeholder =
-      "+ Add Custom Model ID (e.g. claude-sonnet-5-0)";
-    this.customModelQuickInput.addEventListener("keydown", (ev) => {
-      if (ev.key === "Enter") {
-        ev.preventDefault();
-        void this.addCustomModelFromQuickInput();
-      }
-    });
-    const customAddBtn = el("button", "cc-btn-xs", "+ Add") as HTMLButtonElement;
-    customAddBtn.type = "button";
-    customAddBtn.addEventListener("click", () => {
-      void this.addCustomModelFromQuickInput();
-    });
-    customBar.append(this.customModelQuickInput, customAddBtn);
+    popHead.append(el("span", "", "Model"), this.syncModelsBtnPop);
+    this.buildModelList();
 
     // Scrolls as a whole on a short panel, so View Usage below it is never cut
     const popBody = el("div", "cc-model-popover-body");
     popBody.append(
       this.modelListEl,
       this.buildSpendingControls(),
-      this.buildTeamOptions(),
-      customBar
+      this.buildTeamOptions()
     );
     const usageBtn = el("button", "cc-usage-row") as HTMLButtonElement;
     usageBtn.type = "button";
@@ -1191,7 +1181,8 @@ class ClaudeTeamworkUI {
   private renderGeminiModels(): void {
     this.renderGeminiSelect();
     this.populateRoleModelSelects();
-    if (this.modelPopoverOpen && this.modelMenuProvider === "gemini") this.renderModelPopoverList();
+    this.renderSpendingControls();
+    this.renderModelPopoverList();
   }
 
   /** Why Gemini cannot be used now; empty when it can, or when nobody asked yet. */
@@ -1320,9 +1311,13 @@ class ClaudeTeamworkUI {
     this.modelPopover.classList.toggle("is-hidden", !open);
     this.modelTriggerBtn.setAttribute("aria-expanded", String(open));
     if (open) {
-      const { defaultModel, economy } = this.state.config;
-      this.showModelsOf(!economy && isGeminiModel(defaultModel) ? "gemini" : "claude");
+      this.setMoreModelsOpen(false);
+      this.renderModelPopoverList();
       this.placeModelPopover();
+      // Starts the Antigravity CLI, so only now. A failed load is tried again on each opening.
+      if (!this.geminiStatus || this.geminiStatus.error) {
+        void this.loadGemini(false).catch(() => {});
+      }
     }
   }
 
@@ -1510,7 +1505,6 @@ class ClaudeTeamworkUI {
     // In a team, Gemini can only do the workers' part, so an older choice for them must not win
     if (this.activeTab === "teamwork" && isGeminiModel(modelId)) patch.workerModel = "";
     Object.assign(this.state.config, patch);
-    this.setModelPopoverOpen(false);
     this.renderAllStaticControls();
     await this.saveConfigPatch(patch);
   }
@@ -1519,22 +1513,12 @@ class ClaudeTeamworkUI {
   private buildSpendingControls(): HTMLElement {
     const box = el("div", "cc-spending");
 
-    const row = el("label", "cc-effort-row");
-    this.effortLabelEl = el("span", "cc-effort-label");
-    this.effortSlider = document.createElement("input");
-    this.effortSlider.type = "range";
-    this.effortSlider.className = "cc-effort-slider";
-    this.effortSlider.min = "0";
-    this.effortSlider.max = String(EFFORTS.length - 1);
-    this.effortSlider.step = "1";
-    this.effortSlider.addEventListener("input", () => {
-      this.state.config.effort = EFFORTS[Number(this.effortSlider.value)].id;
-      this.renderSpendingControls();
+    this.effortSlider = this.createEffortSlider((index) => {
+      const variants = this.selectedGeminiGroup()?.variants;
+      return variants ? { defaultModel: variants[index].id } : { effort: EFFORTS[index].id };
     });
-    this.effortSlider.addEventListener("change", () => {
-      void this.saveConfigPatch({ effort: this.state.config.effort });
-    });
-    row.append(this.effortLabelEl, this.effortSlider);
+    this.claudeEffortSlider = this.createEffortSlider((index) => ({ effort: EFFORTS[index].id }));
+    this.geminiHintEl = el("p", "cc-team-options-hint");
 
     const contextRow = el("label", "cc-effort-row");
     contextRow.title =
@@ -1547,8 +1531,105 @@ class ClaudeTeamworkUI {
     });
     contextRow.append(el("span", "", "Context window"), this.contextSelect);
 
-    box.append(row, contextRow, this.buildEconomyToggle());
+    box.append(
+      this.effortSlider.row,
+      this.claudeEffortSlider.row,
+      this.geminiHintEl,
+      contextRow,
+      this.buildEconomyToggle()
+    );
     return box;
+  }
+
+  /** `patchFor` gives the setting of a level. It is shown while dragging and saved at the end. */
+  private createEffortSlider(patchFor: (index: number) => SaveConfigPayload): EffortSlider {
+    const row = el("label", "cc-effort-row");
+    const label = el("span", "cc-effort-label");
+    const input = document.createElement("input");
+    input.type = "range";
+    input.className = "cc-effort-slider";
+    input.min = "0";
+    input.step = "1";
+    input.addEventListener("input", () => {
+      Object.assign(this.state.config, patchFor(Number(input.value)));
+      this.renderSpendingControls();
+      this.renderModelPopoverList();
+    });
+    input.addEventListener("change", () => {
+      void this.saveConfigPatch(patchFor(Number(input.value)));
+    });
+    const dots = el("span", "cc-effort-dots");
+    dots.setAttribute("aria-hidden", "true");
+    const track = el("span", "cc-effort-track");
+    track.append(dots, input);
+    row.append(label, track);
+    return { row, label, input, dots };
+  }
+
+  private setEffortSlider(
+    { label, input, dots }: EffortSlider,
+    view: { label: string; levels: string[]; index: number; title: string; disabled?: boolean }
+  ): void {
+    const last = view.levels.length - 1;
+    label.textContent = view.label;
+    // Before the value, which the browser keeps within the limits
+    input.max = String(last);
+    input.value = String(view.index);
+    input.disabled = Boolean(view.disabled);
+    input.title = view.title;
+    input.setAttribute("aria-valuetext", view.levels[view.index]);
+    if (dots.childElementCount === view.levels.length) return;
+    dots.replaceChildren(
+      ...view.levels.map((_, i) => {
+        const dot = el("span");
+        dot.style.left = `${last > 0 ? (i / last) * 100 : 0}%`;
+        return dot;
+      })
+    );
+  }
+
+  /** The group of the selected Gemini model, when Gemini is in use and its list has the model. */
+  private selectedGeminiGroup(): GeminiModelGroup | undefined {
+    const { economy, defaultModel } = this.state.config;
+    if (economy || !isGeminiModel(defaultModel)) return undefined;
+    return groupGeminiModels(this.geminiStatus?.models ?? []).find((group) =>
+      group.variants.some((v) => v.id === defaultModel)
+    );
+  }
+
+  /** The levels are those of the selected Gemini model, which has the effort in its ID. */
+  private renderGeminiEffort(): void {
+    const { defaultModel } = this.state.config;
+    const variants = this.selectedGeminiGroup()?.variants ?? [];
+    const effort = splitGeminiName(defaultModel).effort;
+    if (variants.length > 1) {
+      const index = variants.findIndex((v) => v.id === defaultModel);
+      const levels = variants.map((v) => v.name || "Default");
+      this.setEffortSlider(this.effortSlider, {
+        label: `Effort (${levels[index]})`,
+        levels,
+        index,
+        title: "Higher effort thinks more and uses more of the Gemini quota",
+      });
+      return;
+    }
+    const problem = this.geminiProblem();
+    let label = effort ? `Effort (${effort})` : "Effort (set by the model)";
+    let title = problem || "Loading the Gemini models…";
+    if (variants.length === 1) {
+      label = effort ? `Effort (${effort} only)` : label;
+      title = "This model has only one effort level";
+    } else if (this.geminiStatus && !problem) {
+      label = "Effort (model not in the list)";
+      title = "Gemini no longer lists this model. Choose another one to set the effort.";
+    }
+    this.setEffortSlider(this.effortSlider, {
+      label,
+      levels: [effort || "Set by the model"],
+      index: 0,
+      title,
+      disabled: true,
+    });
   }
 
   private buildEconomyToggle(): HTMLElement {
@@ -1572,17 +1653,28 @@ class ClaudeTeamworkUI {
     const { economy, effort } = this.state.config;
     const index = Math.max(0, EFFORTS.findIndex((e) => e.id === effort));
     const name = economy && index === 0 ? "Automatic" : EFFORTS[index].label;
-    this.effortLabelEl.textContent = `Effort (${name})`;
-    this.effortSlider.value = String(index);
-    this.effortSlider.setAttribute("aria-valuetext", name);
-    this.effortSlider.title = "Higher effort thinks more and spends more tokens";
-    this.contextSelect.value = this.state.config.contextWindow;
-    // In a team they still count for the Claude agents
     const gemini = !economy && isGeminiModel(this.state.config.defaultModel);
-    const geminiChat = gemini && this.activeTab !== "teamwork";
-    this.effortSlider.disabled = geminiChat;
-    this.contextSelect.disabled = geminiChat;
-    if (geminiChat) this.effortLabelEl.textContent = "Effort (part of the Gemini model)";
+    const team = this.activeTab === "teamwork";
+    const claudeEffort = {
+      levels: EFFORTS.map((e, i) => (i === index ? name : e.label)),
+      index,
+      title: "Higher effort thinks more and spends more tokens",
+    };
+    if (gemini) this.renderGeminiEffort();
+    else this.setEffortSlider(this.effortSlider, { label: `Effort (${name})`, ...claudeEffort });
+    // In a team, Gemini only does the workers' part
+    this.claudeEffortSlider.row.hidden = !gemini || !team;
+    this.setEffortSlider(this.claudeEffortSlider, {
+      label: `Lead and verifier effort (${name})`,
+      ...claudeEffort,
+    });
+    this.geminiHintEl.hidden = !gemini;
+    this.geminiHintEl.textContent = team
+      ? "Gemini does the work of every worker. The lead and the verifier stay on Claude."
+      : "Uses your Google account and its Gemini quota, not your Claude plan.";
+    this.contextSelect.value = this.state.config.contextWindow;
+    // In a team it still counts for the Claude agents
+    this.contextSelect.disabled = gemini && !team;
     this.economyCheckbox.checked = economy;
     const economyText =
       this.activeTab === "teamwork"
@@ -1595,16 +1687,25 @@ class ClaudeTeamworkUI {
       select.title = economy ? "Chosen by economy mode" : "";
     }
 
-    const model = this.modelLabel(this.state.config.defaultModel) || "Model";
-    const effortSuffix = index > 0 && !geminiChat ? ` · ${EFFORTS[index].label}` : "";
+    const claudeSuffix = index > 0 ? ` · ${EFFORTS[index].label}` : "";
+    const split = splitGeminiName(this.state.config.defaultModel);
+    const model = gemini
+      ? split.name
+      : this.modelLabel(this.state.config.defaultModel) || "Model";
+    const effortSuffix = !gemini ? claudeSuffix : split.effort ? ` · ${split.effort}` : "";
+    const provider = gemini ? "gemini" : "claude";
+    if (this.modelTriggerIcon.dataset.provider !== provider) {
+      this.modelTriggerIcon.dataset.provider = provider;
+      this.modelTriggerIcon.replaceChildren(createAiIcon(provider, 13));
+    }
     this.modelTriggerLabel.textContent = economy ? "Economy" : model;
     this.modelTriggerEffort.textContent = effortSuffix;
     const plan = describePlan(this.state.planLimits);
     this.modelTriggerWarning.hidden = !plan.low;
     const title = economy
       ? `${economyText}${effortSuffix}`
-      : gemini && this.activeTab === "teamwork"
-        ? `Workers: ${model}. The lead and the verifier use Claude${effortSuffix}`
+      : gemini && team
+        ? `Workers: ${model}${effortSuffix}. The lead and the verifier use Claude${claudeSuffix}`
         : `Model: ${model}${effortSuffix}`;
     this.modelTriggerBtn.title = plan.low ? `${title}\n\n${plan.tooltip}` : title;
   }
@@ -1630,9 +1731,9 @@ class ClaudeTeamworkUI {
     await this.saveConfigPatch({
       customModelId: customId,
       defaultModel: customId,
+      economy: false,
     });
     this.showToast(`Added custom model: ${customId}`);
-    this.renderModelPopoverList();
   }
 
   private async saveConfigPatch(patch: SaveConfigPayload): Promise<void> {
@@ -1673,7 +1774,6 @@ class ClaudeTeamworkUI {
     this.syncModelsBtnTop.disabled = true;
     this.syncModelsBtnPop.disabled = true;
     this.syncModelsBtnTop.textContent = "↻ Syncing…";
-    this.syncModelsBtnPop.textContent = "↻ Syncing…";
 
     try {
       const res = await bridge.callTool<{
@@ -1709,9 +1809,6 @@ class ClaudeTeamworkUI {
           : `Synced ${versions.length} Claude models`
       );
       this.renderAllStaticControls();
-      if (this.modelPopoverOpen) {
-        this.renderModelPopoverList();
-      }
       if (this.activeTab === "settings") {
         this.renderSettingsView();
       }
@@ -1724,7 +1821,6 @@ class ClaudeTeamworkUI {
       this.syncModelsBtnTop.disabled = false;
       this.syncModelsBtnPop.disabled = false;
       this.syncModelsBtnTop.textContent = "↻ Sync New Models";
-      this.syncModelsBtnPop.textContent = "↻ Sync New Models";
     }
   }
 
@@ -1766,6 +1862,7 @@ class ClaudeTeamworkUI {
 
     // Active Model Trigger
     this.renderSpendingControls();
+    this.renderModelPopoverList();
     this.quotaView.renderPlan();
 
     this.renderPermissionPills();
@@ -1804,88 +1901,200 @@ class ClaudeTeamworkUI {
     }
   }
 
-  private showModelsOf(provider: "claude" | "gemini"): void {
-    this.modelMenuProvider = provider;
-    for (const [key, tab] of this.providerTabs) {
-      tab.classList.toggle("is-active", key === provider);
-      tab.setAttribute("aria-pressed", String(key === provider));
-    }
-    this.renderModelPopoverList();
-    // Starts the Antigravity CLI, so only when its models are really needed
-    if (provider === "gemini" && !this.geminiStatus) void this.loadGemini(false).catch(() => {});
+  private buildModelList(): void {
+    this.modelRowsEl = el("div");
+    this.olderModelRowsEl = el("div");
+
+    const customBar = el("div", "cc-model-custom-bar");
+    this.customModelQuickInput = el("input", "cc-input-sm") as HTMLInputElement;
+    this.customModelQuickInput.type = "text";
+    this.customModelQuickInput.placeholder = "Custom model ID (e.g. claude-sonnet-5-0)";
+    this.customModelQuickInput.setAttribute("aria-label", "Custom model ID");
+    this.customModelQuickInput.addEventListener("keydown", (ev) => {
+      if (ev.key === "Enter") {
+        ev.preventDefault();
+        void this.addCustomModelFromQuickInput();
+      }
+    });
+    const customAddBtn = el("button", "cc-btn-xs", "+ Add") as HTMLButtonElement;
+    customAddBtn.type = "button";
+    customAddBtn.addEventListener("click", () => {
+      void this.addCustomModelFromQuickInput();
+    });
+    customBar.append(this.customModelQuickInput, customAddBtn);
+
+    this.moreModelsEl = el("div");
+    this.moreModelsEl.append(this.olderModelRowsEl, customBar);
+    const arrow = el("span", "cc-model-more-arrow", "›");
+    arrow.setAttribute("aria-hidden", "true");
+    this.moreModelsBtn = el("button", "cc-model-option cc-model-more") as HTMLButtonElement;
+    this.moreModelsBtn.type = "button";
+    this.moreModelsBtn.append(el("span", "", "More models"), arrow);
+    this.moreModelsBtn.addEventListener("click", () =>
+      this.setMoreModelsOpen(this.moreModelsEl.hidden)
+    );
+    this.setMoreModelsOpen(false);
+
+    this.modelListEl = el("div", "cc-model-list");
+    this.modelListEl.append(this.modelRowsEl, this.moreModelsBtn, this.moreModelsEl);
   }
 
-  private renderGeminiModelList(): void {
-    const note = (text: string, className = "") =>
-      this.modelListEl.appendChild(el("p", `cc-team-options-hint cc-model-list-note ${className}`, text));
-    note(
-      this.activeTab === "teamwork"
-        ? "Gemini does the work of every worker. The lead and the verifier stay on Claude."
-        : "Uses your Google account and its Gemini quota, not your Claude plan."
-    );
-    const { defaultModel, economy } = this.state.config;
-    for (const group of groupGeminiModels(this.geminiStatus?.models ?? [])) {
-      const row = el("div", "cc-gemini-row");
-      const variants = el("div", "cc-gemini-variants");
-      for (const { id, name } of group.variants) {
-        const btn = el("button", "cc-gemini-variant", name) as HTMLButtonElement;
-        btn.type = "button";
-        btn.title = id;
-        btn.setAttribute("aria-label", `${group.name} ${name}`);
-        btn.classList.toggle("is-selected", id === defaultModel && !economy);
-        btn.addEventListener("click", () => void this.selectDefaultModel(id));
-        variants.appendChild(btn);
-      }
-      row.append(el("span", "cc-model-option-name", group.name), variants);
-      this.modelListEl.appendChild(row);
-    }
-    const problem = this.geminiProblem();
-    if (problem) note(problem, "cc-gemini-error");
-    else if (!this.geminiStatus) note("Loading the Gemini models…");
-    if (this.canSignInGemini()) this.modelListEl.appendChild(this.createSignInButton("gemini"));
+  private setMoreModelsOpen(open: boolean): void {
+    this.moreModelsEl.hidden = !open;
+    this.moreModelsBtn.setAttribute("aria-expanded", String(open));
   }
 
   private renderModelPopoverList(): void {
-    this.modelListEl.textContent = "";
-    if (this.modelMenuProvider === "gemini") return this.renderGeminiModelList();
+    if (!this.modelPopoverOpen) return;
+    const { defaultModel, economy, effort } = this.state.config;
     const versions = this.modelVersions();
+    const problem = this.geminiProblem();
+    const canSignIn = this.canSignInGemini();
+    const signature = JSON.stringify([
+      versions,
+      this.geminiStatus?.models,
+      Boolean(this.geminiStatus),
+      problem,
+      canSignIn,
+      defaultModel,
+      economy,
+      effort,
+    ]);
+    if (signature === this.modelListSignature) return;
+    this.modelListSignature = signature;
+
+    const selected = economy ? "" : defaultModel;
+    const families = new Set<string>();
+    const rows: HTMLElement[] = [];
+    const olderRows: HTMLElement[] = [];
+    const claudeEffort = EFFORTS.findIndex((e) => e.id === effort);
+    const addClaude = (model: ClaudeModelInfo) => {
+      const family = model.source === "custom" ? "" : claudeFamily(model.id);
+      // Sorted newest first
+      const newest = family !== "" && !families.has(family);
+      if (newest) families.add(family);
+      const isSelected = model.id === selected;
+      const row = this.createModelOptionEl({
+        key: model.id,
+        provider: isGeminiModel(model.id) ? "gemini" : "claude",
+        name: model.label,
+        effort: claudeEffort > 0 ? EFFORTS[claudeEffort].label : "",
+        title: `${model.id} · ${formatSourceLabel(model.source)}`,
+        isNew: model.isNew,
+        selected: isSelected,
+        modelId: model.id,
+      });
+      (newest || isSelected ? rows : olderRows).push(row);
+    };
+    versions.filter((m) => !isGeminiModel(m.id)).forEach(addClaude);
     if (versions.length === 0) {
-      const empty = el(
-        "div",
-        "cc-model-option-id",
-        "Click ↻ Sync New Models to query live Claude catalog."
+      rows.push(el("p", "cc-team-options-hint cc-model-list-note", "Click ↻ to load the Claude models."));
+    }
+    if (
+      selected &&
+      !isGeminiModel(selected) &&
+      !EVERGREEN_ALIAS_IDS.has(selected) &&
+      !versions.some((m) => m.id === selected)
+    ) {
+      addClaude({ id: selected, label: selected, source: "custom" });
+    }
+
+    const groups = groupGeminiModels(this.geminiStatus?.models ?? []);
+    const level = isGeminiModel(selected) ? geminiLevel(selected) : effort;
+    for (const { name, variants } of groups) {
+      const current = variants.find((v) => v.id === selected);
+      const target =
+        current ??
+        variants.find((v) => v.level === level) ??
+        variants.find((v) => v.level === "medium") ??
+        variants[0];
+      rows.push(
+        this.createModelOptionEl({
+          key: `group:${name}`,
+          provider: "gemini",
+          name,
+          effort: target.name,
+          title: target.id,
+          selected: Boolean(current),
+          modelId: target.id,
+        })
       );
-      empty.style.padding = "6px 8px";
-      this.modelListEl.appendChild(empty);
     }
-    for (const m of versions) {
-      this.modelListEl.appendChild(this.createModelOptionEl(m));
+    // Still loading, or no longer in the list
+    if (
+      isGeminiModel(selected) &&
+      !groups.some((group) => group.variants.some((v) => v.id === selected))
+    ) {
+      rows.push(
+        this.createModelOptionEl({
+          key: selected,
+          provider: "gemini",
+          ...splitGeminiName(selected),
+          title: selected,
+          selected: true,
+          modelId: selected,
+        })
+      );
     }
+    if (problem) {
+      rows.push(el("p", "cc-team-options-hint cc-model-list-note", problem));
+    } else if (!this.geminiStatus) {
+      rows.push(el("p", "cc-team-options-hint cc-model-list-note", "Loading the Gemini models…"));
+    }
+    if (canSignIn) rows.push(this.createSignInButton("gemini"));
+
+    // The redraw must not move what the user is looking at, nor take the keyboard focus away
+    const scrollers = [this.modelListEl, this.modelListEl.parentElement!];
+    const scrolled = scrollers.map((scroller) => scroller.scrollTop);
+    const active = document.activeElement;
+    const focusKey =
+      active instanceof HTMLElement && this.modelListEl.contains(active)
+        ? active.dataset.key
+        : undefined;
+    this.modelRowsEl.replaceChildren(...rows);
+    this.olderModelRowsEl.replaceChildren(...olderRows);
+    if (focusKey) {
+      const options = [...rows, ...olderRows];
+      const next =
+        options.find((row) => row.dataset.key === focusKey) ??
+        options.find((row) => row.classList.contains("is-selected"));
+      next?.focus({ preventScroll: true });
+    }
+    scrollers.forEach((scroller, i) => {
+      scroller.scrollTop = scrolled[i];
+    });
   }
 
-  private createModelOptionEl(model: ClaudeModelInfo): HTMLButtonElement {
+  private createModelOptionEl(option: {
+    /** Finds the same row again after a redraw. */
+    key: string;
+    provider: "claude" | "gemini";
+    name: string;
+    effort: string;
+    title: string;
+    isNew?: boolean;
+    selected: boolean;
+    modelId: string;
+  }): HTMLButtonElement {
     const btn = el("button", "cc-model-option") as HTMLButtonElement;
     btn.type = "button";
-    if (model.id === this.state.config.defaultModel && !this.state.config.economy) {
-      btn.classList.add("is-selected");
+    btn.dataset.key = option.key;
+    btn.title = option.title;
+    btn.classList.toggle("is-selected", option.selected);
+    btn.setAttribute("aria-pressed", String(option.selected));
+    const icon = el("span", "cc-ai-icon");
+    icon.appendChild(createAiIcon(option.provider, 15));
+    btn.append(icon, el("span", "cc-model-option-name", option.name));
+    if (option.selected && option.effort) {
+      btn.appendChild(el("span", "cc-model-option-effort", option.effort));
     }
-
-    const topRow = el("div", "cc-model-option-row");
-    const nameSpan = el("span", "cc-model-option-name", model.label);
-    const badges = el("span", "cc-model-badges");
-
-    if (model.isNew) {
-      badges.appendChild(el("span", "cc-badge new", "NEW"));
+    if (option.isNew) btn.appendChild(el("span", "cc-badge new", "NEW"));
+    if (option.selected) {
+      const check = el("span", "cc-model-option-check", "✓");
+      check.setAttribute("aria-hidden", "true");
+      btn.appendChild(check);
     }
-    badges.appendChild(createSourceBadge(model.source));
-    topRow.append(nameSpan, badges);
-
-    const subRow = el("div", "cc-model-option-id", model.id);
-    btn.append(topRow, subRow);
-
-    btn.addEventListener("click", () => {
-      void this.selectDefaultModel(model.id);
-    });
+    btn.addEventListener("click", () => void this.selectDefaultModel(option.modelId));
     return btn;
   }
 
@@ -3709,31 +3918,6 @@ function createCopyCommandRow(command: string): HTMLElement {
   return row;
 }
 
-function createClaudeSparkSvg(size: number): SVGSVGElement {
-  const ns = "http://www.w3.org/2000/svg";
-  const svg = document.createElementNS(ns, "svg");
-  svg.setAttribute("width", String(size));
-  svg.setAttribute("height", String(size));
-  svg.setAttribute("viewBox", "0 0 24 24");
-  svg.setAttribute("fill", "none");
-  svg.setAttribute("stroke", "currentColor");
-  svg.setAttribute("stroke-width", "2.1");
-  svg.setAttribute("stroke-linecap", "round");
-
-  const paths = [
-    "M12 2v20",
-    "M2 12h20",
-    "M4.9 4.9l14.2 14.2",
-    "M19.1 4.9L4.9 19.1",
-  ];
-  for (const d of paths) {
-    const p = document.createElementNS(ns, "path");
-    p.setAttribute("d", d);
-    svg.appendChild(p);
-  }
-  return svg;
-}
-
 function createModeIcon(paths: string[]): SVGSVGElement {
   const ns = "http://www.w3.org/2000/svg";
   const svg = document.createElementNS(ns, "svg");
@@ -3802,16 +3986,6 @@ function buildMessageAttachments(attachments: ChatItemAttachment[]): HTMLElement
     }
   }
   return wrap;
-}
-
-function createSourceBadge(source: string): HTMLElement {
-  const s = (source || "").toLowerCase();
-  let cls = "cc-badge";
-  if (s === "api") cls += " source-api";
-  else if (s === "cli") cls += " source-cli";
-  else if (s === "catalog" || s === "live") cls += " source-catalog";
-  else if (s === "custom") cls += " source-custom";
-  return el("span", cls, formatSourceLabel(source));
 }
 
 function formatSourceLabel(source: string): string {

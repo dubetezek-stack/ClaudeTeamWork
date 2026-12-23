@@ -446,6 +446,7 @@ html[data-host="vscode"] .cc-brand {
 }
 
 .cc-model-trigger-label {
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -482,64 +483,9 @@ html[data-host="vscode"] .cc-brand {
   font-weight: 600;
 }
 
-.cc-provider-tabs {
-  display: flex;
-  gap: 2px;
-}
-
-.cc-provider-tab {
-  padding: 2px 9px;
-  border: 1px solid transparent;
-  border-radius: var(--cc-radius-xs);
-  background: transparent;
-  color: var(--cc-text-secondary);
-  font-size: 11.5px;
-  font-weight: 600;
-}
-
-.cc-provider-tab.is-active {
-  border-color: var(--cc-accent-border);
-  background: var(--cc-accent-soft);
-  color: var(--cc-text-primary);
-}
-
 .cc-model-list-note {
-  margin: 2px 8px 6px;
-}
-
-.cc-gemini-row {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  justify-content: space-between;
-  gap: 4px 8px;
-  padding: 5px 8px;
-}
-
-.cc-gemini-variants {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px;
-}
-
-.cc-gemini-variant {
-  padding: 2px 7px;
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-xs);
-  background: transparent;
-  color: var(--cc-text-secondary);
-  font-size: 11px;
-}
-
-.cc-gemini-variant:hover {
-  background: var(--cc-bg-tertiary);
-  color: var(--cc-text-primary);
-}
-
-.cc-gemini-variant.is-selected {
-  border-color: var(--cc-accent-border);
-  background: var(--cc-accent-soft);
-  color: var(--cc-text-primary);
+  margin: 4px 8px 6px;
+  overflow-wrap: anywhere;
 }
 
 .cc-model-popover-head,
@@ -560,11 +506,11 @@ html[data-host="vscode"] .cc-brand {
   overflow-y: auto;
   padding: 5px;
   flex: 1 1 auto;
-  min-height: 84px;
+  min-height: 120px;
 }
 
 .cc-model-list .cc-sign-in-btn {
-  margin: 6px 0 4px;
+  margin: 0 8px 6px;
 }
 
 .cc-usage-row {
@@ -604,12 +550,19 @@ html[data-host="vscode"] .cc-brand {
   border-radius: var(--cc-radius-sm);
   padding: 6px 8px;
   display: flex;
-  flex-direction: column;
-  gap: 2px;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--cc-text-primary);
 }
 
 .cc-model-option:hover {
   background: var(--cc-bg-tertiary);
+}
+
+.cc-model-option:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: -2px;
 }
 
 .cc-model-option.is-selected {
@@ -617,30 +570,49 @@ html[data-host="vscode"] .cc-brand {
   border-color: var(--cc-accent-border);
 }
 
-.cc-model-option-row {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 6px;
+.cc-ai-icon {
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.cc-model-trigger .cc-ai-icon svg {
+  width: 13px;
+  height: 13px;
 }
 
 .cc-model-option-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-weight: 600;
-  font-size: 12px;
-  color: var(--cc-text-primary);
 }
 
-.cc-model-option-id {
-  font-family: var(--cc-font-mono);
-  font-size: 10.5px;
+.cc-model-option-effort {
+  flex-shrink: 0;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-model-option .cc-badge {
+  flex-shrink: 0;
+}
+
+.cc-model-option-check {
+  margin-left: auto;
+  color: var(--cc-accent);
+}
+
+.cc-model-more {
   color: var(--cc-text-secondary);
 }
 
-.cc-model-badges {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  flex-shrink: 0;
+.cc-model-more-arrow {
+  margin-left: auto;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-model-more[aria-expanded="true"] .cc-model-more-arrow {
+  transform: rotate(90deg);
 }
 
 .cc-badge {
@@ -669,32 +641,12 @@ html[data-host="vscode"] .cc-brand {
   color: var(--cc-success);
 }
 
-.cc-badge.source-cli {
-  background: var(--cc-info-soft);
-  border-color: var(--cc-info-border);
-  color: var(--cc-info);
-}
-
-.cc-badge.source-catalog {
-  background: var(--cc-purple-soft);
-  border-color: rgba(163, 113, 247, 0.35);
-  color: var(--cc-purple);
-}
-
-.cc-badge.source-custom {
-  background: var(--cc-warning-soft);
-  border-color: var(--cc-warning-border);
-  color: var(--cc-warning);
-}
-
 .cc-model-custom-bar {
   display: flex;
   flex-shrink: 0;
   align-items: center;
   gap: 5px;
-  padding: 7px 8px;
-  border-top: 1px solid var(--cc-border-primary);
-  background: var(--cc-bg-tertiary);
+  padding: 5px 8px;
 }
 
 .cc-input-sm {
@@ -1594,7 +1546,7 @@ button.cc-tool-main:focus-visible::after {
 /* Leaves room for the status and the send button on the same line */
 @media (max-width: 479px) {
   .cc-composer-dock .cc-model-trigger {
-    max-width: 120px;
+    max-width: 168px;
   }
 }
 
@@ -2603,9 +2555,96 @@ button.cc-tool-main:focus-visible::after {
   color: var(--cc-text-primary);
 }
 
-.cc-effort-slider {
+.cc-effort-row[hidden] {
+  display: none;
+}
+
+.cc-spending .cc-team-options-hint {
+  margin: 0;
+}
+
+.cc-effort-track {
+  --cc-thumb: 18px;
+  position: relative;
+  flex-shrink: 0;
   width: 130px;
-  accent-color: var(--cc-accent);
+  height: var(--cc-thumb);
+  border-radius: 99px;
+  background: var(--cc-bg-tertiary);
+  box-shadow: inset 0 0 0 1px var(--cc-border-primary);
+}
+
+/* As wide as the way of the thumb's centre, so that 0% and 100% are its two ends */
+.cc-effort-dots {
+  position: absolute;
+  inset: 0 calc(var(--cc-thumb) / 2);
+  pointer-events: none;
+}
+
+.cc-effort-dots > span {
+  position: absolute;
+  top: 50%;
+  width: 4px;
+  height: 4px;
+  border-radius: 50%;
+  background: var(--cc-text-tertiary);
+  transform: translate(-50%, -50%);
+}
+
+/* Over the dots, so that the thumb hides the one it is on */
+.cc-effort-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  border-radius: 99px;
+  background: transparent;
+  cursor: pointer;
+}
+
+.cc-effort-slider::-webkit-slider-runnable-track {
+  height: var(--cc-thumb);
+  background: transparent;
+}
+
+.cc-effort-slider::-moz-range-track {
+  height: var(--cc-thumb);
+  background: transparent;
+}
+
+.cc-effort-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: var(--cc-thumb);
+  height: var(--cc-thumb);
+  border: 2px solid var(--cc-accent);
+  border-radius: 50%;
+  background: #ffffff;
+}
+
+.cc-effort-slider::-moz-range-thumb {
+  box-sizing: border-box;
+  width: var(--cc-thumb);
+  height: var(--cc-thumb);
+  border: 2px solid var(--cc-accent);
+  border-radius: 50%;
+  background: #ffffff;
+}
+
+.cc-effort-slider:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+}
+
+.cc-effort-slider:disabled {
+  cursor: default;
+}
+
+.cc-effort-track:has(:disabled) {
+  opacity: 0.45;
 }
 
 .cc-usage-text {

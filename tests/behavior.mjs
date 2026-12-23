@@ -99,7 +99,7 @@ process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN = mockAgy;
 async function load(entry, copy = "") {
   const outfile = path.join(tmp, `${path.basename(entry, ".ts")}${copy}.mjs`);
   await esbuild.build({
-    entryPoints: [path.join(root, "src", "server", entry)],
+    entryPoints: [path.resolve(root, "src", "server", entry)],
     bundle: true,
     platform: "node",
     format: "esm",
@@ -114,8 +114,37 @@ const { leanArgs } = await load("economy.ts");
 const gemini = await load("gemini.ts");
 const platform = await load("platform.ts");
 const { describeToolCall, summarizeToolCall } = await load("tool-label.ts");
-const { UsageMeter } = await load("usage.ts");
+const { UsageMeter, limitsSection, lowestGeminiLimit } = await load("usage.ts");
 const { ModelDiscoveryEngine, isModelNew, selectRelevantModels } = await load("models.ts");
+
+/** An engine with its own limits: how much of Claude is used and of Gemini is left, from 0 to 1. */
+async function engineWithLimits(copy, claudeUsed, geminiLeft) {
+  const entry = path.join(tmp, `team-${copy}.ts`);
+  const from = (file) => JSON.stringify(path.join(root, "src", "server", file));
+  fs.writeFileSync(
+    entry,
+    `export { TeamworkEngine } from ${from("teamwork-engine")};
+export { getGeminiInfo } from ${from("gemini")};
+export { UsageMeter } from ${from("usage")};`
+  );
+  const team = await load(entry);
+  new team.UsageMeter(false).observe({
+    type: "rate_limit_event",
+    rate_limit_info: { unifiedWindows: { five_hour: { utilization: claudeUsed } } },
+  });
+  const agy = path.join(tmp, `agy-${copy}.cjs`);
+  const usage = { command: { data: { groups: [
+    { name: "Gemini Models", buckets: [{ window: "5h", remaining_fraction: geminiLeft }] },
+  ] } } };
+  const answers = { models: AGY_MODELS, usage: JSON.stringify(usage) };
+  fs.writeFileSync(agy, `process.stdout.write(${JSON.stringify(answers)}[process.argv[2]] || "");`);
+  // The binary is chosen before the first await, and the answer is cached for the run
+  process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN = agy;
+  const info = team.getGeminiInfo();
+  process.env.CLAUDE_TEAMWORK_MOCK_AGY_BIN = mockAgy;
+  assert.equal((await info).quota.length, 1);
+  return team.TeamworkEngine;
+}
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const PLAN = JSON.stringify({
@@ -147,7 +176,7 @@ const MIXED = JSON.stringify({
   workers: JSON.parse(PLAN).workers.map((w, i) => ({ ...w, agent: i === 0 ? "gemini" : "claude" })),
 });
 
-function start(name, scenario, options = {}, parallelWorkers = 2, input = {}, files = {}) {
+function start(name, scenario, options = {}, parallelWorkers = 2, input = {}, files = {}, Engine = TeamworkEngine) {
   const ws = path.join(tmp, name.replace(/\W+/g, "-"));
   fs.mkdirSync(ws);
   for (const [file, text] of Object.entries(files)) fs.writeFileSync(path.join(ws, file), text);
@@ -155,7 +184,7 @@ function start(name, scenario, options = {}, parallelWorkers = 2, input = {}, fi
     path.join(ws, "scenario.json"),
     JSON.stringify({ lead: [{ text: PLAN }], ...scenario })
   );
-  const engine = new TeamworkEngine(path.join(ws, "data"));
+  const engine = new Engine(path.join(ws, "data"));
   const defaults = {
     workspacePath: ws, defaultModel: "default", leadModel: "", workerModel: "",
     verifierModel: "", parallelWorkers: 2, permissionMode: "edit", useNativeAgentTeams: false,
@@ -524,6 +553,103 @@ const tests = {
       third.initPlanLimits(dir);
       assert.equal(third.latestPlanLimits(), null);
     }
+  },
+  async "the limits of each AI are described, without those unknown or already reset"() {
+    const now = Date.parse("2026-01-10T12:00:00Z");
+    const at = (minutes) => new Date(now + minutes * 60_000).toISOString();
+    const lines = (claude, gemini = null) =>
+      limitsSection({ claude, gemini, allGemini: false, economy: false, now }).filter((l) => /^- (Claude|Gemini): /.test(l));
+    const left = (remainingPercent, minutes) =>
+      ({ label: "5-hour limit", remainingPercent, resetsAt: minutes && at(minutes) });
+
+    assert.deepEqual(
+      lines(
+        { fiveHour: { usedPercent: 38, resetsAt: at(130) }, sevenDay: { usedPercent: 82, resetsAt: at(3 * 1440) }, updatedAt: at(-5) },
+        [left(9, 40)]
+      ),
+      [
+        "- Claude: 5-hour limit 62% left (resets in 2h 10m), Weekly limit 18% left (resets in 3d)",
+        "- Gemini: 5-hour limit 9% left (resets in 40m)",
+      ]
+    );
+    assert.deepEqual(lines(null, []), ["- Claude: unknown", "- Gemini: unknown"]);
+    assert.deepEqual(lines({ fiveHour: { usedPercent: 99, resetsAt: at(-1) }, updatedAt: at(-300) }, [left(1, -1)]), [
+      "- Claude: unknown", "- Gemini: unknown",
+    ]);
+    assert.deepEqual(
+      lines({ fiveHour: { usedPercent: 130 }, sevenDay: { usedPercent: -5 }, updatedAt: at(-180) }),
+      ["- Claude: 5-hour limit 0% left, Weekly limit 100% left (measured 3h ago)"]
+    );
+    assert.equal(lowestGeminiLimit([left(1, -1)], now), null);
+    assert.equal(lowestGeminiLimit([left(40), left(4, 10), left(50)], now).left, 4);
+  },
+  async "rules about limits appear only under 30%, and only those that fit the team"() {
+    const rules = (claudeLeft, geminiLeft, { allGemini = false, economy = false } = {}) =>
+      limitsSection({
+        claude: claudeLeft === null ? null : { fiveHour: { usedPercent: 0 }, sevenDay: { usedPercent: 100 - claudeLeft } },
+        gemini: geminiLeft === null ? null : [{ label: "Weekly limit", remainingPercent: geminiLeft }],
+        allGemini,
+        economy,
+      }).filter((l) => !/^(- (Claude|Gemini): |Limits left now:|$)/.test(l)).join("\n");
+
+    for (const none of [rules(30, 30), rules(null, null), rules(null, 30), rules(30, null)]) assert.equal(none, "");
+
+    const geminiLow = rules(80, 29);
+    assert.match(geminiLow, /Gemini is low: give it only small/);
+    assert.doesNotMatch(geminiLow, /Claude is|Prefer Gemini|@verifier/);
+    assert.match(geminiLow, /user asked[^]*mention the low limit/);
+    assert.match(rules(80, 9), /Gemini is almost used up: give it no task/);
+
+    const claudeLow = rules(20, 80);
+    assert.match(claudeLow, /Claude is low[^]*Prefer Gemini[^]*@verifier/);
+    assert.match(rules(5, 20), /Claude is almost used up[^]*Gemini is low[^]*Prefer Gemini/);
+    assert.match(rules(5, 6), /Both are almost used up/);
+
+    const alone = rules(20, null);
+    assert.match(alone, /fewer workers/);
+    assert.doesNotMatch(alone, /Gemini|cheaper/);
+    assert.match(rules(20, null, { economy: true }), /cheaper models/);
+
+    const all = rules(80, 5, { allGemini: true });
+    assert.match(all, /as few and as small/);
+    assert.doesNotMatch(all, /other AI|@verifier/);
+    assert.match(rules(20, 80, { allGemini: true }), /@verifier/);
+  },
+  async "the lead gets the limits in every round, and Gemini only when it can work"() {
+    const Engine = await engineWithLimits("both", 0.75, 0.2);
+    for (const economy of [false, true]) {
+      const lead = [{ text: MIXED }, { text: '{"answer": "yes"}' }];
+      const r = start(`limits-both-${economy}`, { lead }, { geminiWorkerModel: GEMINI, economy }, 2, {}, {}, Engine);
+      assert.equal((await r.finish()).status, "done");
+      r.say("team", "is it done?");
+      await r.until(() => r.calls("lead").length === 2, "the second round");
+      await r.finish();
+      for (const { prompt } of r.calls("lead")) {
+        assert.match(prompt, /Limits left now:\n- Claude: 5-hour limit 25% left\n- Gemini: 5-hour limit 20% left\n/);
+        assert.match(prompt, /Gemini is low/);
+      }
+      assert.equal(r.calls("w1")[0].cli, "agy");
+    }
+    const off = start("limits-claude", {}, {}, 2, {}, {}, Engine);
+    await off.finish();
+    assert.match(off.calls("lead")[0].prompt, /- Claude: 5-hour limit 25% left/);
+    assert.doesNotMatch(off.calls("lead")[0].prompt, /Gemini/);
+  },
+  async "a mixed team leaves Gemini out at 5% or less, but a team that is all Gemini keeps it"() {
+    const Engine = await engineWithLimits("low", 0.1, 0.05);
+    const mixed = start("limits-mixed", { lead: [{ text: MIXED }] }, { geminiWorkerModel: GEMINI }, 2, {}, {}, Engine);
+    assert.equal((await mixed.finish()).status, "done");
+    assert.ok(mixed.calls().every((c) => !c.cli));
+    assert.doesNotMatch(mixed.calls("lead")[0].prompt, /"agent"|Gemini/);
+    const posts = mixed.poll().board.filter((p) => /Claude only/.test(p.text));
+    assert.equal(posts.length, 1);
+    assert.match(posts[0].text, /only 5% left \(5-hour limit\)/);
+
+    const all = start("limits-all", {}, { workerModel: GEMINI }, 2, {}, {}, Engine);
+    assert.equal((await all.finish()).status, "done");
+    assert.ok(["w1", "w2"].every((w) => all.calls(w)[0].cli === "agy"));
+    assert.match(all.calls("lead")[0].prompt, /Gemini is almost used up/);
+    assert.ok(!all.poll().board.some((p) => /Claude only/.test(p.text)));
   },
   async "a Gemini worker gets its model and mode, and nothing meant for Claude"() {
     const file = { name: "a.txt", mediaType: "text/plain", data: Buffer.from("x").toString("base64") };

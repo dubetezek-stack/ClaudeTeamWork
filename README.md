@@ -167,9 +167,9 @@ The microphone button in the input box writes what you say (macOS only for now).
 
 ## Model, effort and tokens
 
-Click the model name to open the menu.
+Click the model name to open the menu. Claude and Gemini models are in one list, each with the symbol of its AI. Older versions and custom model IDs are under **More models**.
 
-- **Effort** sets how much Claude thinks, from Low to Max. Higher effort spends more tokens.
+- **Effort** sets how much the model thinks. Higher effort spends more tokens. The bar has a dot for each level and changes with the selected AI: Claude goes from Default to Max, and Gemini shows only the levels that the chosen model has. In **Teamwork** with a Gemini model, a second bar sets the effort of the lead and the verifier, which stay on Claude.
 - **Context window** sets the size at which Claude summarizes the conversation: automatic, 200k, 400k, 600k or 1M tokens. A smaller size spends fewer tokens, and it is never more than the model allows. It also applies to the Claude agents of a team, but not to Gemini. **Automatic** follows Claude Code and any size you saved there.
 - **Economy mode** picks models for you. In the **Code** tab, Opus answers in Plan mode and Sonnet works in Edit, Auto and Full. In **Teamwork**, Opus plans and chooses the model and effort of each agent: usually Sonnet does the work and Opus checks it, with Haiku for simple edits and Opus for hard ones. Work that fails the check goes to a stronger model. Claude starts without connectors (MCP) and skills, except when your message starts with `/`. You can still choose the effort, and then it is used for every Claude agent; with **Default** the lead chooses it. Picking a model by hand turns the mode off.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
@@ -180,7 +180,7 @@ Click the model name to open the menu.
 
 ## Gemini
 
-Open the model menu and click **Gemini** to use one of its models:
+Open the model menu and choose a Gemini model:
 
 - In the **Code** tab, Gemini answers the chat. You can change between Claude and Gemini in the same chat: the one that takes over gets the text of the messages it missed (the latest 16,000 characters), but not the files or tool results.
 - In **Teamwork**, every worker runs on Gemini. You can also set this in **Workers**, under **Team options**, and it works together with economy mode.
@@ -192,6 +192,7 @@ Good to know:
 - It uses the Antigravity quota of that account. The extension never reads your Google password or tokens; `agy` handles the sign-in.
 - In a team, only workers can be Gemini. The lead and the verifier are always Claude.
 - With mixed workers, the lead picks Gemini for self-contained tasks. You can also ask for a split in the goal, such as "use Gemini for the texts".
+- The lead knows how much is left of your Claude plan and of your Gemini quota. An AI with little left gets only simple tasks, or none. With mixed workers, Gemini gets no tasks when 5% or less is left.
 - The permission mode applies to Gemini too, together with the permission rules you saved in Antigravity. If `agy` cannot work in that mode, the chat or worker stops with an error.
 - If Gemini is not available when a team starts, the team works with Claude only and says why.
 
