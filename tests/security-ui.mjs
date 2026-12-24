@@ -73,11 +73,13 @@ async function loadExtension(name, { folders, windows = false }) {
         setup(build) {
           build.onResolve({ filter: /^vscode$/ }, () => ({ path: "vscode", namespace: "stub" }));
           build.onResolve({ filter: /server-client$/ }, () => ({ path: "server", namespace: "stub" }));
+          build.onResolve({ filter: /\/updater$/ }, () => ({ path: "updater", namespace: "stub" }));
           if (windows) {
             build.onResolve({ filter: /^node:(fs|path)$/ }, ({ path: id }) => ({ path: id, namespace: "stub" }));
           }
           build.onLoad({ filter: /.*/, namespace: "stub" }, ({ path: id }) => {
             if (id === "vscode") return stub("vscode");
+            if (id === "updater") return { contents: "exports.Updater = class { start() {} }", loader: "js" };
             if (id === "node:fs") return stub("fs");
             if (id === "node:path") return { contents: `module.exports = require("path").win32`, loader: "js" };
             return { contents: `exports.ServerClient = globalThis.__stub.${name}.ServerClient`, loader: "js" };

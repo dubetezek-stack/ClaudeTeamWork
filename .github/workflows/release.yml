@@ -1,0 +1,42 @@
+# Publishes the extension when a version tag such as v1.26.0 is pushed.
+# Installed copies update themselves from the latest release.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    # The voice helper can only be compiled on macOS
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Check that the tag matches the version
+        run: |
+          version="v$(node -p "require('./extension/package.json').version")"
+          if [ "$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::The tag is $GITHUB_REF_NAME, but extension/package.json has $version."
+            exit 1
+          fi
+      - run: npm ci
+      - run: npm run build
+      # tests/verify.mjs checks the portable folder and an installed plugin
+      - run: npm run export:portable
+      - run: npm run install:plugin
+      - run: npm test
+      - run: npm run package:extension
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" release/claude-teamwork.vsix \
+            --verify-tag --latest --generate-notes \
+            --title "Claude Teamwork ${GITHUB_REF_NAME#v}"

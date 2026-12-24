@@ -107,6 +107,13 @@ The lead also points to the exact lines each worker needs. Code from files that 
 
 Code that the team already read is shared too: the next agent gets the relevant parts from disk, fresh, without extra model calls. Workers already running at the same time do not receive each other's reads.
 
+## Updates
+
+When the editor opens, the extension looks for a newer release on [GitHub](https://github.com/dubetezek-stack/ClaudeTeamWork/releases) and installs it. A message then offers **Reload Window**; until you reload, the current version keeps working. If agents are working, the message waits for them. No GitHub account is needed.
+
+- To check now, run **Claude Teamwork: Check for Updates** from the Command Palette.
+- To turn it off, clear **Claude Teamwork: Check For Updates** in the editor settings.
+
 ## Tips
 
 To give the panel more room, drag it to the other side bar or use **Open in Editor Tab** at the top of the panel.

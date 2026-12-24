@@ -273,6 +273,19 @@ On the other computer:
 
 ---
 
+## Releasing a New Version
+
+Installed copies (1.26.0 or newer) update themselves to the latest [GitHub release](https://github.com/dubetezek-stack/ClaudeTeamWork/releases).
+
+1. Raise `version` in `extension/package.json`, commit and push.
+2. Push a tag with the same number: `git tag v1.26.0`, then `git push GitHubDev v1.26.0`.
+
+`.github/workflows/release.yml` then runs the tests, builds the VSIX on a Mac (needed for voice) and publishes the release. It stops if the tag and the version differ.
+
+To do it by hand, run `npm run export:extension` and attach `release/claude-teamwork.vsix` to a new release with that tag. A draft or pre-release is not installed. Copies never go back to an older version: to undo a release, publish a newer one.
+
+---
+
 ## Publishing to Open VSX
 
 [Open VSX](https://open-vsx.org) is the catalog behind the Extensions panel of Antigravity. Publishing makes the extension public. Once, with your own accounts ([official guide](https://github.com/eclipse/openvsx/wiki/Publishing-Extensions)):

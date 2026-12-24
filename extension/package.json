@@ -2,7 +2,7 @@
   "name": "claude-teamwork",
   "displayName": "Claude Teamwork",
   "description": "A team of Claude agents working on your project: a lead plans, workers build in parallel, a verifier checks. Runs on your own Claude Code account.",
-  "version": "1.25.0",
+  "version": "1.26.0",
   "publisher": "local",
   "author": { "name": "Eduardo Betezek Monteiro" },
   "private": true,
@@ -10,7 +10,7 @@
   "engines": { "vscode": "^1.94.0" },
   "categories": ["AI", "Chat"],
   "main": "./dist/extension.js",
-  "activationEvents": [],
+  "activationEvents": ["onStartupFinished"],
   "extensionKind": ["workspace"],
   "capabilities": {
     "virtualWorkspaces": false,
@@ -49,8 +49,24 @@
         "title": "Open in Editor Tab",
         "category": "Claude Teamwork",
         "icon": "$(link-external)"
+      },
+      {
+        "command": "claudeTeamwork.checkForUpdates",
+        "title": "Check for Updates",
+        "category": "Claude Teamwork"
       }
     ],
+    "configuration": {
+      "title": "Claude Teamwork",
+      "properties": {
+        "claudeTeamwork.checkForUpdates": {
+          "type": "boolean",
+          "default": true,
+          "scope": "application",
+          "description": "Install the latest version from GitHub when the editor opens. It is used after a window reload."
+        }
+      }
+    },
     "menus": {
       "view/title": [
         {

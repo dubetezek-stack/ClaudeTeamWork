@@ -3,6 +3,7 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
 import { ServerClient } from "./server-client";
+import { Updater } from "./updater";
 import type { FromHost, FromWebview, OpenTarget, SignInProvider } from "../shared/webview-protocol";
 
 const VIEW_ID = "claudeTeamwork.panel";
@@ -61,9 +62,11 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   const open = (target?: OpenTarget) => openPanel(context.extensionUri, target);
+  const updater = new Updater({ context, isBusy, log: (line) => log.appendLine(line) });
 
   context.subscriptions.push(
     log,
+    updater,
     vscode.window.onDidCloseTerminal((closed) => {
       for (const [sessionId, terminal] of remoteTerminals) {
         if (terminal !== closed) continue;
@@ -93,12 +96,33 @@ export function activate(context: vscode.ExtensionContext): void {
     ),
     vscode.commands.registerCommand("claudeTeamwork.openInEditor", () => open()),
     vscode.commands.registerCommand("claudeTeamwork.newSession", () => open({ kind: "new-chat" })),
-    vscode.commands.registerCommand("claudeTeamwork.newTeam", () => open({ kind: "new-team" }))
+    vscode.commands.registerCommand("claudeTeamwork.newTeam", () => open({ kind: "new-team" })),
+    vscode.commands.registerCommand("claudeTeamwork.checkForUpdates", () => updater.check(true))
   );
+  updater.start();
 }
 
 export async function deactivate(): Promise<void> {
   await server?.dispose();
+}
+
+/** Whether a reload would interrupt a chat, a team or a terminal opened from the panel. */
+async function isBusy(): Promise<boolean> {
+  if (remoteTerminals.size > 0 || signInTerminals.size > 0) return true;
+  if (!server?.isRunning) return false;
+  try {
+    const { structuredContent } = (await server.callTool("app_get_state", {})) as {
+      structuredContent?: Partial<Record<"sessions" | "teamRuns", Array<{ status: string }>>>;
+    };
+    const { sessions = [], teamRuns = [] } = structuredContent ?? {};
+    return (
+      sessions.some((session) => session.status === "running") ||
+      teamRuns.some((run) => ["planning", "executing", "verifying", "fixing"].includes(run.status))
+    );
+  } catch {
+    // A server that does not answer may still be working; one that exited is not
+    return server.isRunning;
+  }
 }
 
 /** Shows the full panel, creating it if needed, and opens `target` in it. */

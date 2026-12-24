@@ -19,6 +19,11 @@ export class ServerClient {
 
   constructor(private readonly options: ServerOptions) {}
 
+  /** False when no process was started, so nothing can be working in it. */
+  public get isRunning(): boolean {
+    return this.connection !== null;
+  }
+
   public async callTool(name: string, args: Record<string, unknown>): Promise<unknown> {
     if (this.disposed) throw new Error("Claude Teamwork is shutting down.");
     this.connection ??= this.connect();
