@@ -244,6 +244,9 @@ class ClaudeTeamworkUI {
   private setupModalOpen = false;
   private syncingModels = false;
   private configSaveSeq = 0;
+  private configSavesPending = 0;
+  /** Another view may have changed the settings since they were read. */
+  private configStale = false;
   private updatingCli = false;
   private stateRefresh: Promise<void> | null = null;
   /** Until the first state arrives, nothing is known about the CLI. */
@@ -454,7 +457,7 @@ class ClaudeTeamworkUI {
         host.onUpdateState = (state) => this.updatesCard.show(state);
         host.updates("get");
         host.onChanged = () => {
-          void this.refreshState();
+          void this.refreshAfterChange();
           if (this.activeTab === "home") void this.loadHomeHistory();
         };
         // The sessions are in the side bar, so the full panel has no Home of its own
@@ -534,15 +537,34 @@ class ClaudeTeamworkUI {
     return this.stateRefresh;
   }
 
+  /** Another view changed something, which may be the settings. */
+  private async refreshAfterChange(): Promise<void> {
+    // A read that already started may have the values from before the change
+    await this.stateRefresh;
+    this.configStale = true;
+    await this.refreshState();
+  }
+
   private async readState(): Promise<void> {
     this.lastStateRead = Date.now();
+    const readConfig = this.configStale;
+    const configSeq = this.configSaveSeq;
+    this.configStale = false;
     let next: BackendAppState | null;
     try {
       next = normalizeAppState(await bridge.callTool("app_get_state", {}));
     } catch {
-      return; // What is on screen stays; the next refresh tries again
+      next = null;
     }
-    if (!next) return;
+    if (!next) {
+      // What is on screen stays; the next refresh tries again
+      this.configStale ||= readConfig;
+      return;
+    }
+    // A change made here meanwhile is newer, and its reply has all the settings
+    if (readConfig && this.configSavesPending === 0 && configSeq === this.configSaveSeq) {
+      this.applyConfig(next);
+    }
     const cliChanged = JSON.stringify(next.cli) !== JSON.stringify(this.state.cli);
     this.state.sessions = next.sessions;
     this.state.teamRuns = next.teamRuns;
@@ -557,6 +579,13 @@ class ClaudeTeamworkUI {
     this.renderChatChrome();
     this.renderTeam(false);
     if (cliChanged) this.renderCliDetails();
+  }
+
+  private applyConfig({ config, models, lastModelsSync }: BackendAppState): void {
+    const before = JSON.stringify([this.state.config, this.state.models, this.state.lastModelsSync]);
+    if (JSON.stringify([config, models, lastModelsSync]) === before) return;
+    Object.assign(this.state, { config, models, lastModelsSync });
+    if (this.activeTab === "settings") this.renderSettingsView();
   }
 
   private refreshCli(): void {
@@ -641,12 +670,41 @@ class ClaudeTeamworkUI {
       onOpenTeam: (id) => this.openTarget({ kind: "team", id }),
       onNewChat: () => this.openTarget({ kind: "new-chat" }),
       onNewTeam: () => this.openTarget({ kind: "new-team" }),
-      onSettings: bridge.vscode ? () => this.openTarget({ kind: "settings" }) : undefined,
     });
     return this.homeView.element;
   }
 
-  /** The side bar of the editor only lists sessions; they open in the full panel. */
+  /** The menu of the side bar. It stays in place while the view below it changes. */
+  private buildSideMenu(): HTMLElement {
+    const tabs = el("nav", "cc-side-tabs");
+    tabs.setAttribute("aria-label", "Side bar");
+    const addTab = (tab: ActiveTab, label: string, icon: SVGSVGElement) => {
+      const button = el("button", "cc-side-tab") as HTMLButtonElement;
+      button.type = "button";
+      button.append(icon, el("span", "", label));
+      button.addEventListener("click", () => this.switchTab(tab));
+      this.tabButtons.set(tab, button);
+      tabs.append(button);
+    };
+    addTab("home", "History", createClockSvg(14));
+    addTab("settings", "Settings", createSlidersSvg(14));
+
+    const actions = el("div", "cc-side-actions");
+    const addAction = (label: string, className: string, kind: "new-chat" | "new-team") => {
+      const button = el("button", className, label) as HTMLButtonElement;
+      button.type = "button";
+      button.addEventListener("click", () => this.openTarget({ kind }));
+      actions.append(button);
+    };
+    addAction("+ New chat", "cc-btn-primary", "new-chat");
+    addAction("+ New team", "cc-btn-primary cc-home-secondary", "new-team");
+
+    const menu = el("div", "cc-side-menu");
+    menu.append(tabs, actions);
+    return menu;
+  }
+
+  /** The side bar of the editor lists sessions, which open in the full panel, and has Settings. */
   private isSessionList(): boolean {
     return bridge.vscode?.view === "list";
   }
@@ -682,9 +740,6 @@ class ClaudeTeamworkUI {
         return;
       case "new-team":
         this.openTeamGoal("");
-        return;
-      case "settings":
-        this.switchTab("settings");
         return;
     }
   }
@@ -742,7 +797,7 @@ class ClaudeTeamworkUI {
     this.tabButtons.set("teamwork", teamTabBtn);
     this.tabButtons.set("settings", settingsTabBtn);
     modeTabs.append(codeTabBtn, teamTabBtn);
-    // In the editor, the side bar takes the place of Home and has the Settings button
+    // In the editor, the side bar has Home and Settings
     if (!bridge.vscode) {
       modeTabs.prepend(homeTabBtn);
       modeTabs.append(settingsTabBtn);
@@ -927,6 +982,7 @@ class ClaudeTeamworkUI {
 
     this.root.append(
       header,
+      ...(this.isSessionList() ? [this.buildSideMenu()] : []),
       this.controlBarEl,
       main,
       this.modalBackdropEl,
@@ -1350,6 +1406,8 @@ class ClaudeTeamworkUI {
     const tab = this.activeTab;
     for (const [k, btn] of this.tabButtons.entries()) {
       btn.classList.toggle("is-active", k === tab);
+      if (k === tab) btn.setAttribute("aria-current", "page");
+      else btn.removeAttribute("aria-current");
     }
     for (const [k, section] of this.viewEls.entries()) {
       section.classList.toggle("is-hidden", k !== tab);
@@ -1896,6 +1954,7 @@ class ClaudeTeamworkUI {
 
   private async saveConfigPatch(patch: SaveConfigPayload): Promise<void> {
     const seq = ++this.configSaveSeq;
+    this.configSavesPending++;
     try {
       const res = await bridge.callTool<{
         config?: unknown;
@@ -1923,6 +1982,8 @@ class ClaudeTeamworkUI {
       this.showToast(
         err instanceof Error ? err.message : "Failed to save configuration."
       );
+    } finally {
+      this.configSavesPending--;
     }
   }
 
@@ -4414,6 +4475,14 @@ function createModeIcon(paths: string[]): SVGSVGElement {
     p.setAttribute("d", d);
     svg.appendChild(p);
   }
+  return svg;
+}
+
+function createSlidersSvg(size: number): SVGSVGElement {
+  const svg = createModeIcon(["M2 5h6.5M12.5 5H14M2 11h1.5M7.5 11H14", "M12.5 5a2 2 0 1 1-4 0a2 2 0 1 1 4 0", "M7.5 11a2 2 0 1 1-4 0a2 2 0 1 1 4 0"]);
+  svg.setAttribute("class", "cc-side-icon");
+  svg.setAttribute("width", String(size));
+  svg.setAttribute("height", String(size));
   return svg;
 }
 

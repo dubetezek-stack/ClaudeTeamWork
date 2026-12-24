@@ -56,6 +56,93 @@
   flex: 0 0 auto;
 }
 
+.cc-home-filters {
+  display: flex;
+  gap: 5px;
+}
+
+.cc-home-filter {
+  padding: 2px 10px;
+  font-size: 11px;
+  color: var(--cc-text-secondary);
+  background: transparent;
+  border: 1px solid var(--cc-border-primary);
+  border-radius: 99px;
+  cursor: pointer;
+}
+
+.cc-home-filter:hover {
+  color: var(--cc-text-primary);
+}
+
+.cc-home-filter[aria-pressed="true"] {
+  color: var(--cc-accent);
+  background: var(--cc-accent-soft);
+  border-color: var(--cc-accent-border);
+}
+
+/* The menu of the side bar, which stays in place while the view below it changes */
+.cc-side-menu {
+  flex-shrink: 0;
+  border-bottom: 1px solid var(--cc-border-primary);
+}
+
+.cc-side-tabs {
+  display: flex;
+  border-bottom: 1px solid var(--cc-border-primary);
+}
+
+.cc-side-tab {
+  flex: 1 1 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 9px 6px 7px;
+  font-size: 12px;
+  font-weight: 550;
+  color: var(--cc-text-secondary);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+
+.cc-side-tab:hover {
+  color: var(--cc-text-primary);
+}
+
+.cc-side-tab.is-active {
+  color: var(--cc-text-primary);
+  border-bottom-color: var(--cc-accent);
+}
+
+.cc-side-tab:focus-visible,
+.cc-home-filter:focus-visible {
+  outline: 1px solid var(--cc-accent);
+  outline-offset: -1px;
+}
+
+.cc-side-icon {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.4;
+  stroke-linecap: round;
+}
+
+.cc-side-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+  padding: 10px 12px;
+}
+
+.cc-side-actions > button {
+  flex: 1 1 auto;
+  justify-content: center;
+  white-space: nowrap;
+}
+
 .cc-home-scroll {
   flex: 1 1 auto;
   min-height: 0;
@@ -211,9 +298,10 @@
   color: var(--cc-text-tertiary);
 }
 
-/* In the editor's side bar the list is all there is: its title bar has the name and the + button */
+/* In the editor's side bar the list is all there is: its menu (cc-side-menu) has the buttons */
 html[data-view="list"] .cc-header,
-html[data-view="list"] .cc-home-head {
+html[data-view="list"] .cc-home-head,
+html[data-view="list"] .cc-home-actions {
   display: none;
 }
 

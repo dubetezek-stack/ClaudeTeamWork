@@ -8,7 +8,7 @@ declare const acquireVsCodeApi: undefined | (() => VsCodeApi);
 
 /** Connects the panel to the editor extension, in place of an MCP App host. */
 export class VsCodeHost {
-  /** `list` is the narrow list of sessions in the side bar; `panel` is the full interface. */
+  /** `list` is the side bar, with the sessions and Settings; `panel` is the full interface. */
   public readonly view = document.documentElement.dataset.view === "list" ? "list" : "panel";
   public onOpen?: (target: OpenTarget) => void;
   public onChanged?: () => void;

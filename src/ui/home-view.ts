@@ -30,8 +30,6 @@ export interface HomeViewOptions {
   onOpenTeam: (runId: string) => void;
   onNewChat: () => void;
   onNewTeam: () => void;
-  /** Only where Settings has no tab of its own. */
-  onSettings?: () => void;
 }
 
 interface HomeItem {
@@ -61,6 +59,7 @@ export class HomeView {
   private readonly rows = new Map<string, RowView>();
   private data: HomeData = { sessions: [], teamRuns: [], native: null, nativeError: false };
   private signature = "";
+  private filter: HomeItem["type"] | null = null;
 
   constructor(options: HomeViewOptions) {
     this.options = options;
@@ -77,12 +76,6 @@ export class HomeView {
     const newTeam = makeButton("cc-btn-primary cc-home-secondary", "New team");
     newTeam.addEventListener("click", () => options.onNewTeam());
     actions.append(newChat, newTeam);
-    if (options.onSettings) {
-      const settings = makeButton("cc-btn-primary cc-home-secondary", "Settings");
-      settings.title = "Models, updates and accounts";
-      settings.addEventListener("click", options.onSettings);
-      actions.append(settings);
-    }
 
     this.searchInput = make("input", "cc-input-sm cc-home-search");
     this.searchInput.type = "text";
@@ -91,6 +84,21 @@ export class HomeView {
     this.searchInput.spellcheck = false;
     this.searchInput.setAttribute("aria-label", "Search chats and teams");
     this.searchInput.addEventListener("input", () => this.render());
+
+    const filters = make("div", "cc-home-filters");
+    filters.setAttribute("role", "group");
+    filters.setAttribute("aria-label", "Show");
+    const choices: Array<[string, HomeItem["type"] | null]> = [["All", null], ["Chats", "Chat"], ["Teams", "Team"]];
+    for (const [label, type] of choices) {
+      const button = makeButton("cc-home-filter", label);
+      button.setAttribute("aria-pressed", String(type === null));
+      button.addEventListener("click", () => {
+        this.filter = type;
+        for (const other of filters.children) other.setAttribute("aria-pressed", String(other === button));
+        this.render();
+      });
+      filters.append(button);
+    }
 
     this.errorEl = make(
       "div",
@@ -109,7 +117,7 @@ export class HomeView {
     scroll.append(this.errorEl, this.listEl, this.emptyEl);
 
     const top = make("div", "cc-home-top");
-    top.append(head, actions, this.searchInput);
+    top.append(head, actions, this.searchInput, filters);
     const author = make("div", "cc-home-author", "Created by Eduardo Betezek Monteiro");
     this.element.append(top, scroll, author, makeVersion("cc-home-list-version"));
   }
@@ -121,7 +129,7 @@ export class HomeView {
 
   private render(): void {
     const query = this.searchInput.value.trim().toLowerCase();
-    const all = this.collectItems();
+    const all = this.collectItems().filter((item) => !this.filter || item.type === this.filter);
     const items = query
       ? all.filter((item) =>
           [item.title, ...item.members.map((m) => `@${m.name}`)]
@@ -142,7 +150,7 @@ export class HomeView {
       ])
     );
     const loading = this.data.native === null && !this.data.nativeError;
-    const signature = JSON.stringify([signatures, query, loading, this.data.nativeError]);
+    const signature = JSON.stringify([signatures, query, this.filter, loading, this.data.nativeError]);
     if (signature === this.signature) return;
     this.signature = signature;
 
@@ -152,7 +160,11 @@ export class HomeView {
       ? "Nothing matches your search."
       : loading
         ? "Loading conversations…"
-        : "Nothing here yet. Start a new chat or a new team.";
+        : this.filter === "Team"
+          ? "No teams yet. Start a new team."
+          : this.filter === "Chat"
+            ? "No chats yet. Start a new chat."
+            : "Nothing here yet. Start a new chat or a new team.";
 
     const focused = document.activeElement;
     const keys = new Set(items.map((item) => item.key));

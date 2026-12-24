@@ -18,13 +18,13 @@ const CHANGING_TOOLS = new Set([
   "app_team_message",
   "app_team_stop",
   "app_save_config",
+  "app_refresh_models",
 ]);
 
 /** The only tools the panel may call. `app_sign_in` is handled apart, in `isAllowedCall`. */
 const PANEL_TOOLS = new Set([
   ...CHANGING_TOOLS,
   "app_get_state",
-  "app_refresh_models",
   "app_update_cli",
   "app_chat_poll",
   "app_history_list",

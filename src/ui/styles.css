@@ -2456,6 +2456,20 @@ button.cc-tool-main:focus-visible::after {
 /* ==========================================================================
    6. SETTINGS / MODELS TAB
    ========================================================================== */
+/* The side bar is narrow: titles and rows wrap instead of being cut */
+html[data-view="list"] .cc-card {
+  flex-shrink: 0;
+}
+
+html[data-view="list"] .cc-card h3,
+html[data-view="list"] .cc-card .cc-cmd-copy-row {
+  flex-wrap: wrap;
+}
+
+html[data-view="list"] .cc-card .cc-input-sm {
+  flex-basis: 160px;
+}
+
 .cc-settings-scroll {
   flex: 1 1 auto;
   min-height: 0;

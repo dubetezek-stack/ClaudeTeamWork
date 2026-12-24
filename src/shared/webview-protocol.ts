@@ -2,7 +2,7 @@
 
 /** What the full panel shows when it is opened from the session list. */
 export type OpenTarget =
-  | { kind: "new-chat" | "new-team" | "settings" }
+  | { kind: "new-chat" | "new-team" }
   /** `native` is a conversation kept by Claude Code itself. */
   | { kind: "chat" | "native" | "team"; id: string };
 
