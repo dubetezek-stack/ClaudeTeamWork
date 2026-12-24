@@ -35,7 +35,6 @@ const start = (prompt) => {
   if (role === "lead") return say(JSON.stringify({ planSummary: "p", verificationCriteria: "c", workers: [
     { name: "w1", taskTitle: "t", ownedFiles: ["a.txt"], instructions: "do it" },
     { name: "w2", taskTitle: "t", ownedFiles: ["b.txt"], instructions: "do it" } ] }));
-  if (role === "verifier") return say("[verified] ok");
   if (prompt.includes("stream")) { delta("Hel"); delta("from a subagent", { parent_tool_use_id: "t" }); delta("lo"); return; }
   if (prompt.includes("odd")) return out({ type: "control_request", request_id: "odd", request: { subtype: "hook_callback" } });
   if (prompt.includes("cancel")) { ask("c", { tool_name: "Bash", input: { command: "ls" } }); return setTimeout(() => { out({ type: "control_cancel_request", request_id: "c" }); say("gave up"); }, 300); }
@@ -56,7 +55,7 @@ else {
     if (first) { first = false; return start(message.message.content); }
     log({ answer: message });
     const { response } = message.response;
-    say(!response ? "refused by the panel" : response.behavior === "allow" ? "[done] ran" : "[done] did not run");
+    say(!response ? "refused by the panel" : message.response.request_id === "req-verifier" ? "[verified] ok" : response.behavior === "allow" ? "[done] ran" : "[done] did not run");
   // Like the real CLI, it does not end before its input does
   }).on("close", () => process.exit(0));
 }
@@ -75,6 +74,7 @@ const load = async (entry) =>
   import(pathToFileURL(await bundle(entry, "esm", path.join(tmp, `${entry}.mjs`))).href);
 const { ChatSessionManager } = await load("chat-runner.ts");
 const { TeamworkEngine } = await load("teamwork-engine.ts");
+const { ApprovalDesk, folderEditRule } = await load("approvals.ts");
 
 async function until(read, what) {
   for (let i = 0; i < 400; i++) {
@@ -135,6 +135,28 @@ const tests = {
     await c.approval(id);
     assert.equal(flag(c.log().filter((l) => l.args)[1].args, "--settings"), undefined);
     c.manager.stopSession(id);
+  },
+  "a change outside the project can be allowed for its folder"() {
+    const written = [];
+    const grants = { allow: [], directories: [] };
+    const desk = new ApprovalDesk({ stdin: { writable: true, write: (l) => written.push(JSON.parse(l)) } }, "/ws", grants, () => ({ filePath: "/other/a.txt" }));
+    // What the real CLI (2.1.358) sends
+    desk.onEvent({ type: "control_request", request_id: "w", request: {
+      subtype: "can_use_tool", tool_name: "Write", input: { file_path: "/other/a.txt", content: "x" },
+      permission_suggestions: [
+        { type: "setMode", mode: "acceptEdits", destination: "session" },
+        { type: "addDirectories", directories: ["/other"], destination: "session" },
+      ],
+    } });
+    assert.deepEqual(desk.list()[0].remembers, ["Files in /other"]);
+    desk.reply("w", "always");
+    assert.deepEqual(grants, { allow: ["Edit(//other/**)"], directories: ["/other"] });
+    assert.deepEqual(written[0].response.response.updatedPermissions, [
+      { type: "addDirectories", directories: ["/other"], destination: "session" },
+      { type: "addRules", behavior: "allow", rules: [{ toolName: "Edit", ruleContent: "//other/**" }], destination: "session" },
+    ]);
+    assert.equal(folderEditRule("C:\\Users\\a b").ruleContent, "//c/Users/a b/**");
+    for (const dir of ["/", "/a*", "/a[b]", "relative", "\\\\server\\share"]) assert.equal(folderEditRule(dir), undefined, dir);
   },
   async "a denied command does not run, and the chat goes on"() {
     const c = setup("deny");
@@ -215,10 +237,63 @@ const tests = {
     assert.ok(engine.replyApproval(runId, "req-w1", "always"));
     assert.ok(engine.replyApproval(runId, "req-w2", "deny"));
     assert.equal(engine.replyApproval("no-such-run", "req-w2", "deny"), false);
+    // The verifier too waits for the user before a command
+    await until(() => asked().length === 1, "the verifier to ask");
+    assert.equal(asked()[0].agent, "verifier");
+    assert.ok(engine.replyApproval(runId, "req-verifier", "allow"));
     await until(() => engine.pollRun(runId).run.status === "done", "the run to end");
     assert.deepEqual(asked(), []);
     const asking = c.log().filter((l) => l.args?.includes("--permission-prompt-tool"));
-    assert.equal(asking.length, 2, "the lead that plans and the verifier do not ask");
+    assert.equal(asking.length, 3, "only the lead that plans does not ask");
+    const { args } = asking[2];
+    assert.equal(flag(args, "--allowedTools"), "Read,Glob,Grep");
+    assert.match(flag(args, "--disallowedTools"), /,Edit,Write,NotebookEdit$/);
+    assert.equal(args.filter((a) => a === "--disallowedTools").length, 1);
+    // What was allowed for the team counts for it
+    assert.match(flag(args, "--settings"), /npm test/);
+  },
+  async "only the panel can use its tools, and the editor's server never saves the API key"() {
+    const serverPath = await bundle("index.ts", "cjs", path.join(tmp, "server-key.cjs"));
+    const page = path.join(tmp, "app.html");
+    fs.writeFileSync(page, "<html><head></head></html>");
+    const dataDir = path.join(tmp, "panel-key");
+    const connect = async (...extra) => {
+      const client = new Client({ name: "test", version: "1" });
+      await client.connect(new StdioClientTransport({
+        command: process.execPath, args: [serverPath, "--data-dir", dataDir, ...extra], cwd: tmp,
+        env: { ...process.env, CLAUDE_TEAMWORK_WORKSPACE: tmp, CLAUDE_TEAMWORK_APP_HTML: page }, stderr: "ignore",
+      }));
+      const { contents } = await client.readResource({ uri: "ui://claude-teamwork/app.html" });
+      return { client, key: /content="(\w+)"/.exec(contents[0].text)?.[1], call: (name, args = {}) => client.callTool({ name, arguments: args }) };
+    };
+    const plugin = await connect();
+    assert.match(plugin.key, /^[0-9a-f]{64}$/);
+    const { tools } = await plugin.client.listTools();
+    for (const { name } of tools.filter((t) => t.name.startsWith("app_"))) {
+      for (const args of [{}, { panelKey: "0".repeat(64) }]) {
+        const res = await plugin.call(name, args);
+        assert.ok(res.isError && /Only the Claude Teamwork panel/.test(res.structuredContent.error), name);
+      }
+    }
+    assert.ok(!(await plugin.call("app_save_config", { panelKey: plugin.key })).isError);
+    const opened = await plugin.call("open_claude_teamwork");
+    assert.ok(!opened.isError && !JSON.stringify([opened, tools]).includes(plugin.key), "the model must not see the key");
+    await plugin.client.close();
+
+    const again = await connect();
+    assert.equal(again.key, plugin.key, "a page that is still open keeps working");
+    await again.client.close();
+    if (process.platform !== "win32") assert.equal(fs.statSync(path.join(dataDir, "panel-key")).mode & 0o777, 0o600);
+
+    const editor = await connect("--editor-host");
+    assert.equal(editor.key, undefined);
+    const hasKey = async (args) => (await editor.call("app_save_config", args)).structuredContent.config.hasApiKey;
+    assert.equal(await hasKey({ anthropicApiKey: "sk-secret" }), true);
+    assert.equal(await hasKey({ effort: "low" }), true);
+    const saved = fs.readFileSync(path.join(dataDir, "config.json"), "utf8");
+    assert.ok(saved.includes('"low"') && !saved.includes("sk-secret"));
+    assert.equal(await hasKey({ anthropicApiKey: "" }), Boolean(process.env.ANTHROPIC_API_KEY));
+    await editor.client.close();
   },
   async "Efficiency mode is on for teams by default, and apart from the chats"() {
     const serverPath = await bundle("index.ts", "cjs", path.join(tmp, "server.cjs"));
@@ -228,7 +303,7 @@ const tests = {
       if (saved) fs.writeFileSync(path.join(dataDir, "config.json"), JSON.stringify(saved));
       const client = new Client({ name: "test", version: "1" });
       await client.connect(new StdioClientTransport({
-        command: process.execPath, args: [serverPath, "--data-dir", dataDir], cwd: tmp,
+        command: process.execPath, args: [serverPath, "--data-dir", dataDir, "--editor-host"], cwd: tmp,
         env: { ...process.env, CLAUDE_TEAMWORK_WORKSPACE: tmp }, stderr: "ignore",
       }));
       const call = async (tool, args = {}) => (await client.callTool({ name: tool, arguments: args })).structuredContent;
@@ -243,6 +318,8 @@ const tests = {
     ];
     for (const [i, [saved, expected]] of cases.entries()) {
       const s = await state(`config-${i}`, saved);
+      // Auto only without earlier settings
+      assert.equal((await s.call("app_save_config", {})).config.permissionMode, saved ? "edit" : "auto");
       assert.deepEqual(modes(await s.call("app_save_config", {})), expected, JSON.stringify(saved));
       if (i === 0) {
         assert.deepEqual(modes(await s.call("app_save_config", { teamEconomy: false })), [false, false]);

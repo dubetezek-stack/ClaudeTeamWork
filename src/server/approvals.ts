@@ -26,15 +26,15 @@ export function asksUser(mode: PermissionMode | undefined): boolean {
   return mode === "edit" || mode === "auto";
 }
 
-/** The prompt goes through stdin too, because the answers do. */
-export function approvalArgs(grants: Grants | undefined): string[] {
+/** The prompt goes through stdin too, because the answers do. `denied` tools are never offered. */
+export function approvalArgs(grants: Grants | undefined, denied: string[] = []): string[] {
   const args = [
     "--input-format",
     "stream-json",
     "--permission-prompt-tool",
     "stdio",
     "--disallowedTools",
-    TERMINAL_ONLY_TOOLS,
+    [TERMINAL_ONLY_TOOLS, ...denied].join(","),
   ];
   if (grants && (grants.allow.length > 0 || grants.directories.length > 0)) {
     args.push(
@@ -62,6 +62,19 @@ function ruleText(rule: Json): string {
   const content = asText(rule.ruleContent);
   if (!tool || !content) return tool;
   return `${tool}(${content.replace(/\\/g, "\\\\").replace(/\(/g, "\\(").replace(/\)/g, "\\)")})`;
+}
+
+const EDIT_TOOLS = ["Edit", "MultiEdit", "Write", "NotebookEdit"];
+
+/**
+ * Allows changes to the files of a folder outside the project. Adding the folder alone only
+ * lets the agent read it. Undefined when its name would work as a pattern.
+ */
+export function folderEditRule(dir: string): Json | undefined {
+  const posix = dir.replace(/^([A-Za-z]):[\\/]/, (_, drive: string) => `/${drive.toLowerCase()}/`);
+  const folder = (posix === dir ? dir : posix.replace(/\\/g, "/")).replace(/\/+$/, "");
+  if (!/^\/[^/]/.test(folder) || /[*?[\]!\\]/.test(folder)) return undefined;
+  return { toolName: "Edit", ruleContent: `/${folder}/**` };
 }
 
 interface Pending {
@@ -144,6 +157,8 @@ export class ApprovalDesk {
     const toolName = asText(request.tool_name) || "Tool";
     const updates: Json[] = [];
     const granted: Grants = { allow: [], directories: [] };
+    /** Shown as "Files in", with their folder. */
+    const folderRules: string[] = [];
     for (const s of Array.isArray(request.permission_suggestions) ? request.permission_suggestions : []) {
       if (!isObject(s)) continue;
       if (s.type === "addRules" && s.behavior === "allow" && Array.isArray(s.rules)) {
@@ -156,6 +171,12 @@ export class ApprovalDesk {
         if (directories.length === 0) continue;
         granted.directories.push(...directories);
         updates.push({ type: "addDirectories", directories, destination: "session" });
+        const rules = EDIT_TOOLS.includes(toolName)
+          ? directories.map(folderEditRule).filter((rule) => rule !== undefined)
+          : [];
+        if (rules.length === 0) continue;
+        folderRules.push(...rules.map(ruleText));
+        updates.push({ type: "addRules", behavior: "allow", rules, destination: "session" });
       }
     }
     const command = asText(input.command);
@@ -164,7 +185,7 @@ export class ApprovalDesk {
     return {
       input,
       updates,
-      granted,
+      granted: { ...granted, allow: [...granted.allow, ...folderRules] },
       shown: {
         id,
         toolName: asText(request.display_name) || toolName,

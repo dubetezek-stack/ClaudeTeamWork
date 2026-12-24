@@ -425,7 +425,8 @@ export function allowedToolsForMode(mode: PermissionMode): string {
     case "edit":
     case "auto":
       // Without Bash: allowing it here would skip the question to the user or the check of auto mode
-      return "Read,Edit,Write,Glob,Grep";
+      // Only in the project, also for Write: the CLI checks every file change against Edit rules
+      return "Read,Edit(./**),Glob,Grep";
     case "full":
     default:
       return "Read,Edit,Write,Glob,Grep,Bash";
@@ -434,5 +435,5 @@ export function allowedToolsForMode(mode: PermissionMode): string {
 
 /** The tools the agent has at all, including those that need an approval at each use. */
 export function availableToolsForMode(mode: PermissionMode): string {
-  return mode === "auto" || mode === "edit" ? `${allowedToolsForMode(mode)},Bash` : allowedToolsForMode(mode);
+  return allowedToolsForMode(mode === "plan" ? "plan" : "full");
 }

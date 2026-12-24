@@ -6,6 +6,8 @@ export interface ServerOptions {
   dataDir: string;
   configDir: string;
   workspacePath?: string;
+  /** Read each time the server starts, since the server only keeps it in memory. */
+  readApiKey: () => Promise<string | undefined>;
   log: (line: string) => void;
 }
 
@@ -42,7 +44,7 @@ export class ServerClient {
   }
 
   private async connect(): Promise<Client> {
-    const { serverPath, dataDir, configDir, workspacePath, log } = this.options;
+    const { serverPath, dataDir, configDir, workspacePath, readApiKey, log } = this.options;
     const client = new Client({ name: "claude-teamwork-extension", version: "1.0.0" });
     client.onclose = () => {
       this.connection = null;
@@ -51,7 +53,7 @@ export class ServerClient {
 
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [serverPath, "--data-dir", dataDir, "--config-dir", configDir],
+      args: [serverPath, "--data-dir", dataDir, "--config-dir", configDir, "--editor-host"],
       cwd: workspacePath,
       env: serverEnv(workspacePath),
       stderr: "pipe",
@@ -59,7 +61,12 @@ export class ServerClient {
     transport.stderr?.on("data", (chunk: Buffer) => log(chunk.toString().trimEnd()));
 
     try {
+      // Before the server starts, which would otherwise save the settings without an old key
+      const anthropicApiKey = await readApiKey();
       await client.connect(transport);
+      if (anthropicApiKey) {
+        await client.callTool({ name: "app_save_config", arguments: { anthropicApiKey } });
+      }
       return client;
     } catch (err) {
       this.connection = null;

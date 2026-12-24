@@ -608,7 +608,7 @@ const tests = {
       const [{ args }] = c.calls();
       const value = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : undefined);
       assert.equal(value("--permission-mode"), "auto");
-      assert.equal(value("--allowedTools"), "Read,Edit,Write,Glob,Grep");
+      assert.equal(value("--allowedTools"), "Read,Edit(./**),Glob,Grep");
       assert.equal(value("--tools"), economy ? "Read,Edit,Write,Glob,Grep,Bash" : undefined);
       assert.equal(args.includes("--strict-mcp-config"), economy);
     }

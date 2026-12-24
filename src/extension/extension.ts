@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
 import * as vscode from "vscode";
+import { ApiKeyVault } from "./api-key";
 import { ServerClient } from "./server-client";
 import { Updater } from "./updater";
 import type { FromHost, FromWebview, OpenTarget, SignInProvider } from "../shared/webview-protocol";
@@ -41,6 +42,7 @@ const PANEL_TOOLS = new Set([
 
 let server: ServerClient | undefined;
 let updater: Updater | undefined;
+let vault: ApiKeyVault | undefined;
 const webviews = new Set<vscode.Webview>();
 /** The full panel. There is one, and it moves to whatever is opened. */
 let panel: vscode.WebviewPanel | undefined;
@@ -56,12 +58,19 @@ export function activate(context: vscode.ExtensionContext): void {
   const log = vscode.window.createOutputChannel("Claude Teamwork");
   const sharedDir = context.globalStorageUri.fsPath;
 
+  const keys = new ApiKeyVault({
+    secrets: context.secrets,
+    configDir: sharedDir,
+    log: (line) => log.appendLine(line),
+  });
+  vault = keys;
   server = new ServerClient({
     serverPath: context.asAbsolutePath(path.join("dist", "server.cjs")),
     // Sessions and runs belong to the open project; settings are shared by all windows.
     dataDir: context.storageUri?.fsPath ?? path.join(sharedDir, "no-folder"),
     configDir: sharedDir,
     workspacePath: vscode.workspace.workspaceFolders?.[0]?.uri.fsPath,
+    readApiKey: () => keys.read(),
     log: (line) => log.appendLine(line),
   });
 
@@ -80,6 +89,8 @@ export function activate(context: vscode.ExtensionContext): void {
   context.subscriptions.push(
     log,
     updater,
+    // The key may have been changed in another window
+    keys.onChange(() => void giveKeyToServer(keys)),
     vscode.window.onDidCloseTerminal((closed) => {
       for (const [sessionId, terminal] of remoteTerminals) {
         if (terminal !== closed) continue;
@@ -113,6 +124,17 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("claudeTeamwork.checkForUpdates", () => updater?.check(true))
   );
   updater.start();
+}
+
+/** A server that is not running reads the key when it starts. */
+async function giveKeyToServer(keys: ApiKeyVault): Promise<void> {
+  if (!server?.isRunning) return;
+  try {
+    await server.callTool("app_save_config", { anthropicApiKey: (await keys.read()) ?? "" });
+    for (const webview of webviews) void webview.postMessage({ type: "changed" } satisfies FromHost);
+  } catch {
+    // It stopped meanwhile
+  }
 }
 
 export async function deactivate(): Promise<void> {
@@ -189,6 +211,8 @@ function connectWebview(
           if (message.name === "app_chat_send" && remoteTerminals.has(message.args?.sessionId as string)) {
             throw new Error("This chat is open in Remote Control. Close its terminal to continue here.");
           }
+          const newKey = message.name === "app_save_config" ? message.args?.anthropicApiKey : undefined;
+          if (typeof newKey === "string") await vault!.save(newKey);
           const result = await server!.callTool(message.name, message.args);
           reply = { type: "toolResult", id: message.id, result };
         } catch (err) {

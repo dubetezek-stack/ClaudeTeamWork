@@ -13,6 +13,10 @@ import {
 import { z } from "zod";
 import { VsCodeHost } from "./vscode-host";
 
+/** Put in this page by the server, which refuses the calls without it. Not used in the editor. */
+const panelKey = (): string | undefined =>
+  document.querySelector<HTMLMetaElement>('meta[name="claude-teamwork-key"]')?.content;
+
 const ToggleAuxPaneResultSchema = z
   .object({
     isError: z.boolean().optional(),
@@ -148,7 +152,7 @@ class HostBridge {
     const result = this.vscode
       ? await this.vscode.callTool(name, args)
       : await this.app.callServerTool(
-          { name, arguments: args },
+          { name, arguments: { ...args, panelKey: panelKey() } },
           timeoutMs ? { timeout: timeoutMs } : undefined
         );
 

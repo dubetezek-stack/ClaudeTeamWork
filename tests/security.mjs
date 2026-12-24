@@ -256,6 +256,11 @@ const tests = {
     for (const mode of ["plan", "edit", "auto", "full"]) assert.equal(savedPermissionMode(mode), mode);
   },
 
+  "agents run without the API key in the environment of their commands"() {
+    assert.deepEqual(platform.apiKeyEnv(" k "), { ANTHROPIC_API_KEY: "k", CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" });
+    assert.deepEqual(platform.apiKeyEnv(" "), {});
+  },
+
   async "the API key goes only to Anthropic, and redirects are not followed"() {
     const requests = [];
     const original = https.request;

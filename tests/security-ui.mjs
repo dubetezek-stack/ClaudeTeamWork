@@ -18,7 +18,7 @@ const require = createRequire(import.meta.url);
 
 /** Bundles the real extension. With `windows`, it sees Windows paths and a fake disk. */
 async function loadExtension(name, { folders, windows = false }) {
-  const seen = { tools: [], opened: [], warnings: [], terminals: [], created: [], shown: 0, disk: [], answer: undefined };
+  const seen = { secrets: new Map(), tools: [], opened: [], warnings: [], terminals: [], created: [], shown: 0, disk: [], answer: undefined };
   globalThis.__stub = globalThis.__stub ?? {};
   const disk = (p) => (seen.disk.push(p), p);
   globalThis.__stub[name] = {
@@ -91,6 +91,12 @@ async function loadExtension(name, { folders, windows = false }) {
 
   require(outfile).activate({
     globalStorageUri: { fsPath: tmp },
+    secrets: {
+      get: async (k) => seen.secrets.get(k),
+      store: async (k, v) => void seen.secrets.set(k, v),
+      delete: async (k) => void seen.secrets.delete(k),
+      onDidChange: () => ({ dispose() {} }),
+    },
     asAbsolutePath: (p) => p,
     extensionUri: {},
     subscriptions: [],
@@ -160,6 +166,36 @@ async function testTools(ext) {
   await ext.signIn();
   assert.deepEqual(ext.seen.tools.at(-1), ["app_sign_in", { provider: "claude", action: "login" }]);
   assert.equal(ext.seen.terminals.length, 1);
+}
+
+/** The key goes to the editor's secret storage, and one from an old settings file moves there. */
+async function testApiKey(ext) {
+  await ext.call("app_save_config", { anthropicApiKey: " k1 " });
+  assert.deepEqual([...ext.seen.secrets.values()], ["k1"]);
+  await ext.call("app_save_config", { effort: "low" });
+  assert.equal(ext.seen.secrets.size, 1);
+  await ext.call("app_save_config", { anthropicApiKey: "" });
+  assert.equal(ext.seen.secrets.size, 0);
+
+  const outfile = path.join(tmp, "api-key.cjs");
+  await esbuild.build({
+    entryPoints: [path.join(root, "src", "extension", "api-key.ts")],
+    bundle: true, platform: "node", format: "cjs", outfile, logLevel: "error",
+  });
+  const { ApiKeyVault } = require(outfile);
+  const configDir = fs.mkdtempSync(path.join(tmp, "vault-"));
+  const file = path.join(configDir, "config.json");
+  const old = JSON.stringify({ effort: "low", anthropicApiKey: "old" });
+  const stored = new Map();
+  const secrets = { get: async (k) => stored.get(k), store: async (k, v) => void stored.set(k, v) };
+  fs.writeFileSync(file, old);
+  const broken = { ...secrets, store: async () => { throw new Error("locked"); } };
+  assert.equal(await new ApiKeyVault({ secrets: broken, configDir, log() {} }).read(), "old");
+  assert.equal(fs.readFileSync(file, "utf8"), old, "a key that could not be moved stays");
+  const vault = new ApiKeyVault({ secrets, configDir, log() {} });
+  assert.equal(await vault.read(), "old");
+  assert.deepEqual(JSON.parse(fs.readFileSync(file, "utf8")), { effort: "low" });
+  assert.equal(await vault.read(), "old");
 }
 
 /** The other views read their lists again after a resume. */
@@ -321,6 +357,7 @@ try {
   const ext = await loadExtension("local", { folders: [project] });
   await testTools(ext);
   await testResume(ext);
+  await testApiKey(ext);
   await testRemoteControl(ext);
   await testOpenFile(ext, project);
   await testNetworkPaths();

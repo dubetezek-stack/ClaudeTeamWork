@@ -947,7 +947,12 @@ class McpStdioClient {
   }
 
   async callTool(name, args = {}, timeoutMs = 15000) {
-    const raw = await this.request("tools/call", { name, arguments: args }, timeoutMs);
+    // Like the panel, which finds the key in its own page
+    if (this.panelKey === undefined) {
+      const page = await this.request("resources/read", { uri: "ui://claude-teamwork/app.html" });
+      this.panelKey = /name="claude-teamwork-key" content="([0-9a-f]{64})"/.exec(page.contents[0].text)?.[1] ?? null;
+    }
+    const raw = await this.request("tools/call", { name, arguments: { ...args, panelKey: this.panelKey } }, timeoutMs);
     if (raw?.isError) {
       const txt = raw.content?.[0]?.text ?? JSON.stringify(raw);
       throw new Error(`Tool ${name} returned isError=true: ${txt}`);

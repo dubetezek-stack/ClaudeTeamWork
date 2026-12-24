@@ -16,6 +16,7 @@ import { ChatSessionManager } from "./chat-runner";
 import { listNativeSessions, loadNativeSession } from "./claude-history";
 import { getGeminiInfo, locateAgyBinary } from "./gemini";
 import { ModelDiscoveryEngine, resolveModelAlias } from "./models";
+import { addPanelKey, loadPanelKey } from "./panel-key";
 import {
   buildEnrichedEnv,
   buildInstallCommand,
@@ -155,12 +156,18 @@ function clampParallel(value: number): number {
 class ConfigStore {
   private readonly configPath: string;
   private config: StoredConfig;
+  /** With `keyInMemory`: given by the editor extension, which keeps it encrypted. */
+  private memoryKey: string | undefined;
 
   /**
    * `shared` is set when several editor windows use the same settings file. Each
    * window then keeps its own folder and picks up what the others saved.
    */
-  constructor(dataDir: string, private readonly shared: boolean) {
+  constructor(
+    dataDir: string,
+    private readonly shared: boolean,
+    private readonly keyInMemory: boolean
+  ) {
     preparePrivateDataDir(dataDir);
     this.configPath = path.join(dataDir, "config.json");
     this.config = this.load();
@@ -176,7 +183,8 @@ class ConfigStore {
       workerModel: "",
       verifierModel: "",
       geminiWorkerModel: "",
-      permissionMode: "edit",
+      // For a new installation. The CLI asks, as in Edit, where Auto is not available
+      permissionMode: "auto",
       effort: "default",
       contextWindow: "auto",
       economy: false,
@@ -219,7 +227,7 @@ class ConfigStore {
           typeof parsed.geminiWorkerModel === "string" ? parsed.geminiWorkerModel.trim() : "",
         permissionMode: isPermissionMode(parsed.permissionMode)
           ? parsed.permissionMode
-          : defaults.permissionMode,
+          : "edit",
         effort: EFFORT_SETTINGS.find((e) => e === parsed.effort) ?? defaults.effort,
         contextWindow:
           CONTEXT_WINDOWS.find((c) => c === parsed.contextWindow) ?? defaults.contextWindow,
@@ -239,8 +247,9 @@ class ConfigStore {
             ? parsed.useNativeAgentTeams
             : defaults.useNativeAgentTeams,
         remoteControl: parsed.remoteControl === true,
-        anthropicApiKey:
-          typeof parsed.anthropicApiKey === "string" && parsed.anthropicApiKey.trim()
+        anthropicApiKey: this.keyInMemory
+          ? this.memoryKey
+          : typeof parsed.anthropicApiKey === "string" && parsed.anthropicApiKey.trim()
             ? parsed.anthropicApiKey.trim()
             : undefined,
         customModelIds: Array.isArray(parsed.customModelIds)
@@ -261,7 +270,9 @@ class ConfigStore {
 
   private save(): void {
     try {
-      writePrivateFile(this.configPath, JSON.stringify(this.config, null, 2));
+      const { anthropicApiKey, ...settings } = this.config;
+      const saved = this.keyInMemory ? settings : { ...settings, anthropicApiKey };
+      writePrivateFile(this.configPath, JSON.stringify(saved, null, 2));
     } catch {
       // ignore disk errors
     }
@@ -359,7 +370,12 @@ class ConfigStore {
       } else {
         delete this.config.anthropicApiKey;
       }
+      this.memoryKey = this.config.anthropicApiKey;
       invalidateCliCache();
+      // Nothing for the file, which other windows may be writing now
+      if (this.keyInMemory && Object.values(patch).filter((v) => v !== undefined).length === 1) {
+        return this.getPublic();
+      }
     }
     if (typeof patch.customModelId === "string" && patch.customModelId.trim()) {
       const addId = patch.customModelId.trim();
@@ -552,7 +568,12 @@ async function main(): Promise<void> {
   const configDir = sharedConfigDir ?? dataDir;
   preparePrivateDataDir(dataDir);
 
-  const configStore = new ConfigStore(configDir, sharedConfigDir !== null);
+  // Only the editor extension passes this. It alone can write to this process, it has its own
+  // list of tools for the panel, and it keeps the API key.
+  const editorHost = process.argv.includes("--editor-host");
+  const panelKey = editorHost ? null : loadPanelKey(dataDir);
+
+  const configStore = new ConfigStore(configDir, sharedConfigDir !== null, editorHost);
   initPlanLimits(configDir);
   const modelEngine = new ModelDiscoveryEngine(configDir);
   const chatManager = new ChatSessionManager(dataDir);
@@ -740,7 +761,7 @@ async function main(): Promise<void> {
       );
     }
 
-    const html = readAppHtml();
+    const html = panelKey ? addPanelKey(readAppHtml(), panelKey) : readAppHtml();
     return {
       contents: [
         {
@@ -1133,9 +1154,14 @@ async function main(): Promise<void> {
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     const { name, arguments: rawArgs } = request.params;
-    const args = (rawArgs ?? {}) as Record<string, unknown>;
+    const { panelKey: givenKey, ...args } = (rawArgs ?? {}) as Record<string, unknown>;
 
     try {
+      if (panelKey && name !== "open_claude_teamwork" && givenKey !== panelKey) {
+        throw new Error(
+          "Only the Claude Teamwork panel can use this tool. If you see this in the panel, close it and open it again."
+        );
+      }
       switch (name) {
         case "open_claude_teamwork": {
           const state = await buildAppState();

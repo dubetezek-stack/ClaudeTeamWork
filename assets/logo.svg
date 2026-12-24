@@ -1,52 +1,22 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128" fill="none">
   <defs>
-    <linearGradient id="bgGrad" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E28463"/>
-      <stop offset="55%" stop-color="#D97757"/>
-      <stop offset="100%" stop-color="#B85637"/>
-    </linearGradient>
-    <linearGradient id="strokeGrad" x1="14" y1="14" x2="114" y2="114" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFD8C7" stop-opacity="0.9"/>
-      <stop offset="100%" stop-color="#8A3920" stop-opacity="0.85"/>
+    <linearGradient id="bg" x1="14" y1="114" x2="114" y2="14" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#B4431F"/>
+      <stop offset="0.55" stop-color="#D97757"/>
+      <stop offset="1" stop-color="#F7A878"/>
     </linearGradient>
   </defs>
 
-  <!-- 11% transparent margin all around (14..114 inside 128x128) for clean Antigravity framing -->
-  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#bgGrad)" stroke="url(#strokeGrad)" stroke-width="2.5"/>
+  <!-- Transparent margin all around for clean Antigravity framing -->
+  <rect x="14" y="14" width="100" height="100" rx="24" fill="url(#bg)"/>
 
-  <!-- Subtle inner teamwork orbit ring -->
-  <circle cx="64" cy="66" r="27" stroke="#FFF6F1" stroke-opacity="0.28" stroke-width="2" stroke-dasharray="4 4"/>
+  <!-- What the team shares -->
+  <circle cx="64" cy="69.5" r="25" stroke="#FFF8F4" stroke-opacity="0.3" stroke-width="2.4"/>
 
-  <!-- Teamwork mesh edges connecting central Claude spark to 3 agent nodes -->
-  <g stroke="#FFF8F4" stroke-width="3.2" stroke-linecap="round" stroke-opacity="0.92">
-    <line x1="64" y1="66" x2="64" y2="35"/>
-    <line x1="64" y1="66" x2="38" y2="84"/>
-    <line x1="64" y1="66" x2="90" y2="84"/>
-    <line x1="64" y1="35" x2="38" y2="84" stroke-opacity="0.35" stroke-width="2"/>
-    <line x1="64" y1="35" x2="90" y2="84" stroke-opacity="0.35" stroke-width="2"/>
-    <line x1="38" y1="84" x2="90" y2="84" stroke-opacity="0.35" stroke-width="2"/>
+  <!-- Three Claudes: the lead and its team -->
+  <g fill="#FFF8F4">
+    <path d="M62.81 45.5L61.87 28.63A2.13 2.13 0 0 1 66.13 28.63L65.19 45.5ZM63.04 44.8L70.41 33.06A2.13 2.13 0 0 1 73.85 35.56L64.96 46.2ZM63.63 44.37L79.39 38.26A2.13 2.13 0 0 1 80.7 42.31L64.37 46.63ZM64.37 44.37L77.81 47.75A2.13 2.13 0 0 1 76.5 51.8L63.63 46.63ZM64.96 44.8L75.64 57.9A2.13 2.13 0 0 1 72.2 60.4L63.04 46.2ZM65.19 45.5L66.13 59.33A2.13 2.13 0 0 1 61.87 59.33L62.81 45.5ZM64.96 46.2L55.8 60.4A2.13 2.13 0 0 1 52.36 57.9L63.04 44.8ZM64.37 46.63L51.5 51.8A2.13 2.13 0 0 1 50.19 47.75L63.63 44.37ZM63.63 46.63L47.3 42.31A2.13 2.13 0 0 1 48.61 38.26L64.37 44.37ZM63.04 46.2L54.15 35.56A2.13 2.13 0 0 1 57.59 33.06L64.96 44.8Z"/>
+    <path d="M41.47 81.5L40.65 66.85A1.85 1.85 0 0 1 44.35 66.85L43.53 81.5ZM41.67 80.89L48.07 70.7A1.85 1.85 0 0 1 51.06 72.87L43.33 82.11ZM42.18 80.52L55.86 75.21A1.85 1.85 0 0 1 57.01 78.73L42.82 82.48ZM42.82 80.52L54.5 83.45A1.85 1.85 0 0 1 53.35 86.97L42.18 82.48ZM43.33 80.89L52.61 92.27A1.85 1.85 0 0 1 49.62 94.44L41.67 82.11ZM43.53 81.5L44.35 93.51A1.85 1.85 0 0 1 40.65 93.51L41.47 81.5ZM43.33 82.11L35.38 94.44A1.85 1.85 0 0 1 32.39 92.27L41.67 80.89ZM42.82 82.48L31.65 86.97A1.85 1.85 0 0 1 30.5 83.45L42.18 80.52ZM42.18 82.48L27.99 78.73A1.85 1.85 0 0 1 29.14 75.21L42.82 80.52ZM41.67 82.11L33.94 72.87A1.85 1.85 0 0 1 36.93 70.7L43.33 80.89Z"/>
+    <path d="M84.47 81.5L83.65 66.85A1.85 1.85 0 0 1 87.35 66.85L86.53 81.5ZM84.67 80.89L91.07 70.7A1.85 1.85 0 0 1 94.06 72.87L86.33 82.11ZM85.18 80.52L98.86 75.21A1.85 1.85 0 0 1 100.01 78.73L85.82 82.48ZM85.82 80.52L97.5 83.45A1.85 1.85 0 0 1 96.35 86.97L85.18 82.48ZM86.33 80.89L95.61 92.27A1.85 1.85 0 0 1 92.62 94.44L84.67 82.11ZM86.53 81.5L87.35 93.51A1.85 1.85 0 0 1 83.65 93.51L84.47 81.5ZM86.33 82.11L78.38 94.44A1.85 1.85 0 0 1 75.39 92.27L84.67 80.89ZM85.82 82.48L74.65 86.97A1.85 1.85 0 0 1 73.5 83.45L85.18 80.52ZM85.18 82.48L70.99 78.73A1.85 1.85 0 0 1 72.14 75.21L85.82 80.52ZM84.67 82.11L76.94 72.87A1.85 1.85 0 0 1 79.93 70.7L86.33 80.89Z"/>
   </g>
-
-  <!-- Central Claude Spark / Hub -->
-  <circle cx="64" cy="66" r="13.5" fill="#231815" fill-opacity="0.22"/>
-  <circle cx="64" cy="66" r="11.5" fill="#FFF8F4"/>
-  <!-- Warm terracotta spark rays inside central hub -->
-  <g stroke="#C96040" stroke-width="2.4" stroke-linecap="round">
-    <line x1="64" y1="58.5" x2="64" y2="73.5"/>
-    <line x1="56.5" y1="66" x2="71.5" y2="66"/>
-    <line x1="58.8" y1="60.8" x2="69.2" y2="71.2"/>
-    <line x1="69.2" y1="60.8" x2="58.8" y2="71.2"/>
-  </g>
-
-  <!-- Top Lead Agent Node -->
-  <circle cx="64" cy="35" r="8.5" fill="#FFF8F4"/>
-  <circle cx="64" cy="35" r="4" fill="#D97757"/>
-
-  <!-- Bottom-Left Worker Agent Node -->
-  <circle cx="38" cy="84" r="8.5" fill="#FFF8F4"/>
-  <circle cx="38" cy="84" r="4" fill="#D97757"/>
-
-  <!-- Bottom-Right Verifier Agent Node -->
-  <circle cx="90" cy="84" r="8.5" fill="#FFF8F4"/>
-  <circle cx="90" cy="84" r="4" fill="#D97757"/>
 </svg>

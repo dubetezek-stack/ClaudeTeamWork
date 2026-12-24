@@ -212,6 +212,15 @@ export function buildEnrichedEnv(
   return env;
 }
 
+/**
+ * The key saved in Settings, for a CLI that runs an agent. The second variable makes Claude Code
+ * leave credentials out of the commands, hooks and MCP servers it starts, which could read it.
+ */
+export function apiKeyEnv(configuredApiKey: string | undefined): Record<string, string> {
+  const key = configuredApiKey?.trim();
+  return key ? { ANTHROPIC_API_KEY: key, CLAUDE_CODE_SUBPROCESS_ENV_SCRUB: "1" } : {};
+}
+
 export function isFile(filePath: string): boolean {
   try {
     return fs.statSync(filePath).isFile();

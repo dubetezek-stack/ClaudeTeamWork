@@ -47,6 +47,7 @@ import {
 } from "./gemini";
 import { keepAwake } from "./keep-awake";
 import {
+  apiKeyEnv,
   INSTALL_COMMANDS,
   isWindows,
   killProcessTree,
@@ -261,7 +262,7 @@ const WORKING_RULES = [
 ];
 
 /** The user may be away, and a worker that waits for an answer holds up the team. */
-const COMMANDS_ASK_RULE = `- In this run a worker's commands may stop until the user approves them. Give workers only the commands their task cannot do without, and leave checks, builds and installs to @verifier, who does not have to ask. So keep "verify" true when the work needs one of them.`;
+const COMMANDS_ASK_RULE = `- In this run commands may stop until the user approves them, also those of @verifier. Give workers only the commands their task cannot do without, and leave checks, builds and installs to @verifier, so that the user is asked once. So keep "verify" true when the work needs one of them.`;
 
 const MAX_EARLIER_REQUESTS_CHARS = 3_000;
 
@@ -724,8 +725,12 @@ interface MemberTurnOptions {
   member: TeamMember;
   prompt: string;
   allowedTools: string;
-  /** Set for workers only: the lead and the verifier always have the same tools. */
+  /** Set for who works, and for a verifier that must ask before its commands. */
   permissionMode?: PermissionMode;
+  /** The tools the agent has at all, when they are not those of `permissionMode`. */
+  availableTools?: string;
+  /** Tools that are refused without asking. */
+  deniedTools?: string[];
   binaryPath: string;
   configuredApiKey?: string;
   resumeSession?: boolean;
@@ -734,6 +739,13 @@ interface MemberTurnOptions {
   /** A step of the pipeline, whose conversation is kept for Resume. */
   inPipeline?: boolean;
 }
+
+type MemberAccess = Pick<
+  MemberTurnOptions,
+  "allowedTools" | "permissionMode" | "availableTools" | "deniedTools"
+>;
+
+const EDIT_TOOLS = ["Edit", "Write", "NotebookEdit"];
 
 /** What the steps of a pipeline have in common. */
 type StepAccess = Pick<
@@ -778,7 +790,7 @@ function canRunCommands(mode: PermissionMode): boolean {
 }
 
 /** What a worker may do in this permission mode. */
-function workerAccess(mode: PermissionMode) {
+function workerAccess(mode: PermissionMode): MemberAccess {
   return { allowedTools: allowedToolsForMode(mode), permissionMode: mode };
 }
 
@@ -830,9 +842,16 @@ function skipVerifier(verifier: TeamMember, reason: string): void {
   verifier.summary = undefined;
 }
 
-/** The verifier runs checks, except in a run that may only read. */
-function verifierTools(mode: PermissionMode): string {
-  return mode === "plan" ? allowedToolsForMode("plan") : "Read,Glob,Grep,Bash";
+/**
+ * The verifier runs checks, except in a run that may only read. Its commands need the same
+ * approval as those of the workers, and it never edits.
+ */
+function verifierAccess(mode: PermissionMode): MemberAccess {
+  const reads = allowedToolsForMode("plan");
+  if (mode === "plan") return { allowedTools: reads };
+  const tools = `${reads},Bash`;
+  if (!asksUser(mode)) return { allowedTools: tools };
+  return { allowedTools: reads, permissionMode: mode, availableTools: tools, deniedTools: EDIT_TOOLS };
 }
 
 const ACTIVE_STATUSES: TeamRunStatus[] = ["planning", "executing", "verifying", "fixing"];
@@ -1353,7 +1372,7 @@ export class TeamworkEngine {
         ...(canRunCommands(record.run.permissionMode)
           ? []
           : [
-              `- In this run you cannot run commands, not even in "leadTask", but @verifier may. So keep "verify" true when the work needs a check, a build or an install.`,
+              `- In this run no agent can run commands or change files, not even in "leadTask" or @verifier. Plan only work that can be done by reading.`,
             ]),
         ...teamSizeRules(Boolean(record.run.splitSimple)),
         ...(cheaperWorkers.length > 0 ? splitModelRules(cheaperWorkers, record.run.workerModel) : []),
@@ -2155,6 +2174,11 @@ export class TeamworkEngine {
         `- Look for regressions: existing behavior removed or changed by accident, edge cases, and saved data or settings from older versions.`,
         `- Run the project's full typecheck, build and tests when they exist. Tell failures caused by this work from older ones, without discarding or stashing changes.`,
         `- Cut long command output (e.g. \`| tail -n 40\`) but keep the exit status (\`set -o pipefail\`).`,
+        ...(asksUser(record.run.permissionMode)
+          ? [
+              `- A command may wait until the user approves it, so run only those the checks need. If one is refused, do not try it another way: check what you can by reading, and say under **Attention** what was not run.`,
+            ]
+          : []),
         `- Make independent tool calls together in one step, and run each full check once. Do not build new test tools when existing tests cover the change.`,
         `- If everything satisfies the goal and briefs, start your response with "[verified]" followed by the report described below.`,
         record.run.fixRound < 1
@@ -2179,7 +2203,7 @@ export class TeamworkEngine {
         step: `audit ${record.run.fixRound} ${editsBefore}`,
         continuePrompt: `Finish the audit, then reply with your complete final report in the format you were asked for, starting with one of its tags.`,
         prompt: async () => verifierPrompt(await changedCode()),
-        allowedTools: verifierTools(record.run.permissionMode),
+        ...verifierAccess(record.run.permissionMode),
         binaryPath: access.binaryPath,
         configuredApiKey: access.configuredApiKey,
         resumeSession: false,
@@ -2438,6 +2462,8 @@ export class TeamworkEngine {
       prompt,
       allowedTools,
       permissionMode,
+      availableTools = permissionMode ? availableToolsForMode(permissionMode) : allowedTools,
+      deniedTools,
       binaryPath,
       configuredApiKey,
       resumeSession = true,
@@ -2450,7 +2476,7 @@ export class TeamworkEngine {
     const args: string[] = [
       "-p",
       ...(asks
-        ? approvalArgs(record.grants)
+        ? approvalArgs(record.grants, deniedTools)
         : keepsInput
           ? ["--input-format", "stream-json"]
           : [promptArg(prompt)]),
@@ -2463,7 +2489,7 @@ export class TeamworkEngine {
     if (record.files?.length) {
       args.push("--add-dir", path.join(this.attachmentsDir, record.run.id));
     }
-    args.push("--allowedTools", allowedTools, ...readOnlyArgs(allowedTools));
+    args.push("--allowedTools", allowedTools, ...readOnlyArgs(availableTools));
 
     if (resumeSession && member.claudeSessionId) {
       args.push("--resume", member.claudeSessionId);
@@ -2471,16 +2497,14 @@ export class TeamworkEngine {
     args.push(...modelArgs(member), ...modeArgs(permissionMode));
     args.push(...contextArgs(record.run.contextWindow));
     if (record.run.economy) {
-      args.push(...leanArgs(permissionMode ? availableToolsForMode(permissionMode) : allowedTools));
+      args.push(...leanArgs(availableTools));
     }
 
     const extraEnv: Record<string, string | undefined> = {};
     if (record.run.useNativeAgentTeams) {
       extraEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS = "1";
     }
-    if (configuredApiKey && configuredApiKey.trim()) {
-      extraEnv.ANTHROPIC_API_KEY = configuredApiKey.trim();
-    }
+    Object.assign(extraEnv, apiKeyEnv(configuredApiKey));
 
     return this.runCliTurn(opts, (out, hasText) => {
       const handleBlock = (blk: Record<string, unknown>) => {
@@ -3049,7 +3073,9 @@ export class TeamworkEngine {
 
       const access = works
         ? workerAccess(run.permissionMode)
-        : { allowedTools: member.role === "lead" ? "Read,Glob,Grep" : verifierTools(run.permissionMode) };
+        : member.role === "lead"
+          ? { allowedTools: "Read,Glob,Grep" }
+          : verifierAccess(run.permissionMode);
 
       const followUpPrompt = [
         `[TEAMWORK_ROLE: @${member.name}]`,

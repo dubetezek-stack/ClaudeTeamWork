@@ -167,7 +167,7 @@ const PERMISSION_MODES: Array<{
     mode: "edit",
     label: "Edit Files",
     shortLabel: "Edit",
-    tip: "Changes files. Asks before running commands.",
+    tip: "Changes project files. Asks before running commands.",
     icon: ["M5 4.5 1.75 8 5 11.5", "M11 4.5 14.25 8 11 11.5", "M9.25 3 6.75 13"],
   },
   {
@@ -1653,7 +1653,7 @@ class ClaudeTeamworkUI {
       menu.appendChild(item);
       return item;
     });
-    this.modeMenuNote = el("div", "cc-mode-menu-note", "The verifier can run commands for its checks in every mode.");
+    this.modeMenuNote = el("div", "cc-mode-menu-note", "The verifier follows this mode too: in Edit, it asks before running a command.");
     this.modeMenuNote.setAttribute("role", "note");
     menu.appendChild(this.modeMenuNote);
     // Stays at the bottom while part of the menu is hidden below it
@@ -1691,7 +1691,7 @@ class ClaudeTeamworkUI {
     this.modeMenu.classList.toggle("is-hidden", !open);
     this.modeCycleBtn.setAttribute("aria-expanded", String(open));
     if (open) {
-      // Anchored to the whole input, so it fits a narrow panel
+      // Inside the input of the open tab; its place on the window comes from the button
       this.modelDockEl(this.activeTab).appendChild(this.modeMenu);
       this.modeMenuNote.classList.toggle("is-hidden", this.activeTab !== "teamwork");
       this.placeModeMenu();
@@ -1704,17 +1704,21 @@ class ClaudeTeamworkUI {
   }
 
   /**
-   * Fixed to the window, because the view would cut it: over the header there
-   * is room for every mode, even on a short panel.
+   * Just above its button and aligned to its right side, but always inside the window.
+   * Fixed, because the view would cut it: over the header there is room for every mode,
+   * even on a short panel.
    */
   private placeModeMenu(): void {
     if (this.modeMenu.classList.contains("is-hidden")) return;
-    const dock = this.modelDockEl(this.activeTab).getBoundingClientRect();
+    const button = this.modeCycleBtn.getBoundingClientRect();
+    const room = document.documentElement.clientWidth;
+    const width = Math.min(370, room - 20);
+    const left = Math.min(Math.max(10, button.right - width), room - width - 10);
     const { style } = this.modeMenu;
-    style.left = `${dock.left + 10}px`;
-    style.width = `${Math.min(370, dock.width - 20)}px`;
-    style.bottom = `${window.innerHeight - dock.top + 4}px`;
-    style.maxHeight = `${Math.max(0, dock.top - 10)}px`;
+    style.left = `${left}px`;
+    style.width = `${width}px`;
+    style.bottom = `${window.innerHeight - button.top + 6}px`;
+    style.maxHeight = `${Math.max(0, button.top - 16)}px`;
     this.updateModeMenuMore();
   }
 
@@ -4487,7 +4491,7 @@ class ClaudeTeamworkUI {
       if (!k) return;
       apiInput.value = "";
       await this.saveConfigPatch({ anthropicApiKey: k });
-      this.showToast("Anthropic API key saved securely on server.");
+      this.showToast("Anthropic API key saved.");
     });
     apiRow.append(apiInput, saveKeyBtn);
 

@@ -183,15 +183,17 @@ The same in the **Code** and **Teamwork** tabs. In Teamwork, attached files are 
 | Mode | What Claude can do |
 |---|---|
 | Plan | Reads the project and proposes, without changing files |
-| Edit | Changes files, and asks you before running a command or using another tool |
+| Edit | Changes the files of the project, and asks you before changing one outside it, running a command or using another tool |
 | Auto | Changes files, and Claude decides which commands are safe to run. The others are blocked, or you are asked |
 | Full | Does everything without asking, also outside the project |
 
 The question appears above the input box, with the command in full. **Allow once** covers that request only. **Allow in this chat** (or **team**) also covers the next requests of the kind shown on the button, and is forgotten with the chat. After **Deny**, Claude goes on without it. While a question is open, the agent waits and spends no tokens.
 
-In **Teamwork**, `@verifier` can run commands for its checks in every mode.
+In **Teamwork**, `@verifier` follows the mode too: in **Edit** it asks before each command, in **Auto** Claude decides which are safe, and in **Plan** it runs none. It never edits files. When it asks, choose **Allow in this team** to approve that kind of command for the whole team.
 
-**Auto** needs a Claude plan and a model that support it. Without them, choose **Edit** or **Full**.
+An Anthropic API key saved in **Settings** (optional) stays in the encrypted storage of the editor, and Claude Code keeps it, and other credentials in environment variables, out of the commands that agents run. The MCP plugin has no such storage: there the key is in a file that only your user can read.
+
+**Auto** is the default of a new installation; a mode you already chose is kept. It needs a Claude plan and a model that support it. Without them, Claude asks you, as in **Edit**.
 
 ### Voice
 
@@ -294,10 +296,12 @@ On the other computer:
 
 Installed copies (1.26.0 or newer) update themselves to the latest [GitHub release](https://github.com/dubetezek-stack/ClaudeTeamWork/releases).
 
-1. Raise `version` in `extension/package.json`, commit and push.
+Releases come only from the `master` branch. Only the owner of the repository can push to it, merge into it, or create, move and delete `v*` tags (GitHub rulesets). Everyone else opens a pull request.
+
+1. Raise `version` in `extension/package.json`, commit, and bring the change to `master`: `git push GitHubDev main main:master`.
 2. Push a tag with the same number: `git tag v1.26.0`, then `git push GitHubDev v1.26.0`.
 
-`.github/workflows/release.yml` then runs the tests, builds the VSIX on a Mac (needed for voice) and publishes the release. It stops if the tag and the version differ.
+`.github/workflows/release.yml` then runs the tests, builds the VSIX on a Mac (needed for voice) and publishes the release. It stops if the tag and the version differ, or if the commit is not in `master`.
 
 To do it by hand, run `npm run export:extension` and attach `release/claude-teamwork.vsix` to a new release with that tag. A draft or pre-release is not installed. Copies never go back to an older version: to undo a release, publish a newer one.
 

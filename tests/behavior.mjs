@@ -299,8 +299,8 @@ const tests = {
     assert.deepEqual(models("verifier"), ["sonnet", "sonnet"]);
     for (const call of r.calls()) {
       assert.equal(flag(call, "--effort"), "medium");
-      const asks = !["lead", "verifier"].includes(call.role);
-      assert.equal(flag(call, "--tools"), flag(call, "--allowedTools") + (asks ? ",Bash" : ""));
+      const tools = { lead: "Read,Glob,Grep", verifier: "Read,Glob,Grep,Bash" }[call.role];
+      assert.equal(flag(call, "--tools"), tools ?? "Read,Edit,Write,Glob,Grep,Bash");
       assert.ok(call.args.includes("--strict-mcp-config"));
     }
   },
@@ -719,7 +719,7 @@ const tests = {
     assert.equal(resumed.costUsd, 0);
     assert.equal(resumed.tokens.output, 3);
   },
-  async "auto mode is passed to workers only, and commands stay out of the allow list"() {
+  async "auto mode is passed to workers and verifier, and commands stay out of the allow list"() {
     for (const economy of [false, true]) {
       const r = start(`auto-${economy}`, { verifier: [{ text: "[fix:@w1] typo" }, {}] }, { permissionMode: "auto", economy });
       assert.equal((await r.finish()).status, "done");
@@ -728,11 +728,16 @@ const tests = {
       assert.equal(r.calls("w1").length + r.calls("w2").length, 4);
       for (const call of [...r.calls("w1"), ...r.calls("w2")]) {
         assert.equal(flag(call, "--permission-mode"), "auto");
-        assert.equal(flag(call, "--allowedTools"), "Read,Edit,Write,Glob,Grep");
+        assert.equal(flag(call, "--allowedTools"), "Read,Edit(./**),Glob,Grep");
         assert.equal(flag(call, "--tools"), economy ? "Read,Edit,Write,Glob,Grep,Bash" : undefined);
         assert.equal(call.args.includes("--strict-mcp-config"), economy);
       }
-      for (const call of [...r.calls("lead"), ...r.calls("verifier")]) {
+      for (const call of r.calls("verifier")) {
+        assert.equal(flag(call, "--permission-mode"), "auto");
+        assert.equal(flag(call, "--allowedTools"), "Read,Glob,Grep");
+        assert.equal(flag(call, "--tools"), economy ? "Read,Glob,Grep,Bash" : undefined);
+      }
+      for (const call of r.calls("lead")) {
         assert.ok(!call.args.includes("--permission-mode"));
         assert.equal(flag(call, "--tools"), economy ? flag(call, "--allowedTools") : undefined);
       }
@@ -1198,7 +1203,7 @@ const tests = {
     assert.equal(plan.resume, null);
     assert.equal(flag(plan, "--allowedTools"), "Read,Glob,Grep");
     assert.equal(work.resume, "s-lead");
-    assert.ok(flag(work, "--allowedTools").split(",").includes("Edit"));
+    assert.ok(flag(work, "--allowedTools").includes("Edit(./**)"));
     assert.deepEqual(r.poll().members.map((m) => [m.name, m.status]), [["lead", "done"], ["verifier", "skipped"]]);
     assert.match(r.poll().board.at(-1).text, /changed the title/);
   },
@@ -1240,7 +1245,7 @@ const tests = {
     for (const part of [/Workspace directory: /, /User Goal: goal/, /Change the title in a\.txt/]) {
       assert.match(work.prompt, part);
     }
-    assert.ok(flag(work, "--allowedTools").split(",").includes("Edit"));
+    assert.ok(flag(work, "--allowedTools").includes("Edit(./**)"));
     assert.deepEqual([fix.resume, flag(fix, "--model"), flag(fix, "--effort")], ["s-lead", "opus", "medium"]);
     const { leadPlan } = run;
     assert.deepEqual(
@@ -1317,7 +1322,7 @@ const tests = {
     const reply = r.calls()[2];
     assert.match(reply.prompt, /use blue/);
     assert.equal(reply.resume, "s-lead");
-    assert.ok(flag(reply, "--allowedTools").split(",").includes("Edit"));
+    assert.ok(flag(reply, "--allowedTools").includes("Edit(./**)"));
     assert.match(r.member("lead").summary, /used blue/);
     assert.equal(r.member("verifier").status, "skipped");
   },

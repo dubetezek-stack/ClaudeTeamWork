@@ -11,6 +11,7 @@ import { canChoose, chatCeiling, chatFloor, chatOptions, choiceForMessage, conte
 import { AGY_ENV, geminiArgs, GeminiTurnReader, locateAgyBinary } from "./gemini";
 import { keepAwake } from "./keep-awake";
 import {
+  apiKeyEnv,
   ensurePrivateDir,
   INSTALL_COMMANDS,
   isWindows,
@@ -1195,9 +1196,7 @@ export class ChatSessionManager {
     if (lean) args.push(...leanArgs(availableToolsForMode(mode)));
 
     const extraEnv: Record<string, string | undefined> = {};
-    if (configuredApiKey && configuredApiKey.trim()) {
-      extraEnv.ANTHROPIC_API_KEY = configuredApiKey.trim();
-    }
+    Object.assign(extraEnv, apiKeyEnv(configuredApiKey));
 
     const newTurn = (text: string) => ({
       prompt: text,
