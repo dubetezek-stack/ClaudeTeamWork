@@ -95,6 +95,10 @@ export interface ChatSessionSummary {
   interrupted?: boolean;
   /** Its page in Remote Control; https only. */
   remoteUrl?: string;
+  /** The running turn is on a cheaper model than the selected one. */
+  pick?: ModelPick;
+  /** Efficiency mode is choosing the model for the message. */
+  choosing?: boolean;
 }
 
 export interface ChatItemAttachment {
@@ -133,6 +137,26 @@ export interface ChatStreamItem {
   attachments?: ChatItemAttachment[];
   /** Set on what Gemini wrote; absent means Claude. */
   provider?: "gemini";
+  pick?: ModelPick;
+}
+
+/** Efficiency mode ran a message below the selected model (`from`) or effort. */
+export interface ModelPick {
+  model: string;
+  effort: string;
+  from: string;
+  fromEffort: string;
+}
+
+function normalizePick(raw: unknown): ModelPick | undefined {
+  const r = asRecord(raw);
+  const pick = {
+    model: asString(r.model),
+    effort: asString(r.effort),
+    from: asString(r.from),
+    fromEffort: asString(r.fromEffort),
+  };
+  return pick.model && pick.from ? pick : undefined;
 }
 
 export interface ChatPollResponse {
@@ -406,6 +430,8 @@ export function normalizeSessionSummary(raw: unknown): ChatSessionSummary {
     canResume: r.canResume === true,
     interrupted: r.interrupted === true,
     remoteUrl: asHttpsUrl(r.remoteUrl),
+    pick: normalizePick(r.pick),
+    choosing: r.choosing === true,
   };
 }
 
@@ -609,6 +635,7 @@ export function normalizeChatItem(raw: unknown, fallbackSeq: number): ChatStream
     diff: typeof r.diff === "string" ? r.diff : undefined,
     output: typeof r.output === "string" ? r.output : undefined,
     isError: asBool(r.isError, false),
+    pick: normalizePick(r.pick),
     costUsd:
       typeof r.costUsd === "number"
         ? r.costUsd

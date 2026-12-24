@@ -252,6 +252,14 @@ function limitRules(
 }
 
 /** Counts what one CLI process spends. `resumed` is true when it continues a conversation. */
+/** How many tokens the conversation had in this call to the model; 0 when the event does not say. */
+export function contextTokensOf(evt: JsonObject): number {
+  const { usage } = asObject(evt.message);
+  if (evt.type !== "assistant" || !usage) return 0;
+  const { input, output, cacheRead, cacheWrite } = fromApiUsage(usage);
+  return input + output + cacheRead + cacheWrite;
+}
+
 export class UsageMeter {
   private readonly byMessage = new Map<string, TokenUsage>();
   private settled = NO_USAGE;

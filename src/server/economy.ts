@@ -7,6 +7,7 @@ import {
   EFFORT_SETTINGS,
   type ContextWindow,
   type EffortSetting,
+  type ModelPick,
   type PermissionMode,
   type TaskDifficulty,
 } from "./types";
@@ -135,17 +136,63 @@ export function strongerModel(model: string, ceiling = PLANNER.model): string {
   return capModel(next, ceiling);
 }
 
-export function chooseForChat(
-  mode: PermissionMode,
-  effort?: EffortSetting,
+/** The selected model and effort: the most a chat may use, and what it uses until that model picks less. */
+export function chatCeiling(selected?: string, effort?: EffortSetting): ModelChoice {
+  return withEffort({ ...PLANNER, model: ceilingModel(selected) }, effort);
+}
+
+/** What the selected model may pick for a message; `keep` is itself. */
+export function chatOptions(ceiling: ModelChoice): { models: string[]; efforts: EffortSetting[] } {
+  return {
+    models: [...FAMILIES.slice(0, Math.max(0, rank(ceiling.model))), "keep"],
+    efforts: EFFORTS.slice(0, EFFORTS.indexOf(ceiling.effort) + 1),
+  };
+}
+
+/** Above this, writing the conversation into the cache of another model costs more than it saves. */
+const CHEAP_SWITCH_TOKENS = 30_000;
+/** The cheapest model has a smaller window than the others. */
+const MAX_SWITCH_TOKENS = 150_000;
+const CACHE_MS = 60 * 60_000;
+
+/** The weakest model a chat may go down to now, or undefined when any will do. */
+export function chatFloor(
+  chat: { model: string; contextTokens: number; idleMs: number },
   selected?: string
-): ModelChoice {
+): string | undefined {
+  const { contextTokens, idleMs } = chat;
+  const stays =
+    contextTokens > MAX_SWITCH_TOKENS || (contextTokens > CHEAP_SWITCH_TOKENS && idleMs < CACHE_MS);
+  if (!stays) return undefined;
   const ceiling = ceilingModel(selected);
-  const choice =
-    mode === "plan"
-      ? { ...PLANNER, model: ceiling }
-      : { ...WORKER_CHOICE.normal, model: capModel(WORKER_CHOICE.normal.model, ceiling) };
-  return withEffort(choice, effort);
+  return rank(chat.model) < 0 ? ceiling : capModel(chat.model, ceiling);
+}
+
+/** Whether there is a weaker model to pick for the message. */
+export function canChoose(ceiling: ModelChoice, floor: string | undefined): boolean {
+  return rank(ceiling.model) > 0 && floor !== ceiling.model;
+}
+
+/** The pick of the selected model, never above the ceiling nor on a model below the floor. */
+export function choiceForMessage(
+  pick: Partial<ModelChoice>,
+  ceiling: ModelChoice,
+  floor?: string
+): ModelChoice {
+  let model = pick.model && pick.model !== "keep" ? capModel(pick.model, ceiling.model) : ceiling.model;
+  if (floor && rank(model) < rank(floor)) model = floor;
+  const effort = pick.effort ?? ceiling.effort;
+  return {
+    model,
+    effort: EFFORTS.indexOf(effort) > EFFORTS.indexOf(ceiling.effort) ? ceiling.effort : effort,
+  };
+}
+
+/** What to tell the user when a message runs below the selected model or effort. */
+export function loweredFrom(choice: ModelChoice, ceiling: ModelChoice): ModelPick | undefined {
+  const { model, effort } = choice;
+  if (model === ceiling.model && effort === ceiling.effort) return undefined;
+  return { model, effort, from: ceiling.model, fromEffort: ceiling.effort };
 }
 
 /**

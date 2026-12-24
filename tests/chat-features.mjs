@@ -44,9 +44,13 @@ const prompt = viaStdin
   : args[args.indexOf("-p") + 1];
 const resume = args.includes("--resume") ? args[args.indexOf("--resume") + 1] : null;
 const out = (o) => fs.writeSync(1, JSON.stringify({ session_id: resume || "mock-" + process.pid, ...o }) + "\\n");
+// The question of Efficiency mode, answered with the "rate=..." of the message
+const judged = args.includes("--system-prompt")
+  && (/rate=(\\w+)/.exec(prompt.split("<message>")[1]) || [0, "unsure"])[1].replace("_", " ");
 const answer = () => {
-  const text = "answer to: " + prompt;
-  out({ type: "assistant", message: { content: [{ type: "text", text }] } });
+  const text = judged || "answer to: " + prompt;
+  const size = Number((/size=(\\d+)/.exec(prompt) || [0, 0])[1]);
+  out({ type: "assistant", message: { ...(size && !judged && { id: "m1", usage: { input_tokens: size, output_tokens: 1 } }), content: [{ type: "text", text }] } });
   out({ type: "result", subtype: "success", result: text });
 };
 const wait = (name) => Number((new RegExp(name + "=(\\\\d+)").exec(prompt) || [0, 20])[1]);
@@ -613,7 +617,7 @@ const tests = {
     const { args } = c.calls()[0];
     assert.equal(args[args.indexOf("--permission-mode") + 1], "bypassPermissions");
   },
-  async "economy mode plans with Opus, edits with Sonnet, and leaves skills on for commands"() {
+  async "economy mode without a pick stays on the selected model, and leaves skills on for commands"() {
     const c = chat("economy", { economy: true });
     const id = c.send({ prompt: "one", permissionMode: "plan", model: "haiku" });
     await c.finish(id);
@@ -628,15 +632,72 @@ const tests = {
     }));
     assert.deepEqual(calls, [
       { model: "opus", effort: "medium", lean: true },
-      { model: "sonnet", effort: "medium", lean: true },
-      { model: "sonnet", effort: "medium", lean: false },
+      { model: "opus", effort: "medium", lean: true },
+      { model: "opus", effort: "medium", lean: false },
     ]);
+  },
+  async "in economy mode the selected model chooses, up to itself and its effort"() {
+    const opus = "claude-opus-5-6";
+    const c = chat("rated", { economy: true, model: opus, effort: "high" });
+    const judges = () => c.calls(fs.realpathSync(os.tmpdir())).filter((j) => j.args.includes("--system-prompt") && /rated-/.test(j.prompt));
+    const flag = ({ args }, name) => args[args.indexOf(name) + 1];
+    let id;
+    const run = async (prompt, permissionMode = "edit") => {
+      id = c.send({ prompt, permissionMode, sessionId: id });
+      const { items, session } = await c.finish(id);
+      assert.deepEqual(items.at(-1).pick, session.pick);
+      const call = c.calls().at(-1);
+      return [flag(call, "--model"), flag(call, "--effort"), session.pick];
+    };
+    const from = { from: opus, fromEffort: "high" };
+    assert.deepEqual(await run("rated-1 rate=haiku_low"), ["haiku", "low", { model: "haiku", effort: "low", ...from }]);
+    assert.deepEqual(await run("rated-2 rate=sonnet_high"), ["sonnet", "high", { model: "sonnet", effort: "high", ...from }]);
+    assert.deepEqual(await run("rated-3 rate=keep_high"), [opus, "high", undefined]);
+    assert.deepEqual(await run("rated-4 rate=keep_low"), [opus, "low", { model: opus, effort: "low", ...from }]);
+    // Above the limit, and no usable answer
+    assert.deepEqual(await run("rated-5 rate=keep_max"), [opus, "high", undefined]);
+    assert.deepEqual(await run("rated-6 rate=what", "plan"), [opus, "high", undefined]);
+
+    assert.equal(judges().length, 6);
+    assert.ok(judges().every((j) => flag(j, "--model") === opus));
+    assert.equal(flag(judges()[1], "--tools"), "");
+    assert.ok(judges()[1].args.includes("--strict-mcp-config") && judges()[1].args.includes("--no-session-persistence"));
+    assert.match(flag(judges()[1], "--system-prompt"), /\nhaiku - [^]*\nsonnet - [^]*\nkeep - [^]*: low, medium, high\n/);
+    assert.doesNotMatch(flag(judges()[1], "--system-prompt"), /\nopus - /);
+    assert.match(judges()[1].prompt, /<previous_message>\nrated-1[^]*<end_of_previous_answer>\nanswer to: rated-1/);
+    assert.match(judges()[5].prompt, /plan only/);
+
+    // A long conversation is not moved to a weaker model while it is in the cache
+    assert.equal((await run("rated-7 rate=keep_high size=50000"))[0], opus);
+    assert.equal((await run("rated-8 rate=haiku_low"))[0], opus);
+    assert.equal(judges().length, 7);
+
+    const plain = chat("unrated", { economy: true, model: opus, remoteControl: true });
+    await plain.finish(plain.send({ prompt: "rated-9 rate=haiku_low" }));
+    assert.equal(judges().length, 7);
+  },
+  async "a chat stopped while its model is chosen does not start"() {
+    const c = chat("stopchoice", { economy: true, model: "opus" });
+    const id = c.send({ prompt: "one rate=haiku_low delay=400" });
+    assert.equal(c.manager.pollSession(id).session.choosing, true);
+    c.manager.stopSession(id);
+    assert.equal(c.manager.pollSession(id).session.choosing, undefined);
+    await sleep(700);
+    assert.equal(c.calls().length, 0);
+    assert.equal(c.manager.pollSession(id).session.status, "stopped");
+
+    // A newer message takes the place of the one being rated
+    c.send({ prompt: "two rate=haiku_low delay=400", sessionId: id });
+    c.send({ prompt: "three rate=keep", sessionId: id });
+    await c.finish(id);
+    await sleep(500);
+    assert.deepEqual(c.calls().map((call) => [call.prompt, call.args[call.args.indexOf("--model") + 1]]), [["three rate=keep", "opus"]]);
   },
   async "in economy mode the selected model is the ceiling of the chat"() {
     for (const [model, plan, edit] of [
       ["claude-sonnet-5-6", "claude-sonnet-5-6", "claude-sonnet-5-6"],
       ["haiku", "haiku", "haiku"],
-      ["fable", "fable", "sonnet"],
+      ["fable", "fable", "fable"],
     ]) {
       const c = chat(`ceiling-${model}`, { economy: true, model });
       const id = c.send({ prompt: "one", permissionMode: "plan" });

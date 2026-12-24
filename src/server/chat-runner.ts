@@ -6,7 +6,8 @@ import readline from "node:readline";
 import { ApprovalDesk, approvalArgs, asksUser, userMessageLine } from "./approvals";
 import type { NativeSessionData } from "./claude-history";
 import { loadNativeSession } from "./claude-history";
-import { chooseForChat, contextArgs, leanArgs, modeArgs, modelArgs } from "./economy";
+import { judgePrompt, startJudge } from "./auto-model";
+import { canChoose, chatCeiling, chatFloor, chatOptions, choiceForMessage, contextArgs, loweredFrom, type ModelChoice, leanArgs, modeArgs, modelArgs } from "./economy";
 import { AGY_ENV, geminiArgs, GeminiTurnReader, locateAgyBinary } from "./gemini";
 import { keepAwake } from "./keep-awake";
 import {
@@ -22,7 +23,7 @@ import {
 } from "./platform";
 import { RemoteLink } from "./remote-link";
 import { summarizeToolCall } from "./tool-label";
-import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
+import { addUsage, contextTokensOf, latestPlanLimits, UsageMeter } from "./usage";
 import {
   allowedToolsForMode,
   availableToolsForMode,
@@ -265,6 +266,8 @@ export function toSessionSummary(rec: ChatSessionRecord): ChatSessionSummary {
       (rec.status === "stopped" || rec.status === "error") && lastUserMessage(rec) !== undefined,
     interrupted: rec.interrupted,
     remoteUrl: rec.remoteUrl,
+    pick: rec.pick,
+    choosing: rec.choosing,
   };
 }
 
@@ -578,6 +581,7 @@ export class ChatSessionManager {
         rec.liveText = undefined;
         rec.liveThinking = undefined;
         rec.liveTool = undefined;
+        rec.choosing = undefined;
         if (!Array.isArray(rec.items)) rec.items = [];
         this.sessions.set(rec.id, rec);
       }
@@ -613,6 +617,7 @@ export class ChatSessionManager {
           liveText: undefined,
           liveThinking: undefined,
           liveTool: undefined,
+          choosing: undefined,
         }));
       writePrivateFile(this.sessionsFilePath, JSON.stringify(list, null, 2));
     } catch {
@@ -675,7 +680,9 @@ export class ChatSessionManager {
     this.release(sessionId);
     this.live.delete(sessionId);
     const session = this.sessions.get(sessionId);
-    if (session) session.remoteUrl = undefined;
+    if (!session) return;
+    session.remoteUrl = undefined;
+    session.choosing = undefined;
   }
 
   /** Ends the process that only waits for a message, if there is one. */
@@ -721,8 +728,24 @@ export class ChatSessionManager {
     const permissionMode =
       input.permissionMode || session?.permissionMode || defaults.permissionMode || "edit";
     const economy = defaults.economy ?? false;
+    // Before the session changes, since it depends on what its last turn left in the cache
+    const floor =
+      economy && session?.claudeSessionId
+        ? chatFloor(
+            {
+              model: session.model,
+              // How long an imported conversation is only shows after its first turn here
+              contextTokens: session.contextTokens ?? (session.origin === "native" ? Infinity : 0),
+              idleMs: Date.now() - Date.parse(session.updatedAt),
+            },
+            defaults.model
+          )
+        : undefined;
+    const ceiling = chatCeiling(defaults.model, defaults.effort);
+    // A phone may write in the same process at any moment, so there the model stays
+    const auto = economy && !defaults.remoteControl && !prompt.startsWith("/");
     const { model, effort } = economy
-      ? chooseForChat(permissionMode, defaults.effort, defaults.model)
+      ? ceiling
       : {
           model: input.model?.trim() || session?.model || defaults.model || "default",
           effort: defaults.effort ?? "default",
@@ -774,6 +797,7 @@ export class ChatSessionManager {
     session.liveText = undefined;
     session.liveThinking = undefined;
     session.liveTool = undefined;
+    session.pick = undefined;
     // This turn goes into the same transcript, so a later sync would append it twice
     delete session.remoteControlStartedAt;
 
@@ -783,6 +807,7 @@ export class ChatSessionManager {
         ? handoffText(session.items, session.seen[provider] ?? 0)
         : "";
 
+    const earlier = [...session.items];
     this.appendItem(session, {
       role: "user",
       kind: "text",
@@ -790,14 +815,59 @@ export class ChatSessionManager {
       ...(attachments.length > 0 ? { attachments: attachments.map((a) => a.meta) } : {}),
     });
 
-    this.startTurn(session, handoff + prompt, attachments, {
-      effort,
-      economy,
-      contextWindow: defaults.contextWindow,
-      configuredApiKey: defaults.anthropicApiKey,
-      remoteControl: defaults.remoteControl ?? false,
-    }, handoff !== "");
-    return { sessionId: session.id, status: session.status };
+    const chat = session;
+    const start = (turnEffort: EffortSetting) =>
+      this.startTurn(chat, handoff + prompt, attachments, {
+        effort: turnEffort,
+        economy,
+        contextWindow: defaults.contextWindow,
+        configuredApiKey: defaults.anthropicApiKey,
+        remoteControl: defaults.remoteControl ?? false,
+      }, handoff !== "");
+
+    const binaryPath = auto && canChoose(ceiling, floor) ? locateClaudeBinary() : null;
+    if (binaryPath) {
+      const question = judgePrompt(prompt, attachments.length, permissionMode, earlier);
+      this.chooseModel(chat, question, ceiling, binaryPath, defaults.anthropicApiKey, (pick) => {
+        const choice = choiceForMessage(pick, ceiling, floor);
+        chat.model = choice.model;
+        chat.pick = loweredFrom(choice, ceiling);
+        start(choice.effort);
+      });
+    } else {
+      start(effort);
+    }
+    return { sessionId: chat.id, status: chat.status };
+  }
+
+  /** Asks the selected model who should handle the message, then goes on, unless the chat was stopped meanwhile. */
+  private chooseModel(
+    session: ChatSessionRecord,
+    question: string,
+    ceiling: ModelChoice,
+    binaryPath: string,
+    apiKey: string | undefined,
+    then: (pick: Partial<ModelChoice>) => void
+  ): void {
+    let judge: ReturnType<typeof startJudge>;
+    try {
+      judge = startJudge(question, ceiling.model, chatOptions(ceiling), binaryPath, apiKey);
+    } catch {
+      then({});
+      return;
+    }
+    this.endIdle(session.id);
+    this.hold(session.id, judge.child);
+    session.choosing = true;
+    this.saveSessions();
+    void judge.answer.then(({ pick, usage, costUsd }) => {
+      session.usage = addUsage(session.usage, usage);
+      session.totalCostUsd = (session.totalCostUsd ?? 0) + costUsd;
+      if (this.activeProcs.get(session.id) !== judge.child) return;
+      this.release(session.id);
+      session.choosing = undefined;
+      then(pick);
+    });
   }
 
   /**
@@ -854,7 +924,7 @@ export class ChatSessionManager {
 
     const economy = defaults.economy ?? false;
     const effort = economy
-      ? chooseForChat(session.permissionMode, defaults.effort, defaults.model).effort
+      ? ((session.pick?.effort as EffortSetting | undefined) ?? chatCeiling(defaults.model, defaults.effort).effort)
       : (defaults.effort ?? "default");
     this.startTurn(session, handoff + prompt, [], {
       effort,
@@ -1363,6 +1433,8 @@ export class ChatSessionManager {
 
     const handleStreamEvent = (evt: Record<string, unknown>) => {
       turn.meter.observe(evt);
+      const context = evt.parent_tool_use_id ? 0 : contextTokensOf(evt);
+      if (context > 0) session.contextTokens = context;
       session.usage = addUsage(turn.usageBefore, turn.meter.tokens);
       session.totalCostUsd = turn.costBefore + turn.meter.costUsd;
 
@@ -1519,6 +1591,7 @@ export class ChatSessionManager {
           costUsd,
           durationMs,
           usage: turn.meter.tokens,
+          pick: session.pick,
         });
         if (live?.keep) settleTurn();
       }

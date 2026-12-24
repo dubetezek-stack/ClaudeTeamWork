@@ -43,6 +43,7 @@ import {
   type GeminiStatus,
   type ApprovalDecision,
   type ApprovalRequest,
+  type ModelPick,
   type PermissionMode,
   type SaveConfigPayload,
   type TeamBoardPost,
@@ -53,6 +54,7 @@ import {
 import { createAiIcon, createClaudeSparkSvg, type AiIcon } from "./ai-icons";
 import {
   agentModelName,
+  effortName,
   claudeFamily,
   geminiLevel,
   groupGeminiModels,
@@ -130,6 +132,8 @@ const TEAM_SLASH_COMMANDS = SLASH_COMMANDS.filter((c) => !CHAT_ONLY_COMMANDS.inc
 
 const REVIEW_PROMPT =
   "Perform a thorough code review of recent changes in this workspace: check correctness, edge cases, security, cross-platform behavior, and suggest concrete fixes.";
+const PICK_HINT =
+  "The model you selected chose this one for the message, to save tokens. To keep yours, say so in the message or turn Efficiency mode off.";
 const TEAM_GOAL_PLACEHOLDER = "Describe a goal for the team…";
 const GRAPH_COMPACT_BELOW = 560;
 
@@ -1979,12 +1983,10 @@ class ClaudeTeamworkUI {
     // It only chooses between Claude models, so it says nothing to a chat with Gemini
     this.economyLabelEl.hidden = gemini && !team;
     const ceiling = this.efficiencyCeiling();
-    const cheaper =
-      ceiling.family === "haiku"
-        ? ceiling.label
-        : agentModelName({ model: "sonnet" }, this.modelVersions());
     const economyText = !team
-      ? `Efficiency mode: Plan uses ${ceiling.label}; Edit, Auto and Full use ${cheaper}. You can still set the effort.`
+      ? ceiling.family === "haiku"
+        ? `Efficiency mode: ${ceiling.label} answers everything, with fewer tools loaded.`
+        : `Efficiency mode: ${ceiling.label} reads each message first and chooses the model and effort for it. Yours are the highest it can use. You see it when they are lowered.`
       : ceiling.family === "haiku"
         ? `Efficiency mode: every agent of the team uses ${ceiling.label}, at the lead's effort or lower.`
         : `Efficiency mode: ${ceiling.label} leads the team and is the strongest model it uses. The lead gives simpler tasks to cheaper models, and can also use one itself for a very simple request. Its model runs at its effort or lower; cheaper ones up to High, or its effort if higher.`;
@@ -3243,6 +3245,8 @@ class ClaudeTeamworkUI {
     const text =
       this.chatApprovals.length > 0
         ? "Waiting for your approval"
+        : this.activeSession?.choosing
+        ? "Choosing the model…"
         : this.chatLiveThinking
           ? "Thinking…"
           : this.chatLiveTool
@@ -3260,9 +3264,27 @@ class ClaudeTeamworkUI {
       : seconds < 60
         ? `${seconds}s`
         : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
-    const detail = [elapsed, describeUsage(this.activeSession?.usage)].filter(Boolean).join(" · ");
+    const pick = this.activeSession?.choosing ? undefined : this.activeSession?.pick;
+    const lowered = pick ? `${this.pickLabel(pick)} instead of ${this.pickedFrom(pick)}` : "";
+    const detail = [lowered, elapsed, describeUsage(this.activeSession?.usage)].filter(Boolean).join(" · ");
+    line.title = pick ? PICK_HINT : "";
     line.children[1].textContent = text;
     line.children[2].textContent = detail;
+  }
+
+  private pickName(model: string, effort: string): string {
+    return `${agentModelName({ model }, this.modelVersions())} ${effortName(effort)}`;
+  }
+
+  private pickLabel(pick: ModelPick): string {
+    return `↓ ${this.pickName(pick.model, pick.effort)}`;
+  }
+
+  /** The model is named only when it changed too. */
+  private pickedFrom(pick: ModelPick): string {
+    return pick.model === pick.from
+      ? effortName(pick.fromEffort)
+      : this.pickName(pick.from, pick.fromEffort);
   }
 
   private chatMarkdown(ws?: string) {
@@ -3789,7 +3811,7 @@ class ClaudeTeamworkUI {
 
   private buildMetaFooter(item: ChatStreamItem): HTMLElement {
     const footer = el("div", "cc-meta-footer");
-    const parts: string[] = [];
+    const parts: string[] = item.pick ? [this.pickLabel(item.pick)] : [];
     if (typeof item.durationMs === "number") {
       parts.push(`${(item.durationMs / 1000).toFixed(1)}s`);
     }
@@ -3797,6 +3819,10 @@ class ClaudeTeamworkUI {
     if (usageText) {
       parts.push(usageText);
       footer.title = usageTooltip(item.usage);
+    }
+    if (item.pick) {
+      const instead = `Instead of ${this.pickedFrom(item.pick)}. ${PICK_HINT}`;
+      footer.title = [instead, footer.title].filter(Boolean).join("\n\n");
     }
     // Older chats saved the time and cost again as text.
     if (item.text && !item.text.startsWith("Completed in ")) {

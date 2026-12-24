@@ -113,7 +113,7 @@ const EFFORT_NAMES: Record<string, string> = {
   max: "Max",
 };
 
-function effortName(effort: string | undefined): string {
+export function effortName(effort: string | undefined): string {
   return EFFORT_NAMES[effort ?? ""] ?? "Default effort";
 }
 

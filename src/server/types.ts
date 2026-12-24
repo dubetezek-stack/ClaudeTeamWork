@@ -169,6 +169,16 @@ export interface ChatItem {
   attachments?: ChatAttachment[];
   /** Set on what Gemini wrote; absent means Claude. */
   provider?: "gemini";
+  /** On the last item of a turn that ran on a cheaper model. */
+  pick?: ModelPick;
+}
+
+/** Efficiency mode ran a message below the selected model (`from`) or effort. */
+export interface ModelPick {
+  model: string;
+  effort: string;
+  from: string;
+  fromEffort: string;
 }
 
 export type ChatSessionStatus = "idle" | "running" | "stopped" | "error";
@@ -184,6 +194,10 @@ export interface ChatSessionSummary {
   createdAt: string;
   updatedAt: string;
   totalCostUsd?: number;
+  /** Set while the running or last turn is on a cheaper model than the selected one. */
+  pick?: ModelPick;
+  /** Efficiency mode is choosing the model for the message. */
+  choosing?: boolean;
   usage?: TokenUsage;
   lastError?: string;
   itemCount?: number;
@@ -198,6 +212,8 @@ export interface ChatSessionSummary {
 }
 
 export interface ChatSessionRecord extends ChatSessionSummary {
+  /** Tokens of the conversation in the last call to the model. */
+  contextTokens?: number;
   /** The agy conversation, next to the Claude one in `claudeSessionId`. */
   geminiConversationId?: string;
   /** The last item each CLI knows. Only set when the chat has used both. */
