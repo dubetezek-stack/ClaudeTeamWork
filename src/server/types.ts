@@ -171,6 +171,14 @@ export interface ChatItem {
   provider?: "gemini";
   /** On the last item of a turn that ran on a cheaper model. */
   pick?: ModelPick;
+  /** On the last item of a turn. */
+  ran?: TurnModel;
+}
+
+/** What a turn runs on. The effort is "default" when the user did not choose one. */
+export interface TurnModel {
+  model: string;
+  effort: string;
 }
 
 /** Efficiency mode ran a message below the selected model (`from`) or effort. */
@@ -196,6 +204,8 @@ export interface ChatSessionSummary {
   totalCostUsd?: number;
   /** Set while the running or last turn is on a cheaper model than the selected one. */
   pick?: ModelPick;
+  /** What the running or last turn is on. */
+  ran?: TurnModel;
   /** Efficiency mode is choosing the model for the message. */
   choosing?: boolean;
   usage?: TokenUsage;

@@ -267,6 +267,7 @@ export function toSessionSummary(rec: ChatSessionRecord): ChatSessionSummary {
     interrupted: rec.interrupted,
     remoteUrl: rec.remoteUrl,
     pick: rec.pick,
+    ran: rec.ran,
     choosing: rec.choosing,
   };
 }
@@ -945,6 +946,9 @@ export class ChatSessionManager {
     hasHandoff: boolean
   ): void {
     if (!options.remoteControl) this.endRemoteControl();
+    // A Gemini model has its effort in the name
+    const effort = isGeminiModel(session.model) ? "default" : options.effort;
+    session.ran = { model: session.model, effort };
     if (isGeminiModel(session.model)) {
       this.endIdle(session.id);
       this.startGeminiTurn(session, prompt, attachments);
@@ -1137,6 +1141,7 @@ export class ChatSessionManager {
         role: "system",
         kind: "meta",
         durationMs: Date.now() - startedAt,
+        ran: session.ran,
         usage,
         provider: "gemini",
       });
@@ -1448,6 +1453,10 @@ export class ChatSessionManager {
       const type = typeof evt.type === "string" ? evt.type : "";
 
       if (type === "system") {
+        // The exact version, also when no model was selected
+        if (evt.subtype === "init" && typeof evt.model === "string" && evt.model && session.ran) {
+          session.ran = { ...session.ran, model: evt.model };
+        }
         return;
       }
 
@@ -1592,6 +1601,7 @@ export class ChatSessionManager {
           durationMs,
           usage: turn.meter.tokens,
           pick: session.pick,
+          ran: session.ran,
         });
         if (live?.keep) settleTurn();
       }

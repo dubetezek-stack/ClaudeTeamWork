@@ -97,6 +97,8 @@ export interface ChatSessionSummary {
   remoteUrl?: string;
   /** The running turn is on a cheaper model than the selected one. */
   pick?: ModelPick;
+  /** What the running or last turn is on. */
+  ran?: TurnModel;
   /** Efficiency mode is choosing the model for the message. */
   choosing?: boolean;
 }
@@ -138,6 +140,13 @@ export interface ChatStreamItem {
   /** Set on what Gemini wrote; absent means Claude. */
   provider?: "gemini";
   pick?: ModelPick;
+  ran?: TurnModel;
+}
+
+/** What a turn runs on. The effort is "default" when the user did not choose one. */
+export interface TurnModel {
+  model: string;
+  effort: string;
 }
 
 /** Efficiency mode ran a message below the selected model (`from`) or effort. */
@@ -146,6 +155,12 @@ export interface ModelPick {
   effort: string;
   from: string;
   fromEffort: string;
+}
+
+function normalizeTurnModel(raw: unknown): TurnModel | undefined {
+  const r = asRecord(raw);
+  const model = asString(r.model);
+  return model ? { model, effort: asString(r.effort) } : undefined;
 }
 
 function normalizePick(raw: unknown): ModelPick | undefined {
@@ -431,6 +446,7 @@ export function normalizeSessionSummary(raw: unknown): ChatSessionSummary {
     interrupted: r.interrupted === true,
     remoteUrl: asHttpsUrl(r.remoteUrl),
     pick: normalizePick(r.pick),
+    ran: normalizeTurnModel(r.ran),
     choosing: r.choosing === true,
   };
 }
@@ -636,6 +652,7 @@ export function normalizeChatItem(raw: unknown, fallbackSeq: number): ChatStream
     output: typeof r.output === "string" ? r.output : undefined,
     isError: asBool(r.isError, false),
     pick: normalizePick(r.pick),
+    ran: normalizeTurnModel(r.ran),
     costUsd:
       typeof r.costUsd === "number"
         ? r.costUsd

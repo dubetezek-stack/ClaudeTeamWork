@@ -44,6 +44,7 @@ import {
   type ApprovalDecision,
   type ApprovalRequest,
   type ModelPick,
+  type TurnModel,
   type PermissionMode,
   type SaveConfigPayload,
   type TeamBoardPost,
@@ -3265,19 +3266,25 @@ class ClaudeTeamworkUI {
         ? `${seconds}s`
         : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
     const pick = this.activeSession?.choosing ? undefined : this.activeSession?.pick;
-    const lowered = pick ? `${this.pickLabel(pick)} instead of ${this.pickedFrom(pick)}` : "";
-    const detail = [lowered, elapsed, describeUsage(this.activeSession?.usage)].filter(Boolean).join(" · ");
+    const ran = this.activeSession?.choosing ? "" : this.ranLabel(this.activeSession?.ran, pick);
+    const model = pick ? `${ran} instead of ${this.pickedFrom(pick)}` : ran;
+    const detail = [model, elapsed, describeUsage(this.activeSession?.usage)].filter(Boolean).join(" · ");
     line.title = pick ? PICK_HINT : "";
     line.children[1].textContent = text;
     line.children[2].textContent = detail;
   }
 
   private pickName(model: string, effort: string): string {
-    return `${agentModelName({ model }, this.modelVersions())} ${effortName(effort)}`;
+    const name = agentModelName({ model }, this.modelVersions());
+    // An effort that nobody chose says nothing
+    return name && effort && effort !== "default" ? `${name} ${effortName(effort)}` : name;
   }
 
-  private pickLabel(pick: ModelPick): string {
-    return `↓ ${this.pickName(pick.model, pick.effort)}`;
+  /** What a turn runs on, with an arrow when Efficiency mode lowered it. */
+  private ranLabel(ran: TurnModel | undefined, pick: ModelPick | undefined): string {
+    const used = ran ?? pick;
+    if (!used) return "";
+    return `${pick ? "↓ " : ""}${this.pickName(used.model, used.effort)}`;
   }
 
   /** The model is named only when it changed too. */
@@ -3811,7 +3818,7 @@ class ClaudeTeamworkUI {
 
   private buildMetaFooter(item: ChatStreamItem): HTMLElement {
     const footer = el("div", "cc-meta-footer");
-    const parts: string[] = item.pick ? [this.pickLabel(item.pick)] : [];
+    const parts = [this.ranLabel(item.ran, item.pick)].filter(Boolean);
     if (typeof item.durationMs === "number") {
       parts.push(`${(item.durationMs / 1000).toFixed(1)}s`);
     }

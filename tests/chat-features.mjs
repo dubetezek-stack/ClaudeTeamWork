@@ -60,7 +60,7 @@ process.on("SIGTERM", () => setTimeout(() => {
   process.stderr.write("terminated");
   process.exit(143);
 }, wait("dying")));
-out({ type: "system", subtype: "init" });
+out({ type: "system", subtype: "init", ...(/version=/.test(prompt) && { model: /version=([\\w-]+)/.exec(prompt)[1] }) });
 if (/partial/.test(prompt)) {
   out({ type: "assistant", message: { content: [{ type: "text", text: "first part" }] } });
   out({ type: "stream_event", event: { delta: { type: "text_delta", text: "half a sent" } } });
@@ -646,6 +646,8 @@ const tests = {
       id = c.send({ prompt, permissionMode, sessionId: id });
       const { items, session } = await c.finish(id);
       assert.deepEqual(items.at(-1).pick, session.pick);
+      assert.deepEqual(items.at(-1).ran, session.ran);
+      assert.deepEqual(session.ran, { model: flag(c.calls().at(-1), "--model"), effort: flag(c.calls().at(-1), "--effort") });
       const call = c.calls().at(-1);
       return [flag(call, "--model"), flag(call, "--effort"), session.pick];
     };
@@ -675,6 +677,17 @@ const tests = {
     const plain = chat("unrated", { economy: true, model: opus, remoteControl: true });
     await plain.finish(plain.send({ prompt: "rated-9 rate=haiku_low" }));
     assert.equal(judges().length, 7);
+  },
+  async "each answer says the model and effort it ran on"() {
+    const c = chat("ran", { effort: "high" });
+    const id = c.send({ prompt: "one version=claude-opus-5-6" });
+    assert.deepEqual((await c.finish(id)).items.at(-1).ran, { model: "claude-opus-5-6", effort: "high" });
+    c.defaults.effort = "default";
+    c.send({ prompt: "two", model: "sonnet", sessionId: id });
+    assert.deepEqual(c.manager.pollSession(id).session.ran, { model: "sonnet", effort: "default" });
+    assert.deepEqual((await c.finish(id)).items.at(-1).ran, { model: "sonnet", effort: "default" });
+    c.send({ prompt: "three", model: "gemini-4-neon-high", sessionId: id });
+    assert.deepEqual((await c.finish(id)).items.at(-1).ran, { model: "gemini-4-neon-high", effort: "default" });
   },
   async "a chat stopped while its model is chosen does not start"() {
     const c = chat("stopchoice", { economy: true, model: "opus" });
