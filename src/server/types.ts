@@ -1,5 +1,34 @@
 export type PermissionMode = "plan" | "edit" | "auto" | "full";
 
+/** `always` lasts for this chat or team only. */
+export const APPROVAL_DECISIONS = ["allow", "always", "deny"] as const;
+export type ApprovalDecision = (typeof APPROVAL_DECISIONS)[number];
+
+/** Something the CLI waits for the user to allow. */
+export interface ApprovalRequest {
+  id: string;
+  toolName: string;
+  /** What the call does, in one line. */
+  title: string;
+  /** The command, path or address in full. */
+  details: string;
+  isCommand: boolean;
+  filePath?: string;
+  diff?: string;
+  /** Why the CLI asks, when it says so. */
+  reason?: string;
+  /** What `always` would allow; empty when that is not offered. */
+  remembers: string[];
+}
+
+/** What the user allowed for the rest of a chat or team. */
+export interface Grants {
+  /** Permission rules, as in the settings of Claude Code. */
+  allow: string[];
+  /** Folders outside the workspace. */
+  directories: string[];
+}
+
 export const EFFORT_SETTINGS = ["default", "low", "medium", "high", "xhigh", "max"] as const;
 /** `default` leaves the choice to Claude Code. */
 export type EffortSetting = (typeof EFFORT_SETTINGS)[number];
@@ -62,11 +91,16 @@ export interface StoredConfig {
   permissionMode: PermissionMode;
   effort: EffortSetting;
   contextWindow: ContextWindow;
+  /** Efficiency mode of the chats. */
   economy: boolean;
+  /** Efficiency mode of the teams, on by default. */
+  teamEconomy: boolean;
   /** Lets a team give simple, independent parts to cheaper models. */
   splitSimple: boolean;
   parallelWorkers: number;
   useNativeAgentTeams: boolean;
+  /** Shows running chats and agents in Claude Code Remote Control. */
+  remoteControl: boolean;
   anthropicApiKey?: string;
   customModelIds: string[];
 }
@@ -82,10 +116,12 @@ export interface PublicConfig {
   effort: EffortSetting;
   contextWindow: ContextWindow;
   economy: boolean;
+  teamEconomy: boolean;
   /** Lets a team give simple, independent parts to cheaper models. */
   splitSimple: boolean;
   parallelWorkers: number;
   useNativeAgentTeams: boolean;
+  remoteControl: boolean;
   hasApiKey: boolean;
   customModelIds: string[];
 }
@@ -153,6 +189,12 @@ export interface ChatSessionSummary {
   itemCount?: number;
   /** "native" when the conversation was imported from the Claude Code history. */
   origin?: "panel" | "native";
+  /** The last answer did not end, and Resume can continue it. */
+  canResume?: boolean;
+  /** It was cut off, such as by a sleeping computer or a closed server. */
+  interrupted?: boolean;
+  /** Where Remote Control shows the running conversation. */
+  remoteUrl?: string;
 }
 
 export interface ChatSessionRecord extends ChatSessionSummary {
@@ -163,8 +205,11 @@ export interface ChatSessionRecord extends ChatSessionSummary {
   /** Set while the chat is open in a Remote Control terminal and not yet synced back. */
   remoteControlStartedAt?: string;
   items: ChatItem[];
+  grants?: Grants;
   liveText?: string;
   liveThinking?: string;
+  /** The tool whose input Claude is still writing. */
+  liveTool?: string;
 }
 
 export type TeamRunStatus =
@@ -195,8 +240,14 @@ export interface TeamMember {
   summary?: string;
   recentTools: string[];
   outputText?: string;
+  /** What it is writing now and is not in `outputText` yet. Only in what a poll returns. */
+  liveText?: string;
+  /** What the lead is telling the user in this turn. Only in what a poll returns. */
+  replyText?: string;
   /** What resumes its conversation; for a Gemini worker, the agy conversation id. */
   claudeSessionId?: string | null;
+  /** Where Remote Control shows this agent while it works. */
+  remoteUrl?: string;
   effort?: EffortSetting;
   /** Set by the lead in economy mode; decides the worker's model when the lead names none. */
   difficulty?: TaskDifficulty;
@@ -250,6 +301,12 @@ export interface TeamRunSummary {
   /** Spent by the workers of earlier requests, who are no longer in the team. */
   pastUsage?: TokenUsage;
   pastCostUsd?: number;
+  /** The run did not end, and Resume can continue it. */
+  canResume?: boolean;
+  /** It was cut off, such as by a sleeping computer or a closed server. */
+  interrupted?: boolean;
+  /** Where Remote Control shows the running team. */
+  remoteUrl?: string;
   /** Filled in listSummaries only; the saved members live in TeamRunRecord. */
   members?: Array<Pick<TeamMember, "name" | "role" | "status" | "taskTitle">>;
 }
@@ -260,6 +317,7 @@ export interface TeamRunRecord {
   board: TeamBoardPost[];
   /** Copies of the files the user attached, for the agents to read. */
   files?: Array<{ name: string; path: string }>;
+  grants?: Grants;
 }
 
 /** Something an agent learned that is useful to the others. */
@@ -308,8 +366,8 @@ export interface AgentTurnOutput {
   addText(text: string, shown?: boolean): void;
   /** Adds to the output log only. */
   log(text: string): void;
-  /** `command` is given only when the label shows a description in its place. */
-  addTool(label: string, command?: string): void;
+  /** `command` is given only when the label shows a description in its place, `diff` for edits. */
+  addTool(label: string, command?: string, diff?: string): void;
   setActivity(text: string): void;
   setConversation(id: string): void;
   setModel(id: string): void;
@@ -339,9 +397,8 @@ export function allowedToolsForMode(mode: PermissionMode): string {
     case "plan":
       return "Read,Glob,Grep";
     case "edit":
-      return "Read,Edit,Write,Glob,Grep";
     case "auto":
-      // Without Bash: allowing it here would skip the check that auto mode makes
+      // Without Bash: allowing it here would skip the question to the user or the check of auto mode
       return "Read,Edit,Write,Glob,Grep";
     case "full":
     default:
@@ -349,7 +406,7 @@ export function allowedToolsForMode(mode: PermissionMode): string {
   }
 }
 
-/** The tools the agent has at all, including those that auto mode checks at each use. */
+/** The tools the agent has at all, including those that need an approval at each use. */
 export function availableToolsForMode(mode: PermissionMode): string {
-  return mode === "auto" ? `${allowedToolsForMode(mode)},Bash` : allowedToolsForMode(mode);
+  return mode === "auto" || mode === "edit" ? `${allowedToolsForMode(mode)},Bash` : allowedToolsForMode(mode);
 }

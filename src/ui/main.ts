@@ -4,6 +4,7 @@
    ========================================================================== */
 
 import { formatBytes, type OutgoingAttachment } from "./attachments";
+import { ApprovalCard } from "./approval-card";
 import { bridge, copyTextSafe } from "./bridge";
 import { Composer, type VoiceAction, type VoiceStatus } from "./composer";
 import { classifyMemberStatus, renderPipelineGraph, updateGraphUsage } from "./graph";
@@ -16,7 +17,7 @@ import { UpdatesCard } from "./updates-card";
 import {
   buildFallbackDiffFromInput,
   createFileLinkButton,
-  renderDiffBlock,
+  renderChangeBlock,
   renderMarkdown,
 } from "./markdown";
 import {
@@ -28,6 +29,7 @@ import {
   normalizeConfig,
   normalizeGeminiStatus,
   normalizeModel,
+  normalizeApprovals,
   normalizePermissionMode,
   normalizeSessionSummary,
   normalizeTeamMember,
@@ -39,6 +41,8 @@ import {
   type ChatStreamItem,
   type ClaudeModelInfo,
   type GeminiStatus,
+  type ApprovalDecision,
+  type ApprovalRequest,
   type PermissionMode,
   type SaveConfigPayload,
   type TeamBoardPost,
@@ -101,6 +105,10 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
     desc: "Same as /resume",
   },
   {
+    cmd: "/continue",
+    desc: "Resume what was stopped or interrupted",
+  },
+  {
     cmd: "/remote-control",
     desc: "Follow and answer this chat from your phone",
   },
@@ -111,9 +119,13 @@ const SLASH_COMMANDS: Array<{ cmd: string; desc: string }> = [
 ];
 
 /** Those that also make sense for a team; the others belong to a chat. */
-const CHAT_ONLY_COMMANDS = ["/teamwork", "/remote-control", "/rc"];
+const CHAT_ONLY_COMMANDS = ["/teamwork"];
+const TEAM_COMMAND_DESCS: Record<string, string> = {
+  "/new": "Start with a new team",
+  "/remote-control": "Show chats and teams in Remote Control",
+};
 const TEAM_SLASH_COMMANDS = SLASH_COMMANDS.filter((c) => !CHAT_ONLY_COMMANDS.includes(c.cmd)).map((c) =>
-  c.cmd === "/new" ? { ...c, desc: "Start with a new team" } : c
+  TEAM_COMMAND_DESCS[c.cmd] ? { ...c, desc: TEAM_COMMAND_DESCS[c.cmd] } : c
 );
 
 const REVIEW_PROMPT =
@@ -150,7 +162,7 @@ const PERMISSION_MODES: Array<{
     mode: "edit",
     label: "Edit Files",
     shortLabel: "Edit",
-    tip: "Changes files. Runs no commands.",
+    tip: "Changes files. Asks before running commands.",
     icon: ["M5 4.5 1.75 8 5 11.5", "M11 4.5 14.25 8 11 11.5", "M9.25 3 6.75 13"],
   },
   {
@@ -164,14 +176,14 @@ const PERMISSION_MODES: Array<{
     mode: "auto",
     label: "Auto",
     shortLabel: "Auto",
-    tip: "Runs what it judges low-risk, blocks the rest.",
+    tip: "Runs what it judges low-risk. Asks or blocks the rest.",
     icon: ["M8 1.75a6.25 6.25 0 1 0 0 12.5 6.25 6.25 0 0 0 0-12.5Z", "M5.75 11 8 5l2.25 6", "M6.5 9.25h3"],
   },
   {
     mode: "full",
-    label: "Full Agent (Edit + Bash)",
+    label: "Full Access",
     shortLabel: "Full",
-    tip: "Changes files and runs any command without asking.",
+    tip: "Does everything without asking, also outside the project.",
     icon: ["M9 1.75 3.5 9H8l-1 5.25L12.5 7H8Z"],
   },
 ];
@@ -182,12 +194,30 @@ const SIGN_IN_ERROR =
 
 const MAX_WELCOME_RECENTS = 3;
 const USAGE_PANEL_WIDTH = 280;
-const CHAT_POLL_MS = 650;
-const TEAM_POLL_MS = 750;
+/** Fast enough for the text to flow. An MCP App host passes each call on, so it gets fewer. */
+const CHAT_POLL_MS = bridge.vscode ? 120 : 400;
+const TEAM_POLL_MS = bridge.vscode ? 400 : 750;
+/** An idle chat in Remote Control: the phone may write in it. */
+const REMOTE_POLL_MS = 3_000;
+/** The longest wait between two polls that fail. */
+const POLL_RETRY_MAX_MS = 10_000;
 const HOME_REFRESH_MS = 5_000;
 const CLI_REFRESH_MS = 5 * 60_000;
 const CLI_REFRESH_MIN_GAP_MS = 30_000;
 const CLI_UPDATE_TIMEOUT_MS = 200_000;
+
+/** The bar above an input that offers to go on with what stopped. */
+interface ResumeBar {
+  element: HTMLElement;
+  text: HTMLElement;
+  button: HTMLButtonElement;
+}
+
+/** The wait between polls that fail. */
+interface PollRetry {
+  delay: number;
+  at: number;
+}
 
 /** A slider with a dot on each level. */
 interface EffortSlider {
@@ -225,6 +255,8 @@ class ClaudeTeamworkUI {
       permissionMode: "edit",
       effort: "default",
       economy: false,
+      teamEconomy: true,
+      remoteControl: false,
       splitSimple: true,
       contextWindow: "auto",
       parallelWorkers: 0,
@@ -269,7 +301,18 @@ class ClaudeTeamworkUI {
   private chatHighestSeq = 0;
   private chatLiveText = "";
   private chatLiveThinking = "";
+  private chatLiveTool = "";
+  private chatApprovals: ApprovalRequest[] = [];
+  /** The messages on screen, by item. */
+  private chatNodes = new Map<string, { signature: string; node: HTMLElement }>();
+  private chatNodesWorkspace: string | undefined;
+  /** What the controls outside the conversation show of it. */
+  private controlsSignature = "";
   private chatPollTimer: number | null = null;
+  private chatPollInterval = 0;
+  private chatPollRetry: PollRetry = { delay: 0, at: 0 };
+  /** Chats and teams whose Resume was asked and not yet answered. */
+  private resuming = new Set<string>();
   /** Changes whenever another chat is shown, so late replies for the previous one are dropped. */
   private chatViewId = 0;
   /** Changes on every request to go to another chat, so only the latest one wins. */
@@ -288,6 +331,7 @@ class ClaudeTeamworkUI {
   private teamHighestSeq = 0;
   private teamPollTimer: number | null = null;
   private teamPollInFlight = false;
+  private teamPollRetry: PollRetry = { delay: 0, at: 0 };
   /** Agent whose details are open. */
   private openAgent: string | null = null;
   /** Who gets the next message: the whole team, or one agent. */
@@ -355,7 +399,14 @@ class ClaudeTeamworkUI {
   private chatStreamEl!: HTMLElement;
   private composerDockEl!: HTMLElement;
   private composer!: Composer;
+  private approvalCard!: ApprovalCard;
+  private teamApprovalCard!: ApprovalCard;
   private historyPanel!: HistoryPanel;
+  private chatResumeBar!: ResumeBar;
+  private teamResumeBar!: ResumeBar;
+  private chatRemoteLink!: HTMLButtonElement;
+  private teamRemoteLink!: HTMLButtonElement;
+  private agentRemoteLink!: HTMLButtonElement;
   private welcomeRecentsEl: HTMLElement | null = null;
 
   // Teamwork View refs
@@ -449,6 +500,12 @@ class ClaudeTeamworkUI {
         if (!document.hidden) this.refreshCli();
       });
       window.setInterval(() => void this.refreshState(), CLI_REFRESH_MS);
+      // After sleep or a lost connection, what is on screen may be far behind
+      window.addEventListener("focus", () => this.pollNow());
+      window.addEventListener("online", () => this.pollNow());
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden) this.pollNow();
+      });
       const host = bridge.vscode;
       if (host) {
         host.onOpen = (target) => this.openTarget(target);
@@ -1016,7 +1073,8 @@ class ClaudeTeamworkUI {
       this.composer.focus();
     });
 
-    topbar.append(historyBtn, this.sessionTitleEl, newSessionBtn);
+    this.chatRemoteLink = this.createRemoteLink();
+    topbar.append(historyBtn, this.sessionTitleEl, this.chatRemoteLink, newSessionBtn);
 
     // Past Conversations
     this.historyPanel = new HistoryPanel({
@@ -1052,7 +1110,14 @@ class ClaudeTeamworkUI {
       voice: (action) => this.callVoice(action),
     });
     this.composerDockEl = el("div", "cc-composer-dock");
-    this.composerDockEl.appendChild(this.composer.element);
+    this.approvalCard = new ApprovalCard({
+      scope: "chat",
+      onReply: (id, decision) =>
+        this.replyApproval({ sessionId: this.activeSessionId ?? undefined }, id, decision),
+      onOpenFile: (p) => void bridge.openFileInSidePane(p, this.chatWorkspacePath()),
+    });
+    this.chatResumeBar = this.createResumeBar(() => void this.resumeChat());
+    this.composerDockEl.append(this.approvalCard.element, this.chatResumeBar.element, this.composer.element);
 
     view.append(
       topbar,
@@ -1118,7 +1183,8 @@ class ClaudeTeamworkUI {
       this.graphEl.classList.toggle("is-hidden", this.graphHidden);
       graphBtn.textContent = this.graphHidden ? "Show agents" : "Hide agents";
     });
-    bar.append(this.teamStatusEl, this.teamUsageEl, graphBtn);
+    this.teamRemoteLink = this.createRemoteLink();
+    bar.append(this.teamStatusEl, this.teamUsageEl, this.teamRemoteLink, graphBtn);
     this.graphEl = el("div", "cc-team-graph");
     this.comparisonEl = el("details", "cc-team-comparison is-hidden") as HTMLDetailsElement;
     this.teamHeadEl.append(bar, this.comparisonEl, this.graphEl);
@@ -1127,10 +1193,7 @@ class ClaudeTeamworkUI {
     }
 
     this.teamConversation = new TeamConversation({
-      markdown: () => ({
-        onOpenFile: (p) => void bridge.openFileInSidePane(p, this.teamWorkspacePath()),
-        onOpenUrl: (u) => void bridge.openExternalUrl(u),
-      }),
+      markdown: () => this.chatMarkdown(this.teamWorkspacePath()),
       onOpenAgent: (name) => this.showAgent(name),
       onCopy: async (text) => {
         if (await copyTextSafe(text)) this.showToast("Copied response");
@@ -1148,9 +1211,14 @@ class ClaudeTeamworkUI {
       },
       onStop: (name) => void this.stopTeamRun(name),
       onOpenFile: (p) => void bridge.openFileInSidePane(p, this.teamWorkspacePath()),
+      markdown: () => this.chatMarkdown(this.teamWorkspacePath()),
       onClose: () => this.showAgent(null),
       getModels: () => this.state.models,
     });
+    this.agentRemoteLink = this.createRemoteLink();
+    this.agentRemoteLink.classList.add("cc-agent-remote");
+    // Under the name and the buttons
+    this.agentPanel.element.insertBefore(this.agentRemoteLink, this.agentPanel.element.children[2] ?? null);
 
     this.teamComposer = new Composer({
       placeholder: TEAM_GOAL_PLACEHOLDER,
@@ -1166,7 +1234,19 @@ class ClaudeTeamworkUI {
     });
     this.teamTargetEl = el("div", "cc-team-target is-hidden");
     this.teamDockEl = el("div", "cc-composer-dock");
-    this.teamDockEl.append(this.teamTargetEl, this.teamComposer.element);
+    this.teamApprovalCard = new ApprovalCard({
+      scope: "team",
+      onReply: (id, decision) =>
+        this.replyApproval({ runId: this.activeRunId ?? undefined }, id, decision),
+      onOpenFile: (p) => void bridge.openFileInSidePane(p, this.teamWorkspacePath()),
+    });
+    this.teamResumeBar = this.createResumeBar(() => void this.resumeTeam());
+    this.teamDockEl.append(
+      this.teamApprovalCard.element,
+      this.teamResumeBar.element,
+      this.teamTargetEl,
+      this.teamComposer.element
+    );
 
     const main = el("div", "cc-team-main");
     main.append(this.teamHeadEl, this.teamConversation.element, this.teamDockEl);
@@ -1339,8 +1419,8 @@ class ClaudeTeamworkUI {
 
   /** Every worker is on Gemini, so there is nothing left to mix. */
   private allWorkersGemini(): boolean {
-    const { workerModel, defaultModel, economy } = this.state.config;
-    return isGeminiModel(workerModel || (economy ? "" : defaultModel));
+    const { workerModel, defaultModel, teamEconomy } = this.state.config;
+    return isGeminiModel(workerModel || (teamEconomy ? "" : defaultModel));
   }
 
   private renderGeminiSelect(): void {
@@ -1437,6 +1517,7 @@ class ClaudeTeamworkUI {
       this.modelPickerWrapEl.append(this.modelPopover, this.quotaView.element);
     }
     this.renderSpendingControls();
+    this.populateRoleModelSelects();
   }
 
   private modelDockEl(tab: ActiveTab): HTMLElement {
@@ -1647,12 +1728,22 @@ class ClaudeTeamworkUI {
     await this.saveConfigPatch(patch);
   }
 
+  /** Chats and teams have an Efficiency mode each; this is the one of the open tab. */
+  private get economy(): boolean {
+    const { economy, teamEconomy } = this.state.config;
+    return this.activeTab === "teamwork" ? teamEconomy : economy;
+  }
+
+  private economyPatch(on: boolean): SaveConfigPayload {
+    return this.activeTab === "teamwork" ? { teamEconomy: on } : { economy: on };
+  }
+
   /** Efficiency mode stays on with a Claude model, its new ceiling. Gemini turns it off. */
   private modelPickPatch(modelId: string): SaveConfigPayload {
     const patch: SaveConfigPayload = { defaultModel: modelId };
-    if (isGeminiModel(modelId)) patch.economy = false;
+    if (isGeminiModel(modelId)) Object.assign(patch, this.economyPatch(false));
     // The team's ceiling is the lead's model, which must not win over this pick
-    else if (this.state.config.economy && this.activeTab === "teamwork") patch.leadModel = "";
+    else if (this.economy && this.activeTab === "teamwork") patch.leadModel = "";
     return patch;
   }
 
@@ -1766,8 +1857,8 @@ class ClaudeTeamworkUI {
 
   /** The group of the selected Gemini model, when Gemini is in use and its list has the model. */
   private selectedGeminiGroup(): GeminiModelGroup | undefined {
-    const { economy, defaultModel } = this.state.config;
-    if (economy || !isGeminiModel(defaultModel)) return undefined;
+    const { defaultModel } = this.state.config;
+    if (this.economy || !isGeminiModel(defaultModel)) return undefined;
     return groupGeminiModels(this.geminiStatus?.models ?? []).find((group) =>
       group.variants.some((v) => v.id === defaultModel)
     );
@@ -1822,9 +1913,10 @@ class ClaudeTeamworkUI {
     const checkbox = document.createElement("input");
     checkbox.type = "checkbox";
     checkbox.addEventListener("change", () => {
-      this.state.config.economy = checkbox.checked;
+      const patch = this.economyPatch(checkbox.checked);
+      Object.assign(this.state.config, patch);
       this.renderAllStaticControls();
-      void this.saveConfigPatch({ economy: checkbox.checked });
+      void this.saveConfigPatch(patch);
     });
     this.economyCheckbox = checkbox;
     this.economyTextEl = el("span");
@@ -1834,7 +1926,8 @@ class ClaudeTeamworkUI {
   }
 
   private renderSpendingControls(): void {
-    const { economy, effort } = this.state.config;
+    const { effort } = this.state.config;
+    const { economy } = this;
     const index = Math.max(0, EFFORTS.findIndex((e) => e.id === effort));
     const name = economy && index === 0 ? "Automatic" : EFFORTS[index].label;
     const gemini = !economy && isGeminiModel(this.state.config.defaultModel);
@@ -1897,8 +1990,9 @@ class ClaudeTeamworkUI {
         : `Efficiency mode: ${ceiling.label} leads the team and is the strongest model it uses. The lead gives simpler tasks to cheaper models, and can also use one itself for a very simple request. Its model runs at its effort or lower; cheaper ones up to High, or its effort if higher.`;
     this.economyTextEl.textContent = economyText;
     // The workers can still go to Gemini
-    this.verifierModelSelect.disabled = economy;
-    this.verifierModelSelect.title = economy ? "Chosen by Efficiency mode" : "";
+    const { teamEconomy } = this.state.config;
+    this.verifierModelSelect.disabled = teamEconomy;
+    this.verifierModelSelect.title = teamEconomy ? "Chosen by Efficiency mode" : "";
 
     const claudeSuffix = index > 0 ? ` · ${EFFORTS[index].label}` : "";
     const split = splitGeminiName(this.state.config.defaultModel);
@@ -2046,6 +2140,20 @@ class ClaudeTeamworkUI {
   /* ========================================================================
      Rendering Static Header / Model Picker / Permission Controls
      ======================================================================== */
+  /** The polls run several times a second, and most change nothing outside the conversation. */
+  private renderControlsIfChanged(): void {
+    const signature = JSON.stringify([
+      this.state.planLimits,
+      this.activeSession?.id,
+      this.activeSession?.status,
+      this.activeRun?.id,
+      this.activeRun?.status,
+    ]);
+    if (signature === this.controlsSignature) return;
+    this.controlsSignature = signature;
+    this.renderAllStaticControls();
+  }
+
   private renderAllStaticControls(): void {
     // CLI Pill
     const { cli, config } = this.state;
@@ -2168,7 +2276,8 @@ class ClaudeTeamworkUI {
 
   private renderModelPopoverList(): void {
     if (!this.modelPopoverOpen) return;
-    const { defaultModel, economy, effort } = this.state.config;
+    const { defaultModel, effort } = this.state.config;
+    const { economy } = this;
     const selected = economy ? this.efficiencyCeiling().id : defaultModel;
     const versions = this.modelVersions();
     const problem = this.geminiProblem();
@@ -2377,7 +2486,7 @@ class ClaudeTeamworkUI {
   }
 
   private populateRoleModelSelects(): void {
-    const { defaultModel, economy } = this.state.config;
+    const { defaultModel, teamEconomy: economy } = this.state.config;
     const activeLabel = this.modelLabel(defaultModel);
     const defaultLabel = activeLabel ? `Active Default (${activeLabel})` : "Active Default";
     const versions = this.modelVersions();
@@ -2479,13 +2588,110 @@ class ClaudeTeamworkUI {
         this.openHistory();
         return;
       }
+      case "/continue": {
+        this.composer.setText(remainder.trim());
+        void this.resumeChat();
+        return;
+      }
       case "/remote-control":
       case "/rc": {
         this.composer.setText(remainder.trim());
-        this.startRemoteControl();
+        if (this.activeSession?.remoteUrl) void bridge.openExternalUrl(this.activeSession.remoteUrl);
+        else this.startRemoteControl();
         return;
       }
     }
+  }
+
+  private async resumeChat(): Promise<void> {
+    const sessionId = this.activeSessionId;
+    if (!sessionId || !this.activeSession?.canResume || this.activeSession.status === "running") {
+      this.showToast("There is nothing to resume in this chat.");
+      return;
+    }
+    if (this.resuming.has(sessionId)) return;
+    const viewId = this.chatViewId;
+    this.resuming.add(sessionId);
+    this.renderResumeBar(this.chatResumeBar, this.activeSession, sessionId, false);
+    try {
+      await bridge.callTool("app_chat_resume", { sessionId });
+      if (this.chatViewId === viewId) {
+        await this.pollChatSession(true);
+      } else {
+        void this.refreshSessionSummary(sessionId);
+      }
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : "Could not resume this chat.");
+    } finally {
+      this.resuming.delete(sessionId);
+      this.renderChatChrome();
+    }
+  }
+
+  private async resumeTeam(): Promise<void> {
+    const runId = this.activeRunId;
+    const run = this.activeRun;
+    if (!runId || !run?.canResume || isTeamStatusActive(run.status)) {
+      this.showToast("There is nothing to resume in this team.");
+      return;
+    }
+    if (this.resuming.has(runId)) return;
+    this.resuming.add(runId);
+    this.renderResumeBar(this.teamResumeBar, run, runId, false);
+    try {
+      await bridge.callTool("app_team_resume", { runId });
+      if (this.activeRunId === runId) {
+        await this.pollTeamRun(true);
+        this.ensureTeamPolling();
+      }
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : "Could not resume this team.");
+    } finally {
+      this.resuming.delete(runId);
+      this.renderTeam(false);
+    }
+  }
+
+  private createResumeBar(onResume: () => void): ResumeBar {
+    const element = el("div", "cc-resume-bar is-hidden");
+    element.setAttribute("role", "status");
+    const text = el("span", "cc-resume-text");
+    const button = el("button", "cc-btn-xs", "Resume") as HTMLButtonElement;
+    button.type = "button";
+    button.addEventListener("click", onResume);
+    element.append(text, button);
+    return { element, text, button };
+  }
+
+  private renderResumeBar(
+    bar: ResumeBar,
+    item: { canResume?: boolean; interrupted?: boolean } | null,
+    id: string | null,
+    running: boolean
+  ): void {
+    const shown = Boolean(item?.canResume) && !running;
+    bar.element.classList.toggle("is-hidden", !shown);
+    if (!shown) return;
+    const text = item!.interrupted ? "Interrupted. Nothing is lost." : "Stopped.";
+    // Rewritten on every poll, it would be read out each time
+    if (bar.text.textContent !== text) bar.text.textContent = text;
+    bar.button.disabled = id !== null && this.resuming.has(id);
+  }
+
+  /** "Open remote", hidden until there is a link. */
+  private createRemoteLink(): HTMLButtonElement {
+    const link = el("button", "cc-btn-xs cc-remote-link is-hidden", "Open remote ↗") as HTMLButtonElement;
+    link.type = "button";
+    link.addEventListener("click", () => {
+      if (link.dataset.url) void bridge.openExternalUrl(link.dataset.url);
+    });
+    return link;
+  }
+
+  private renderRemoteLink(link: HTMLButtonElement, url: string | undefined): void {
+    link.classList.toggle("is-hidden", !url);
+    link.dataset.url = url ?? "";
+    link.title = url ?? "";
   }
 
   private startRemoteControl(): void {
@@ -2520,6 +2726,7 @@ class ClaudeTeamworkUI {
   /** Shows another chat (or none), dropping everything loaded for the current one. */
   private resetChatView(sessionId: string | null): void {
     this.stopChatPollingTimer();
+    this.chatPollRetry = { delay: 0, at: 0 };
     this.chatViewId++;
     this.activeSessionId = sessionId;
     this.activeSession =
@@ -2528,6 +2735,10 @@ class ClaudeTeamworkUI {
     this.chatHighestSeq = 0;
     this.chatLiveText = "";
     this.chatLiveThinking = "";
+    this.chatLiveTool = "";
+    this.chatApprovals = [];
+    this.approvalCard.update([]);
+    this.chatNodes.clear();
     this.expandedThinkingKeys.clear();
     this.expandedToolOutputKeys.clear();
     this.feedChatHistory();
@@ -2715,11 +2926,21 @@ class ClaudeTeamworkUI {
     }
   }
 
-  private ensureChatPolling(): void {
-    if (this.chatPollTimer !== null) return;
+  private ensureChatPolling(interval = CHAT_POLL_MS): void {
+    if (this.chatPollTimer !== null && this.chatPollInterval === interval) return;
+    this.stopChatPollingTimer();
+    this.chatPollInterval = interval;
     this.chatPollTimer = window.setInterval(() => {
-      void this.pollChatSession(false);
-    }, CHAT_POLL_MS);
+      if (Date.now() >= this.chatPollRetry.at) void this.pollChatSession(false);
+    }, interval);
+  }
+
+  /** Reads the open chat and team at once, without waiting for the next turn of their timers. */
+  private pollNow(): void {
+    this.chatPollRetry.at = 0;
+    this.teamPollRetry.at = 0;
+    void this.pollChatSession(false);
+    void this.pollTeamRun(false);
   }
 
   private stopChatPollingTimer(): void {
@@ -2769,12 +2990,15 @@ class ClaudeTeamworkUI {
         items?: unknown[];
         liveText?: string;
         liveThinking?: string;
+        liveTool?: string;
+        approvals?: unknown;
         nextSeq?: number;
         planLimits?: unknown;
       }>("app_chat_poll", args);
 
       if (this.chatViewId !== viewId) return;
 
+      this.chatPollRetry = { delay: 0, at: 0 };
       this.state.planLimits = normalizePlanLimits(raw.planLimits) ?? this.state.planLimits;
       if (raw.session) {
         const normSession = normalizeSessionSummary(raw.session);
@@ -2798,21 +3022,40 @@ class ClaudeTeamworkUI {
       this.chatLiveText = typeof raw.liveText === "string" ? raw.liveText : "";
       this.chatLiveThinking =
         typeof raw.liveThinking === "string" ? raw.liveThinking : "";
+      this.chatLiveTool = typeof raw.liveTool === "string" ? raw.liveTool : "";
+      this.chatApprovals = normalizeApprovals(raw.approvals);
+      // Measured first, because the card takes room from the conversation
+      const follow = forceFullScroll || isNearBottom(this.chatStreamEl);
+      this.approvalCard.update(this.chatApprovals);
 
       const running = this.activeSession?.status === "running";
       if (running) {
         this.ensureChatPolling();
+      } else if (this.activeSession?.remoteUrl) {
+        this.ensureChatPolling(REMOTE_POLL_MS);
       } else {
         this.stopChatPollingTimer();
       }
 
       this.renderChatChrome();
-      this.renderChatStream(forceFullScroll);
-      this.renderAllStaticControls();
+      this.renderChatStream(follow);
+      this.renderControlsIfChanged();
     } catch (err) {
       if (this.chatViewId !== viewId) return;
-      this.stopChatPollingTimer();
-      if (this.chatItemsBySeq.size === 0) {
+      // The computer may just have woken up, with the agent still working
+      const last = this.activeSession;
+      // A chat that was never read may be working too
+      const active = !last || last.status === "running" || Boolean(last.remoteUrl);
+      const retry = active && !isNotFound(err);
+      const first = this.chatPollRetry.delay === 0;
+      if (retry) {
+        this.chatPollRetry = nextRetry(this.chatPollRetry);
+        this.ensureChatPolling(this.chatPollTimer === null ? CHAT_POLL_MS : this.chatPollInterval);
+      } else {
+        this.stopChatPollingTimer();
+      }
+      // Said once, not at every new try
+      if (this.chatItemsBySeq.size === 0 && (first || !retry)) {
         this.showToast(
           err instanceof Error ? err.message : "Could not load this chat."
         );
@@ -2859,7 +3102,9 @@ class ClaudeTeamworkUI {
 
     const isRunning = session?.status === "running";
     this.composer.setRunning(isRunning);
-    this.composer.setStatus(isRunning ? `${isGeminiModel(this.activeSession?.model) ? "Gemini" : "Claude"} is working…` : "");
+    this.composer.setStatus(isRunning && this.chatApprovals.length > 0 ? "Waiting for your approval" : "");
+    this.renderResumeBar(this.chatResumeBar, session, this.activeSessionId, isRunning);
+    this.renderRemoteLink(this.chatRemoteLink, session?.remoteUrl);
 
     this.historyPanel.setPanelSessions(
       this.state.sessions.map((s) => ({
@@ -2874,210 +3119,254 @@ class ClaudeTeamworkUI {
     this.historyPanel.setActive(this.activeSessionId);
   }
 
+  /**
+   * Draws only what is new. What is already on screen keeps its selected text, its
+   * focus and its place, and a long chat does not get slower while Claude writes.
+   */
   private renderChatStream(forceScrollBottom: boolean): void {
     const stream = this.chatStreamEl;
     const wasNearBottom =
-      forceScrollBottom ||
-      stream.scrollHeight - stream.scrollTop - stream.clientHeight < 75;
-
-    // Everything is drawn again: open outputs keep their place, and a row its focus
-    const focusKey = stream.contains(document.activeElement)
-      ? (document.activeElement as HTMLElement).dataset.toolKey
-      : undefined;
-    const scrolled = new Map<string, number>();
-    for (const box of stream.querySelectorAll<HTMLElement>(".cc-tool-output[data-output-key]")) {
-      if (box.scrollTop > 0) scrolled.set(box.dataset.outputKey!, box.scrollTop);
-    }
-
-    stream.textContent = "";
+      forceScrollBottom || isNearBottom(stream);
 
     const ordered = Array.from(this.chatItemsBySeq.values()).sort(
       (a, b) => a.seq - b.seq
     );
+    const isRunning = this.activeSession?.status === "running";
 
     if (
       ordered.length === 0 &&
       !this.chatLiveText &&
       !this.chatLiveThinking
     ) {
-      stream.appendChild(this.buildWelcomeCard());
+      this.chatNodes.clear();
+      stream.replaceChildren(this.buildWelcomeCard());
       return;
     }
 
     const ws =
       this.activeSession?.workspacePath || this.state.config.workspacePath;
-    const mdCallbacks = {
-      onOpenFile: (p: string) => void bridge.openFileInSidePane(p, ws),
-      onOpenUrl: (u: string) => void bridge.openExternalUrl(u),
-    };
+    if (ws !== this.chatNodesWorkspace) {
+      // The file links open in this folder
+      this.chatNodes.clear();
+      this.chatNodesWorkspace = ws;
+    }
 
     const { resultOf, paired } = pairToolResults(ordered);
+    const nodes: HTMLElement[] = [];
+    const used = new Set<string>();
+    const show = (key: string, signature: string, build: () => HTMLElement) => {
+      const known = this.chatNodes.get(key);
+      const node = known?.signature === signature ? known.node : build();
+      if (node !== known?.node) this.chatNodes.set(key, { signature, node });
+      used.add(key);
+      nodes.push(node);
+    };
 
     for (const item of ordered) {
       if (paired.has(item.seq)) continue;
-
-      if (item.role === "user") {
-        const bubble = el("div", "cc-msg-user");
-        const meta = el("div", "cc-msg-user-meta");
-        meta.append(
-          el("span", "", "You"),
-          el("span", "", formatTimeShort(item.timestamp))
-        );
-        if (item.text) {
-          const copy = el("button", "cc-btn-xs cc-msg-user-copy", "Copy") as HTMLButtonElement;
-          copy.type = "button";
-          copy.title = "Copy this prompt";
-          copy.setAttribute("aria-label", "Copy this prompt");
-          copy.addEventListener("click", async () => {
-            if (await copyTextSafe(item.text || "")) this.showToast("Copied prompt");
-          });
-          meta.appendChild(copy);
-        }
-        bubble.appendChild(meta);
-        if (item.attachments?.length) {
-          bubble.appendChild(buildMessageAttachments(item.attachments));
-        }
-        if (item.text) {
-          bubble.appendChild(el("div", "cc-msg-user-text", item.text));
-        }
-        stream.appendChild(bubble);
-        continue;
-      }
-
-      if (item.kind === "thinking") {
-        stream.appendChild(
-          this.buildThinkingCard(`seq-${item.seq}`, item.text || "", false)
-        );
-        continue;
-      }
-
-      if (item.kind === "tool_use") {
-        const result = resultOf.get(item.seq);
-        stream.appendChild(
-          this.buildToolRow(
-            item,
-            item.output ?? (result && (result.output || result.text || "")),
-            Boolean(item.isError || result?.isError),
-            ws
-          )
-        );
-        continue;
-      }
-
-      if (item.kind === "tool_result") {
-        stream.appendChild(
-          this.buildToolRow(
-            { ...item, toolName: item.toolName || "Result", text: undefined },
-            item.output || item.text || "",
-            Boolean(item.isError),
-            ws
-          )
-        );
-        continue;
-      }
-
-      if (item.kind === "error") {
-        stream.appendChild(this.buildErrorCard(item.text || item.output || "Error", item.provider));
-        continue;
-      }
-
-      if (item.kind === "meta") {
-        stream.appendChild(this.buildMetaFooter(item));
-        continue;
-      }
-
-      // Assistant text response
-      if (item.text) {
-        const card = el("div", "cc-msg-assistant");
-        const head = el("div", "cc-msg-assistant-head");
-        const roleTag = el("span", "cc-msg-assistant-role", item.provider ? "Gemini" : "Claude");
-
-        const rightActions = el("div", "cc-composer-actions");
-        if (bridge.canAttachContext()) {
-          const attachBtn = el(
-            "button",
-            "cc-btn-xs",
-            "Attach to Gemini"
-          ) as HTMLButtonElement;
-          attachBtn.type = "button";
-          attachBtn.title =
-            "Attach this Claude output as a context pill on your next Gemini chat message";
-          attachBtn.addEventListener("click", () => {
-            void bridge.attachToConversation("Claude Code Output", item.text || "");
-          });
-          rightActions.appendChild(attachBtn);
-        }
-
-        const copyBtn = el("button", "cc-btn-xs", "Copy") as HTMLButtonElement;
-        copyBtn.type = "button";
-        copyBtn.addEventListener("click", async () => {
-          const ok = await copyTextSafe(item.text || "");
-          if (ok) this.showToast("Copied response");
-        });
-        rightActions.appendChild(copyBtn);
-
-        head.append(roleTag, rightActions);
-        card.append(head, renderMarkdown(item.text, mdCallbacks));
-
-        if (item.costUsd !== undefined || item.durationMs !== undefined) {
-          card.appendChild(this.buildMetaFooter(item));
-        }
-        stream.appendChild(card);
-      }
+      if (item.role === "assistant" && item.kind === "text" && !item.text) continue;
+      const result = resultOf.get(item.seq);
+      const waiting = isRunning && item.kind === "tool_use" && !result && item.output === undefined;
+      show(`seq-${item.seq}`, `${result?.seq ?? ""}${waiting ? "waiting" : ""}`, () => {
+        const node = this.buildChatItem(item, result, ws);
+        node.classList.toggle("is-waiting", waiting);
+        return node;
+      });
     }
 
-    // Live Streaming Thinking
     if (this.chatLiveThinking) {
-      stream.appendChild(
+      show("live-thinking", this.chatLiveThinking, () =>
         this.buildThinkingCard("live-thinking", this.chatLiveThinking, true)
       );
     }
-
-    // Live Streaming Assistant Text
-    const answering = isGeminiModel(this.activeSession?.model) ? "Gemini" : "Claude";
     if (this.chatLiveText) {
-      const liveCard = el("div", "cc-msg-assistant");
-      const head = el("div", "cc-msg-assistant-head");
-      const role = el("span", "cc-msg-assistant-role");
-      role.append(
-        el("span", "cc-status-dot working"),
-        document.createTextNode(`${answering} (streaming…)`)
-      );
-      head.appendChild(role);
-      liveCard.append(head, renderMarkdown(this.chatLiveText, mdCallbacks));
-      stream.appendChild(liveCard);
+      show("live-text", this.chatLiveText, () => {
+        const card = el("div", "cc-msg-assistant is-live");
+        card.appendChild(renderMarkdown(this.chatLiveText, this.chatMarkdown(ws)));
+        return card;
+      });
     }
 
-    // Running Status Bar inside stream bottom
-    if (this.activeSession?.status === "running") {
-      const runFooter = el("div", "cc-meta-footer");
-      const soFar = describeUsage(this.activeSession.usage);
-      const left = el("span", "", `● ${answering} is working…${soFar ? ` ${soFar} in this chat` : ""}`);
-      const stopInline = el("button", "cc-btn-stop", "■ Stop") as HTMLButtonElement;
-      stopInline.type = "button";
-      stopInline.addEventListener("click", () => void this.stopActiveChat());
-      runFooter.append(left, stopInline);
-      stream.appendChild(runFooter);
+    if (isRunning) {
+      show("working", "", () => {
+        const line = el("div", "cc-working");
+        const mark = el("span", "cc-working-mark", "✻");
+        mark.setAttribute("aria-hidden", "true");
+        // It changes every second, which a screen reader must not read out
+        line.setAttribute("aria-live", "off");
+        line.append(mark, el("span", "cc-working-text"), el("span", "cc-working-detail"));
+        return line;
+      });
+      this.updateWorkingLine(nodes[nodes.length - 1], ordered);
     } else {
       const total = describeUsage(this.activeSession?.usage, this.activeSession?.costUsd);
-      if (total) {
-        const sessionMeta = el("div", "cc-meta-footer", `Chat total: ${total}`);
-        sessionMeta.title = usageTooltip(this.activeSession?.usage);
-        stream.appendChild(sessionMeta);
+      // After a single prompt, the line of the answer already says it
+      if (total && ordered.filter((item) => item.role === "user").length > 1) {
+        show("total", total, () => {
+          const sessionMeta = el("div", "cc-meta-footer", `Chat total: ${total}`);
+          sessionMeta.title = usageTooltip(this.activeSession?.usage);
+          return sessionMeta;
+        });
       }
     }
 
-    for (const box of stream.querySelectorAll<HTMLElement>(".cc-tool-output[data-output-key]")) {
-      box.scrollTop = scrolled.get(box.dataset.outputKey!) ?? 0;
+    for (const key of this.chatNodes.keys()) {
+      if (!used.has(key)) this.chatNodes.delete(key);
     }
-    if (focusKey) {
+
+    // A tool row is drawn again when its result arrives, and must keep the focus
+    const focused = stream.contains(document.activeElement)
+      ? (document.activeElement as HTMLElement)
+      : null;
+    const focusKey = focused?.dataset.toolKey;
+    const wanted = new Set<Node>(nodes);
+    for (const child of [...stream.childNodes]) if (!wanted.has(child)) child.remove();
+    nodes.forEach((node, i) => {
+      if (stream.childNodes[i] !== node) stream.insertBefore(node, stream.childNodes[i] ?? null);
+    });
+    if (focusKey && !focused!.isConnected) {
       stream
         .querySelector<HTMLElement>(`[data-tool-key="${focusKey}"]`)
         ?.focus({ preventScroll: true });
     }
+
+    const thinking = this.chatNodes.get("live-thinking")?.node.querySelector(".cc-thinking-body");
+    if (thinking) thinking.scrollTop = thinking.scrollHeight;
     if (wasNearBottom) {
       stream.scrollTop = stream.scrollHeight;
     }
+  }
+
+  /** Says what is happening now, since a long file or command may show nothing for a while. */
+  private updateWorkingLine(line: HTMLElement, ordered: ChatStreamItem[]): void {
+    const last = ordered[ordered.length - 1];
+    const text =
+      this.chatApprovals.length > 0
+        ? "Waiting for your approval"
+        : this.chatLiveThinking
+          ? "Thinking…"
+          : this.chatLiveTool
+            ? `Preparing ${this.chatLiveTool}…`
+            : this.chatLiveText
+              ? "Writing…"
+              : last?.kind === "tool_use"
+                ? `Running ${last.toolName || "a tool"}…`
+                : "Working…";
+    const prompt = ordered.filter((item) => item.role === "user").pop();
+    const startedAt = new Date(prompt?.timestamp ?? NaN).getTime();
+    const seconds = Math.max(0, Math.floor((Date.now() - startedAt) / 1000));
+    const elapsed = Number.isNaN(startedAt)
+      ? ""
+      : seconds < 60
+        ? `${seconds}s`
+        : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
+    const detail = [elapsed, describeUsage(this.activeSession?.usage)].filter(Boolean).join(" · ");
+    line.children[1].textContent = text;
+    line.children[2].textContent = detail;
+  }
+
+  private chatMarkdown(ws?: string) {
+    return {
+      onOpenFile: (p: string) => void bridge.openFileInSidePane(p, ws),
+      onOpenUrl: (u: string) => void bridge.openExternalUrl(u),
+    };
+  }
+
+  private buildChatItem(
+    item: ChatStreamItem,
+    result: ChatStreamItem | undefined,
+    ws?: string
+  ): HTMLElement {
+    if (item.role === "user") {
+      const bubble = el("div", "cc-msg-user");
+      bubble.title = formatTimeShort(item.timestamp);
+      if (item.attachments?.length) {
+        bubble.appendChild(buildMessageAttachments(item.attachments));
+      }
+      if (item.text) {
+        const copy = el("button", "cc-btn-xs cc-msg-copy", "Copy") as HTMLButtonElement;
+        copy.type = "button";
+        copy.title = "Copy this prompt";
+        copy.setAttribute("aria-label", "Copy this prompt");
+        copy.addEventListener("click", async () => {
+          if (await copyTextSafe(item.text || "")) this.showToast("Copied prompt");
+        });
+        bubble.append(el("div", "cc-msg-user-text", item.text), copy);
+      }
+      return bubble;
+    }
+
+    if (item.kind === "thinking") {
+      return this.buildThinkingCard(`seq-${item.seq}`, item.text || "", false);
+    }
+    if (item.kind === "tool_use") {
+      return this.buildToolRow(
+        item,
+        item.output ?? (result && (result.output || result.text || "")),
+        Boolean(item.isError || result?.isError),
+        ws
+      );
+    }
+    if (item.kind === "tool_result") {
+      return this.buildToolRow(
+        { ...item, toolName: item.toolName || "Result", text: undefined },
+        item.output || item.text || "",
+        Boolean(item.isError),
+        ws
+      );
+    }
+    if (item.kind === "error") {
+      return this.buildErrorCard(item.text || item.output || "Error", item.provider);
+    }
+    if (item.kind === "meta") return this.buildMetaFooter(item);
+
+    // Assistant text response
+    const card = el("div", "cc-msg-assistant");
+    if (item.provider) card.appendChild(el("div", "cc-msg-provider", "Gemini"));
+    card.appendChild(renderMarkdown(item.text || "", this.chatMarkdown(ws)));
+    const actions = el("div", "cc-msg-copy");
+    if (bridge.canAttachContext()) {
+      const attachBtn = el("button", "cc-btn-xs", "Attach to Gemini") as HTMLButtonElement;
+      attachBtn.type = "button";
+      attachBtn.title =
+        "Attach this Claude output as a context pill on your next Gemini chat message";
+      attachBtn.addEventListener("click", () => {
+        void bridge.attachToConversation("Claude Code Output", item.text || "");
+      });
+      actions.appendChild(attachBtn);
+    }
+    const copyBtn = el("button", "cc-btn-xs", "Copy") as HTMLButtonElement;
+    copyBtn.type = "button";
+    copyBtn.title = "Copy this answer";
+    copyBtn.addEventListener("click", async () => {
+      if (await copyTextSafe(item.text || "")) this.showToast("Copied response");
+    });
+    actions.appendChild(copyBtn);
+    card.appendChild(actions);
+    if (item.costUsd !== undefined || item.durationMs !== undefined) {
+      card.appendChild(this.buildMetaFooter(item));
+    }
+    return card;
+  }
+
+  private async replyApproval(
+    where: { sessionId?: string; runId?: string },
+    requestId: string,
+    decision: ApprovalDecision
+  ): Promise<void> {
+    try {
+      const { ok } = await bridge.callTool<{ ok?: boolean }>("app_approval", {
+        ...where,
+        requestId,
+        decision,
+      });
+      if (!ok) this.showToast("This request is no longer open.");
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : "Could not send the answer.");
+      throw err;
+    }
+    if (where.runId) await this.pollTeamRun(false);
+    else await this.pollChatSession(false);
   }
 
   private buildWelcomeCard(): HTMLElement {
@@ -3211,40 +3500,29 @@ class ClaudeTeamworkUI {
     text: string,
     isLive: boolean
   ): HTMLElement {
-    const card = el("div", "cc-thinking-card");
-    const expanded = isLive || this.expandedThinkingKeys.has(key);
+    const card = el("div", `cc-thinking-card${isLive ? " is-live" : ""}`);
+    const body = el("div", "cc-thinking-body", text);
+    if (isLive) {
+      card.append(body);
+      return card;
+    }
 
     const header = el("button", "cc-thinking-header") as HTMLButtonElement;
     header.type = "button";
-
-    const left = el("span", "cc-thinking-title");
-    if (isLive) {
-      left.appendChild(el("span", "cc-status-dot working"));
-      left.appendChild(document.createTextNode("Thinking live…"));
-    } else {
-      left.appendChild(document.createTextNode("✦ Thinking"));
-    }
-
-    const toggleLabel = el("span", "", expanded ? "Hide ▴" : "Show ▾");
-    header.append(left, toggleLabel);
-
-    const body = el(
-      "div",
-      `cc-thinking-body${expanded ? "" : " is-hidden"}`,
-      text
-    );
-
+    const arrow = el("span", "cc-tool-arrow", "›");
+    arrow.setAttribute("aria-hidden", "true");
+    header.append(el("span", "", "Thinking"), arrow);
+    const update = () => {
+      const open = this.expandedThinkingKeys.has(key);
+      card.classList.toggle("is-open", open);
+      header.setAttribute("aria-expanded", String(open));
+      body.classList.toggle("is-hidden", !open);
+    };
     header.addEventListener("click", () => {
-      if (this.expandedThinkingKeys.has(key)) {
-        this.expandedThinkingKeys.delete(key);
-      } else {
-        this.expandedThinkingKeys.add(key);
-      }
-      const nowOpen = this.expandedThinkingKeys.has(key);
-      body.classList.toggle("is-hidden", !nowOpen);
-      toggleLabel.textContent = nowOpen ? "Hide ▴" : "Show ▾";
+      if (!this.expandedThinkingKeys.delete(key)) this.expandedThinkingKeys.add(key);
+      update();
     });
-
+    update();
     card.append(header, body);
     return card;
   }
@@ -3305,7 +3583,7 @@ class ClaudeTeamworkUI {
     }
 
     // The change itself is worth seeing without a click
-    if (diff) row.appendChild(renderDiffBlock(diff));
+    if (diff) row.appendChild(renderChangeBlock(diff));
     if (!canOpen) return row;
 
     const key = `tool-${item.seq}`;
@@ -3333,7 +3611,6 @@ class ClaudeTeamworkUI {
         if (details) body.appendChild(el("div", command ? "cc-bash-cmd" : "cc-tool-output", details));
         if (result) {
           const box = el("div", `cc-tool-output${isError ? " is-error" : ""}`, result);
-          box.dataset.outputKey = key;
           box.tabIndex = 0;
           body.appendChild(box);
         }
@@ -3545,6 +3822,7 @@ class ClaudeTeamworkUI {
 
   private showTeamRun(runId: string | null): void {
     this.stopTeamPollingTimer();
+    this.teamPollRetry = { delay: 0, at: 0 };
     this.activeRunId = runId;
     this.activeRun = this.state.teamRuns.find((r) => r.id === runId) || null;
     this.teamMembers = [];
@@ -3553,6 +3831,7 @@ class ClaudeTeamworkUI {
     this.openAgent = null;
     this.graphSignature = "";
     this.comparisonEl.open = false;
+    this.teamApprovalCard.update([]);
     this.teamConversation.clear();
     this.feedTeamHistory();
     this.setTeamTarget("team");
@@ -3600,6 +3879,15 @@ class ClaudeTeamworkUI {
       case "/review":
         if (!remainder.trim()) this.teamComposer.setText(REVIEW_PROMPT);
         break;
+      case "/continue":
+        this.teamComposer.setText(remainder.trim());
+        void this.resumeTeam();
+        break;
+      case "/remote-control":
+      case "/rc":
+        this.teamComposer.setText(remainder.trim());
+        void this.turnOnRemoteControl();
+        break;
       case "/new":
         this.startNewTeam();
         return;
@@ -3609,6 +3897,14 @@ class ClaudeTeamworkUI {
         return;
     }
     this.teamComposer.focus();
+  }
+
+  private async turnOnRemoteControl(): Promise<void> {
+    await this.saveConfigPatch({ remoteControl: true });
+    // A failed save has already said why
+    if (this.state.config.remoteControl) {
+      this.showToast("Remote Control is on. It applies from the next turn.");
+    }
   }
 
   /** The first message starts a team; the next ones go to it, or to the chosen agent. */
@@ -3645,7 +3941,7 @@ class ClaudeTeamworkUI {
   private ensureTeamPolling(): void {
     if (this.teamPollTimer !== null) return;
     this.teamPollTimer = window.setInterval(() => {
-      void this.pollTeamRun(false);
+      if (Date.now() >= this.teamPollRetry.at) void this.pollTeamRun(false);
     }, TEAM_POLL_MS);
   }
 
@@ -3673,12 +3969,14 @@ class ClaudeTeamworkUI {
         run?: unknown;
         members?: unknown[];
         board?: unknown[];
+        approvals?: unknown;
         nextSeq?: number;
         planLimits?: unknown;
       }>("app_team_poll", args);
 
       if (this.activeRunId !== requestedRunId) return;
 
+      this.teamPollRetry = { delay: 0, at: 0 };
       this.state.planLimits = normalizePlanLimits(raw.planLimits) ?? this.state.planLimits;
       // Before the summary, which keeps a copy of who is in the team
       if (Array.isArray(raw.members)) {
@@ -3713,10 +4011,19 @@ class ClaudeTeamworkUI {
         this.stopTeamPollingTimer();
       }
 
-      this.renderTeam(forceScroll);
-      this.renderAllStaticControls();
-    } catch {
-      this.stopTeamPollingTimer();
+      const follow = forceScroll || isNearBottom(this.teamConversation.element);
+      this.teamApprovalCard.update(normalizeApprovals(raw.approvals));
+      this.renderTeam(follow);
+      this.renderControlsIfChanged();
+    } catch (err) {
+      if (this.activeRunId !== requestedRunId) return;
+      // A team that was never read may be working too
+      if ((!this.activeRun || isTeamStatusActive(this.activeRun.status)) && !isNotFound(err)) {
+        this.teamPollRetry = nextRetry(this.teamPollRetry);
+        this.ensureTeamPolling();
+      } else {
+        this.stopTeamPollingTimer();
+      }
     } finally {
       this.teamPollInFlight = false;
       // Another team or agent was opened while this answer was on its way
@@ -3789,7 +4096,9 @@ class ClaudeTeamworkUI {
   }
 
   private renderAgentPanel(): void {
-    this.agentPanel.show(this.teamMembers.find((m) => stripAt(m.name) === this.openAgent));
+    const member = this.teamMembers.find((m) => stripAt(m.name) === this.openAgent);
+    this.agentPanel.show(member);
+    this.renderRemoteLink(this.agentRemoteLink, member?.remoteUrl);
   }
 
   private renderTeam(forceScroll: boolean): void {
@@ -3819,6 +4128,8 @@ class ClaudeTeamworkUI {
     );
     this.teamHeadEl.classList.toggle("is-hidden", !run);
     this.renderAgentPanel();
+    this.renderResumeBar(this.teamResumeBar, run, this.activeRunId, active);
+    this.renderRemoteLink(this.teamRemoteLink, run?.remoteUrl);
 
     if (!run) {
       if (!this.activeRunId) this.teamConversation.showEmpty(this.buildTeamWelcome());
@@ -3994,7 +4305,7 @@ class ClaudeTeamworkUI {
       authorHead.appendChild(version);
     }
     authorCard.append(authorHead, el("p", "", "Created by Eduardo Betezek Monteiro"));
-    wrap.append(authorCard, this.updatesCard.element);
+    wrap.append(authorCard, this.updatesCard.element, this.buildRemoteControlCard());
 
     // 1. Gemini / Claude Separation Reminder Card
     const geminiCard = el("div", "cc-card cc-gemini-callout");
@@ -4213,6 +4524,33 @@ class ClaudeTeamworkUI {
 
     diagCard.append(diagHead, kv);
     wrap.appendChild(diagCard);
+  }
+
+  private buildRemoteControlCard(): HTMLElement {
+    const card = el("div", "cc-card cc-remote-card");
+    const label = el("label", "cc-checkbox-label");
+    const toggle = document.createElement("input");
+    toggle.type = "checkbox";
+    toggle.className = "cc-switch";
+    toggle.setAttribute("role", "switch");
+    toggle.checked = this.state.config.remoteControl;
+    toggle.addEventListener("change", () => {
+      // A save that fails leaves the switch showing what is really set
+      void this.saveConfigPatch({ remoteControl: toggle.checked }).then(() => {
+        toggle.checked = this.state.config.remoteControl;
+      });
+    });
+    label.append(toggle, el("span", "", "Show chats and teams in Remote Control"));
+    card.append(
+      el("h3", "", "Remote Control"),
+      label,
+      el(
+        "p",
+        "",
+        "Follow and answer them in the Claude app or at claude.ai/code. Needs a Claude account sign-in, not an API key. Anyone signed in to your account can control them."
+      )
+    );
+    return card;
   }
 
   /* ========================================================================
@@ -4437,6 +4775,21 @@ class ClaudeTeamworkUI {
 /* ==========================================================================
    Pure DOM Helpers & Formatting Utilities
    ========================================================================== */
+
+/** The chat or team is gone, so asking again is useless. */
+function isNotFound(err: unknown): boolean {
+  return /(session|run) not found/i.test(err instanceof Error ? err.message : String(err));
+}
+
+/** Twice as long after each failure, up to the limit. */
+function nextRetry({ delay }: PollRetry): PollRetry {
+  const next = Math.min(POLL_RETRY_MAX_MS, delay * 2 || 500);
+  return { delay: next, at: Date.now() + next };
+}
+
+function isNearBottom(box: HTMLElement): boolean {
+  return box.scrollHeight - box.scrollTop - box.clientHeight < 75;
+}
 
 function el(tag: string, className = "", text?: string): HTMLElement {
   const node = document.createElement(tag);

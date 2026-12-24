@@ -159,9 +159,13 @@ export function leanArgs(tools: string): string[] {
   return ["--tools", tools, "--strict-mcp-config", "--disable-slash-commands"];
 }
 
-/** Auto mode lets the CLI decide which commands are safe; the others are set by the tools. */
+/** The CLI refuses to skip the permissions as root, where Full stays with its list of tools. */
+const isRoot = () => process.getuid?.() === 0;
+
+/** Auto mode lets the CLI decide which commands are safe, and Full never asks. */
 export function modeArgs(mode: PermissionMode | undefined): string[] {
-  return mode === "auto" ? ["--permission-mode", "auto"] : [];
+  if (mode === "auto") return ["--permission-mode", "auto"];
+  return mode === "full" && !isRoot() ? ["--permission-mode", "bypassPermissions"] : [];
 }
 
 /** Left out on `auto`, so that a size saved in Claude Code itself still counts. */

@@ -43,10 +43,12 @@ const REQUIRED_APP_TOOLS = [
   "app_sign_in",
   "app_remote_control",
   "app_chat_send",
+  "app_chat_resume",
   "app_chat_poll",
   "app_chat_stop",
   "app_chat_delete",
   "app_team_start",
+  "app_team_resume",
   "app_team_poll",
   "app_team_stop",
   "app_team_message",
@@ -271,6 +273,9 @@ const FLAGS_WITH_VALUE = new Set([
   "--disallowedTools",
   "--disallowed-tools",
   "--permission-mode",
+  "--permission-prompt-tool",
+  "--effort",
+  "--settings",
   "--max-turns",
   "--system-prompt",
   "--append-system-prompt",
@@ -352,7 +357,12 @@ function logEvent(record) {
 }
 
 (async () => {
-  const stdinText = await readStdinIfNeeded();
+  let stdinText = await readStdinIfNeeded();
+  if (argv.includes("--input-format")) {
+    // stdin stays open for the answers to permission requests, which this CLI never makes
+    process.stdin.unref?.();
+    stdinText = JSON.parse(stdinText.split("\\n")[0]).message.content;
+  }
   const prompt = (positional.join(" ") || stdinText || "").trim();
   const combinedText = (systemPrompt + "\\n" + prompt);
   const startedAt = Date.now();
@@ -1320,6 +1330,8 @@ async function verifyStandaloneMcpAndE2E() {
         ...baseEnv,
         CLAUDE_TEAMWORK_MOCK_BIN: mockBinPath,
         CLAUDE_CONFIG_DIR: tmpClaudeConfig,
+        // A test must not keep the computer of whoever runs it awake
+        CLAUDE_TEAMWORK_KEEP_AWAKE: "0",
       },
     }
   );
@@ -1396,6 +1408,34 @@ async function verifyStandaloneMcpAndE2E() {
       "MCP tools/list metadata",
       "open_claude_teamwork (aux_pane + global) and all app_* tools (visibility: ['app']) verified"
     );
+
+    // Remote Control is off until asked for, and saving replaces the file in one step
+    const configFile = path.join(tmpDataDir, "config.json");
+    const setRemote = async (remoteControl) =>
+      (await client.callTool("app_save_config", { remoteControl })).data?.config?.remoteControl;
+    const initial = (await client.callTool("app_get_state", {})).data?.config?.remoteControl;
+    const enabled = await setRemote(true);
+    const first = fs.statSync(configFile);
+    const stored = JSON.parse(fs.readFileSync(configFile, "utf8")).remoteControl;
+    const disabled = await setRemote(false);
+    const second = fs.statSync(configFile);
+    assert(
+      initial === false && enabled === true && stored === true && disabled === false,
+      "@backend",
+      "remoteControl setting",
+      `Expected false, true, true, false; got ${JSON.stringify([initial, enabled, stored, disabled])}`
+    );
+    const leftovers = fs.readdirSync(tmpDataDir).filter((name) => name.startsWith(".tmp-"));
+    assert(
+      leftovers.length === 0 &&
+        (process.platform === "win32" || (first.ino !== second.ino && (second.mode & 0o777) === 0o600)),
+      "@backend",
+      "Atomic private write",
+      `Expected a new private file and no temporary one; leftovers=${leftovers.join(", ")}, mode=${(
+        second.mode & 0o777
+      ).toString(8)}`
+    );
+    recordPass("Remote Control setting & atomic save", "default off, saved, and replaced in one step");
 
     for (const action of ["get", "clear"]) {
       const context = await client.callTool("app_team_context", { action, workspacePath: tmpDataDir });

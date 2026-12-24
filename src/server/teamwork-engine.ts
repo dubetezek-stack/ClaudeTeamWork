@@ -4,7 +4,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
+import { appendToLog, logNewTurn, logToolCall, readAnswerJson } from "../shared/agent-log";
+import { ApprovalDesk, approvalArgs, asksUser, userMessageLine } from "./approvals";
 import {
+  buildToolDiffPreview,
   prepareAttachments,
   writeAttachments,
   type AttachmentInput,
@@ -42,6 +45,7 @@ import {
   getGeminiInfo,
   locateAgyBinary,
 } from "./gemini";
+import { keepAwake } from "./keep-awake";
 import {
   INSTALL_COMMANDS,
   isWindows,
@@ -55,6 +59,7 @@ import {
 } from "./platform";
 import { extractNotes, SharedContext, type FileRef, type NewNote } from "./shared-context";
 import { ReadPool } from "./read-pool";
+import { RemoteLink } from "./remote-link";
 import { describeToolCall } from "./tool-label";
 import { addUsage, latestPlanLimits, limitsSection, lowestGeminiLimit, UsageMeter } from "./usage";
 import {
@@ -62,6 +67,8 @@ import {
   availableToolsForMode,
   isGeminiModel,
   type AgentTurnOutput,
+  type ApprovalDecision,
+  type ApprovalRequest,
   type ChatAttachment,
   type ContextWindow,
   type EffortSetting,
@@ -252,6 +259,9 @@ const WORKING_RULES = [
   `- Stop when the assignment is done. Keep the final report under 900 characters.`,
   `- Others may be changing this project too. Never run \`git stash\`, \`checkout\`, \`switch\`, \`restore\`, \`reset\` or \`clean\`, or otherwise discard or set aside changes you did not make, unless the user's request asks for it.`,
 ];
+
+/** The user may be away, and a worker that waits for an answer holds up the team. */
+const COMMANDS_ASK_RULE = `- In this run a worker's commands may stop until the user approves them. Give workers only the commands their task cannot do without, and leave checks, builds and installs to @verifier, who does not have to ask. So keep "verify" true when the work needs one of them.`;
 
 const MAX_EARLIER_REQUESTS_CHARS = 3_000;
 
@@ -589,6 +599,8 @@ export interface TeamDefaults {
   splitSimple?: boolean;
   contextWindow?: ContextWindow;
   useNativeAgentTeams: boolean;
+  /** Shows each Claude agent in Remote Control while it works. */
+  remoteControl?: boolean;
   anthropicApiKey?: string;
 }
 
@@ -623,8 +635,56 @@ function resolveTeamSettings(input: Omit<StartTeamInput, "goal">, defaults: Team
   };
 }
 
+/** One request on its way through lead, workers and verifier. Deleted when it ends. */
+interface Pipeline {
+  step: "plan" | "work" | "verify";
+  /** Set for a new request on a finished run; without it, the run's goal is planned. */
+  followUp?: {
+    request: string;
+    previous: Pick<TeamRunSummary, "status" | "error"> & { leadLowered: boolean };
+  };
+  /** What the user says after this many posts belongs to this request. */
+  boardStart: number;
+  userEffort?: EffortSetting;
+  geminiWorkerModel?: string;
+  /** What the lead was told about Gemini when it planned. */
+  geminiReady?: boolean;
+  /** Set when the lead does the work itself. */
+  leadWork?: {
+    task: LeadTask;
+    /** It runs on a cheaper model, in a new conversation. */
+    lowered: boolean;
+    /** What the user told the team while the lead was planning. */
+    messages: string[];
+  };
+  /** The audit that asked for a fix, so that the next one only checks the fix. */
+  firstAudit?: { report: string; reports: string; fixed: string[]; edits: number };
+  /** Fixes the verifier asked for that have not ended. */
+  fixes?: Array<{ worker: string; feedback: string; started?: boolean }>;
+  /** The parts of the run state that Resume needs, filled in when the run is saved. */
+  kept?: {
+    instructions: Array<[string, string]>;
+    context: Array<[string, FileRef[]]>;
+    turns: Array<[string, PipelineTurn]>;
+    inbox: Array<[string, string[]]>;
+    strayEdits: Array<[string, string[]]>;
+    userEdits: number;
+  };
+}
+
+/** The last step a member began in the pipeline. */
+interface PipelineTurn {
+  step: string;
+  /** Its conversation, while that step has not ended well. */
+  session?: string;
+}
+
+/** `pipeline` stays on the server: neither a poll nor the list returns it. */
+type SavedRun = TeamRunRecord & { pipeline?: Pipeline };
+
 interface InternalRunState {
-  record: TeamRunRecord;
+  record: SavedRun;
+  turns: Map<string, PipelineTurn>;
   instructionsByMember: Map<string, string>;
   contextByMember: Map<string, FileRef[]>;
   /** What the Claude agents read and changed, for those that start later. Never saved. */
@@ -632,6 +692,15 @@ interface InternalRunState {
   /** Workers whose turn in the pipeline has not started yet. */
   queued: Set<string>;
   activeProcs: Map<string, ChildProcess>;
+  /** What each process waits for the user to allow. */
+  desks: WeakMap<ChildProcess, ApprovalDesk>;
+  /** Where each process can be followed in Remote Control. */
+  remotes: WeakMap<ChildProcess, RemoteLink>;
+  remoteControl: boolean;
+  /** The user was told once that Remote Control does not work. */
+  remoteWarned: boolean;
+  /** What each running process is writing. */
+  writing: WeakMap<ChildProcess, () => { live: string; reply: string }>;
   /** Members whose prompt is being built, just before their process starts. */
   preparing: Set<string>;
   stoppedMembers: Set<string>;
@@ -662,7 +731,15 @@ interface MemberTurnOptions {
   resumeSession?: boolean;
   /** The lead replies in text like a worker, not with its JSON plan. */
   textReply?: boolean;
+  /** A step of the pipeline, whose conversation is kept for Resume. */
+  inPipeline?: boolean;
 }
+
+/** What the steps of a pipeline have in common. */
+type StepAccess = Pick<
+  MemberTurnOptions,
+  "allowedTools" | "permissionMode" | "binaryPath" | "configuredApiKey"
+>;
 
 /** The first prompt of a turn may need the shared context, which takes a moment to read. */
 type TurnWithInboxOptions = Omit<MemberTurnOptions, "prompt"> & {
@@ -683,6 +760,11 @@ interface CliTurn {
   binaryPath: string;
   args: string[];
   env: Record<string, string | undefined>;
+  stdinData?: string;
+  /** The input stays open until the answer, for approvals and Remote Control. */
+  keepsInput?: boolean;
+  /** The name to show in Remote Control. */
+  remoteName?: string;
   onEvent(evt: Record<string, unknown>): void;
   /** Returns true to end the process. */
   onStderr?(text: string): boolean;
@@ -753,14 +835,104 @@ function verifierTools(mode: PermissionMode): string {
   return mode === "plan" ? allowedToolsForMode("plan") : "Read,Glob,Grep,Bash";
 }
 
-function newRunState(record: TeamRunRecord): InternalRunState {
+const ACTIVE_STATUSES: TeamRunStatus[] = ["planning", "executing", "verifying", "fixing"];
+
+/** A message to the team that is only one of these words resumes the run. */
+const RESUME_WORD = /^(?:retomar|retome|continuar|continue|continua|resume)\s*[.!?…]?$/i;
+
+/** While an agent works, what it did is saved at most this often. */
+const SAVE_INTERVAL_MS = 2_000;
+
+const CONTINUE_RULE = `Your last turn was cut off before it ended. Continue from where you stopped. First check what is already done, in this conversation and in the files, and do not repeat it.`;
+
+/** The CLI ended before it wrote the conversation to disk. */
+const LOST_CONVERSATION = /no conversation found/i;
+
+/** Puts back what the last process saved. A run that cannot be read is only shown. */
+function restorePipeline(state: InternalRunState): void {
+  const { record } = state;
+  if (!record.pipeline) return;
+  try {
+    const { step, kept } = record.pipeline;
+    if (!["plan", "work", "verify"].includes(step) || !kept) throw new Error("Unknown pipeline");
+    state.instructionsByMember = new Map(kept.instructions);
+    state.contextByMember = new Map(kept.context);
+    state.turns = new Map(kept.turns);
+    state.inbox = new Map(kept.inbox);
+    state.strayEdits = new Map(kept.strayEdits.map(([name, files]) => [name, new Set(files)]));
+    state.userEdits = kept.userEdits;
+  } catch {
+    delete record.pipeline;
+  }
+}
+
+function toSaved({ record, ...state }: InternalRunState): SavedRun {
+  if (!record.pipeline) return record;
+  return {
+    ...record,
+    pipeline: {
+      ...record.pipeline,
+      kept: {
+        instructions: [...state.instructionsByMember],
+        context: [...state.contextByMember],
+        turns: [...state.turns],
+        inbox: [...state.inbox],
+        strayEdits: [...state.strayEdits].map(([name, files]) => [name, [...files]]),
+        userEdits: state.userEdits,
+      },
+    },
+  };
+}
+
+/** The request the pipeline works on. */
+function pipelineGoal({ run, pipeline }: SavedRun): string {
+  return pipeline?.followUp
+    ? `${pipeline.followUp.request}\n(Follow-up request. What the team was first asked, for context only: ${run.goal})`
+    : run.goal;
+}
+
+function isBusy(state: InternalRunState): boolean {
+  return state.orchestrating || state.followUps.size > 0 || state.activeProcs.size > 0;
+}
+
+function canResume(state: InternalRunState): boolean {
+  return Boolean(state.record.pipeline) && !isBusy(state);
+}
+
+/** The run as the UI sees it. */
+function runSummary(state: InternalRunState): TeamRunSummary {
+  return {
+    ...state.record.run,
+    canResume: canResume(state),
+    remoteUrl: remoteUrl(state, "lead"),
+  };
+}
+
+function remoteUrl(state: InternalRunState, memberName: string): string | undefined {
+  const child = state.activeProcs.get(memberName);
+  return child && state.remotes.get(child)?.url;
+}
+
+/** After a verdict, only a worker that failed still has something to resume. */
+function endPipeline({ record }: InternalRunState): void {
+  if (record.members.some((m) => m.status === "error" && doesWork(record.run, m))) return;
+  delete record.pipeline;
+}
+
+function newRunState(record: SavedRun): InternalRunState {
   return {
     record,
+    turns: new Map(),
     instructionsByMember: new Map(),
     contextByMember: new Map(),
     pool: new ReadPool(record.run.workspacePath),
     queued: new Set(),
     activeProcs: new Map(),
+    desks: new WeakMap(),
+    remotes: new WeakMap(),
+    remoteControl: false,
+    remoteWarned: false,
+    writing: new WeakMap(),
     preparing: new Set(),
     stoppedMembers: new Set(),
     cancelled: false,
@@ -777,6 +949,7 @@ export class TeamworkEngine {
   private readonly attachmentsDir: string;
   public readonly sharedContext: SharedContext;
   private runs = new Map<string, InternalRunState>();
+  private saveTimer: NodeJS.Timeout | null = null;
 
   constructor(
     dataDir: string,
@@ -831,19 +1004,15 @@ export class TeamworkEngine {
     try {
       if (!fs.existsSync(this.runsFilePath)) return;
       const raw = fs.readFileSync(this.runsFilePath, "utf8");
-      const parsed = JSON.parse(raw) as TeamRunRecord[];
+      const parsed = JSON.parse(raw) as SavedRun[];
       if (!Array.isArray(parsed)) return;
       for (const rec of parsed) {
         // The ID is also a folder name
         if (!rec || !rec.run || typeof rec.run.id !== "string" || !/^[\w-]+$/.test(rec.run.id)) continue;
         rec.run.permissionMode = savedPermissionMode(rec.run.permissionMode);
-        if (
-          rec.run.status === "planning" ||
-          rec.run.status === "executing" ||
-          rec.run.status === "verifying" ||
-          rec.run.status === "fixing"
-        ) {
+        if (ACTIVE_STATUSES.includes(rec.run.status)) {
           rec.run.status = "stopped";
+          rec.run.interrupted = true;
         }
         if (Array.isArray(rec.members)) {
           for (const m of rec.members) {
@@ -856,6 +1025,7 @@ export class TeamworkEngine {
         }
         if (!Array.isArray(rec.board)) rec.board = [];
         const state = newRunState(rec);
+        restorePipeline(state);
         if (rec.run.status === "error" && !rec.members.some((m) => m.status === "error")) {
           state.runProblem = rec.run.error;
         }
@@ -866,10 +1036,21 @@ export class TeamworkEngine {
     }
   }
 
+  /** Saves now what the agents did since the last time, before the server ends. */
+  public flush(): void {
+    this.saveRuns();
+  }
+
+  private saveSoon(): void {
+    this.saveTimer ??= setTimeout(() => this.saveRuns(), SAVE_INTERVAL_MS).unref();
+  }
+
   private saveRuns(): void {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = null;
     try {
       const list = Array.from(this.runs.values())
-        .map((s) => s.record)
+        .map(toSaved)
         .sort((a, b) => Date.parse(b.run.updatedAt) - Date.parse(a.run.updatedAt))
         .slice(0, 35);
       writePrivateFile(this.runsFilePath, JSON.stringify(list));
@@ -880,9 +1061,9 @@ export class TeamworkEngine {
 
   public listSummaries(): TeamRunSummary[] {
     return Array.from(this.runs.values())
-      .map(({ record }) => ({
-        ...record.run,
-        members: record.members.map(({ name, role, status, taskTitle }) => ({
+      .map((state) => ({
+        ...runSummary(state),
+        members: state.record.members.map(({ name, role, status, taskTitle }) => ({
           name,
           role,
           status,
@@ -995,6 +1176,7 @@ export class TeamworkEngine {
     }
 
     this.warnIfShared(state);
+    this.beginPipeline(state, defaults);
     this.saveRuns();
     void this.orchestrateRun(state, binaryPath, defaults);
 
@@ -1008,7 +1190,7 @@ export class TeamworkEngine {
       ({ record: { run } }) =>
         run.id !== id &&
         run.workspacePath === workspacePath &&
-        ["planning", "executing", "verifying", "fixing"].includes(run.status)
+        ACTIVE_STATUSES.includes(run.status)
     );
     const others = [otherTeam && "another team", this.chatBusy(workspacePath) && "a Code chat"].filter(Boolean);
     if (others.length === 0) return;
@@ -1021,385 +1203,50 @@ export class TeamworkEngine {
     );
   }
 
+  private beginPipeline(
+    state: InternalRunState,
+    { effort, geminiWorkerModel }: TeamDefaults,
+    followUp?: Pipeline["followUp"]
+  ): void {
+    state.turns.clear();
+    state.record.pipeline = {
+      step: "plan",
+      followUp,
+      boardStart: state.record.board.length,
+      userEffort: effort,
+      geminiWorkerModel,
+    };
+  }
+
+  /** Takes the pipeline from its current step to the end, for a new request and for Resume. */
   private async orchestrateRun(
     state: InternalRunState,
     binaryPath: string,
-    { anthropicApiKey: configuredApiKey, geminiWorkerModel, effort: userEffort }: TeamDefaults,
-    /** A new request on a finished run; without it, the run's goal is planned. */
-    followUp?: {
-      request: string;
-      previous: Pick<TeamRunSummary, "status" | "error"> & { leadLowered: boolean };
-    }
+    { anthropicApiKey: configuredApiKey, remoteControl }: TeamDefaults
   ): Promise<void> {
     const { record } = state;
-    // What the user says from here on belongs to this request
-    const boardStart = record.board.length;
-    const goal = followUp
-      ? `${followUp.request}\n(Follow-up request. What the team was first asked, for context only: ${record.run.goal})`
-      : record.run.goal;
-    const lead = record.members.find((m) => m.name === "lead")!;
-    const verifier = record.members.find((m) => m.name === "verifier")!;
+    const pipeline = record.pipeline!;
+    const access: StepAccess = {
+      ...workerAccess(record.run.permissionMode),
+      binaryPath,
+      configuredApiKey,
+    };
+    state.remoteControl = Boolean(remoteControl);
     state.orchestrating = true;
-    const allGemini = isGeminiModel(record.run.workerModel);
-    const geminiModel = allGemini ? record.run.workerModel : geminiWorkerModel;
+    const release = keepAwake();
 
     try {
-      // ================= PHASE 1: @lead PLANNING =================
-      // Resuming sends the whole old conversation again, so efficiency mode starts a new one.
-      // After a cheaper work turn, the last conversation is not the planning one.
-      const resumeLead = !(followUp && (record.run.economy || followUp.previous.leadLowered));
-      let geminiReady = false;
-      const models = allowedModels(record.run.leadModel);
-      // The verifier is not offered Haiku unless nothing else is allowed
-      const verifierModels = models.length > 1 ? models.slice(1) : models;
-      // Outside efficiency mode, the models a simple task may go down to
-      const workerCeiling = ceilingModel(record.run.workerModel);
-      const cheaperWorkers =
-        record.run.splitSimple && !record.run.economy && !allGemini
-          ? allowedModels(workerCeiling).filter((m) => capModel(m, workerCeiling) !== workerCeiling)
-          : [];
-      const efforts = (offered: string[]) =>
-        allowedEfforts(offered, record.run.leadModel, userEffort).join(" | ");
-      const leadPrompt = async () => {
-        let geminiQuota: GeminiQuota[] | null = null;
-        if (geminiModel) {
-          lead.currentActivity = "Checking the Antigravity CLI...";
-          geminiQuota = await this.checkGemini(state, geminiModel, allGemini);
-        }
-        geminiReady = geminiQuota !== null;
-        return [
-          `[TEAMWORK_ROLE: @lead]`,
-          `You are @lead, the Team Lead architect for a parallel Claude Code Teamwork swarm.`,
-          `Workspace directory: ${record.run.workspacePath}`,
-          `User Goal: ${goal}`,
-          ...filesSection(record.files),
-          ...(followUp ? followUpContext(record, !resumeLead) : []),
-          ...(await this.contextSection(record, lead, followUp?.request ?? goal)),
-          ``,
-          `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into worker tasks, or keep a very simple one for yourself.`,
-          // A follow-up already has this in its context
-          ...(followUp
-            ? []
-            : [`If the request is only a question that needs no file changes and no team, ${ANSWER_FORMAT}.`]),
-          ...LEAD_TASK_RULES,
-          ...(record.run.economy && models.length > 1 ? cheaperLeadRules(models) : []),
-          ...(canRunCommands(record.run.permissionMode)
-            ? []
-            : [
-                `- In this run you cannot run commands, not even in "leadTask", but @verifier may. So keep "verify" true when the work needs a check, a build or an install.`,
-              ]),
-          ...teamSizeRules(Boolean(record.run.splitSimple)),
-          ...(cheaperWorkers.length > 0 ? splitModelRules(cheaperWorkers, record.run.workerModel) : []),
-          ...(record.run.economy ? economyPlanningRules(models, record.run.leadModel, lead.effort!) : []),
-          ...(!geminiReady ? [] : allGemini ? ALL_GEMINI_PLANNING_RULES : GEMINI_PLANNING_RULES),
-          ...DEPENDENCY_RULES,
-          ...CONTEXT_RULES,
-          ...SHORT_PLAN_RULES,
-          ...(record.files?.length ? [ATTACHMENT_RULE] : []),
-          ...limitsSection({
-            claude: latestPlanLimits(),
-            gemini: geminiQuota,
-            allGemini,
-            economy: Boolean(record.run.economy),
-          }),
-          ``,
-          `Output ONLY a valid JSON object matching this exact schema (no extra commentary needed):`,
-          `{`,
-          `  "summary": "Brief architectural overview of the parallel plan",`,
-          `  "workers": [`,
-          `    {`,
-          `      "name": "worker-1",`,
-          `      "taskTitle": "Short imperative task title",`,
-          `      "ownedFiles": ["relative/path1.ts", "relative/path2.ts"],`,
-          ...(record.run.economy && !(geminiReady && allGemini)
-            ? [
-                `      "difficulty": "simple | normal | hard",`,
-                `      "model": "${models.join(" | ")}",`,
-                `      "effort": "${efforts(models)}",`,
-              ]
-            : cheaperWorkers.length > 0
-              ? [
-                  `      "difficulty": "simple | normal | hard",`,
-                  `      "model": "${cheaperWorkers.join(" | ")}",`,
-                ]
-              : []),
-          ...(geminiReady && !allGemini ? [`      "agent": "claude | gemini",`] : []),
-          `      "dependsOn": ["worker-name"],`,
-          `      "context": [{"file": "relative/path.ts", "lines": "120-180", "note": "why it matters"}],`,
-          `      "instructions": "Short, self-contained instructions for what this worker owns, must implement, and must not touch."`,
-          `    }`,
-          `  ],`,
-          ...(record.run.economy
-            ? [`  "verifier": {"model": "${verifierModels.join(" | ")}", "effort": "${efforts(verifierModels)}"},`]
-            : []),
-          `  "verificationCriteria": "Concrete checks @verifier should run to confirm correctness",`,
-          `  "sharedContext": [{"file": "relative/path.ts or null", "note": "Fact useful to other agents, with line numbers"}]`,
-          `}`,
-          `To do a very simple request yourself, replace "workers" with "leadTask" and keep the other fields:`,
-          `  "leadTask": {"taskTitle": "Short imperative task title", "ownedFiles": ["relative/path.ts"], "verify": true${
-            record.run.economy && models.length > 1
-              ? `, "model": "${models.join(" | ")}", "effort": "${efforts(models)}", "instructions": "All that a cheaper model needs to do the task"`
-              : ""
-          }},`,
-          `"sharedContext" is optional, with at most 8 notes: only facts that took effort to discover and are not already in the instructions.`,
-        ].join("\n");
-      };
-
-      const leadOut = await this.runTurnWithInbox({
-        state,
-        member: lead,
-        prompt: leadPrompt,
-        allowedTools: "Read,Glob,Grep",
-        binaryPath,
-        configuredApiKey,
-        resumeSession: resumeLead,
-      });
-
+      if (pipeline.step === "plan" && !(await this.runPlanning(state, access))) return;
       if (state.cancelled) return;
-      if (leadOut.stopped) {
-        // Without a plan there is nothing left to run.
-        verifier.status = "stopped";
-        record.run.status = "stopped";
+      if (pipeline.step === "work") {
+        const verify = pipeline.leadWork
+          ? await this.runLeadTask(state, pipeline.leadWork, access)
+          : await this.runWorkers(state, access);
+        if (!verify) return;
+        pipeline.step = "verify";
         this.saveRuns();
-        return;
       }
-
-      if (!leadOut.ok) {
-        lead.status = "error";
-        record.run.status = "error";
-        record.run.error = leadOut.error || "@lead planning failed";
-        state.runProblem = record.run.error;
-        verifier.status = "stopped";
-        this.postBoard(
-          state,
-          "lead",
-          "all",
-          "error",
-          `@all Planning failed: ${record.run.error}`
-        );
-        this.saveRuns();
-        return;
-      }
-
-      const answer = followUp
-        ? parseLeadAnswer(leadOut.assistantText)
-        : parseExplicitAnswer(leadOut.assistantText);
-      if (answer !== null) {
-        lead.status = "done";
-        lead.currentActivity = "Answered the user";
-        lead.summary = answer.slice(0, 600);
-        this.postBoard(state, "lead", "user", "done", `@user ${answer}`);
-        if (!followUp) {
-          skipVerifier(verifier, "Skipped: nothing to check");
-          this.settleRun(state);
-          return;
-        }
-        // Nothing was changed, so the earlier result still stands.
-        record.run.status = followUp.previous.status;
-        record.run.error = followUp.previous.error;
-        this.saveRuns();
-        return;
-      }
-
-      const plan = parseLeadPlan(
-        leadOut.assistantText,
-        goal,
-        geminiReady,
-        record.run.workspacePath
-      );
-      this.sharedContext.saveNotes(record.run.workspacePath, lead.name, plan.sharedNotes);
-      const access = workerAccess(record.run.permissionMode);
-      record.run.leadWorks = Boolean(plan.leadTask);
-      if (plan.leadTask) {
-        this.prepareVerifier(state, plan, userEffort);
-        const verify = await this.runLeadTask(
-          state,
-          plan,
-          plan.leadTask,
-          lead,
-          verifier,
-          { ...access, binaryPath, configuredApiKey },
-          {
-            request: goal,
-            messages: record.board
-              .slice(boardStart)
-              .filter((p) => p.from === "user" && ["lead", "team", "all"].includes(p.to))
-              .map((p) => p.text),
-            userEffort,
-          }
-        );
-        if (verify) {
-          await this.runVerificationLoop(
-            state,
-            [lead],
-            verifier,
-            access,
-            goal,
-            binaryPath,
-            configuredApiKey
-          );
-        }
-        return;
-      }
-
-      record.run.verificationCriteria = plan.verificationCriteria;
-      lead.status = "done";
-      lead.currentActivity = `Planned ${plan.workers.length} parallel worker tasks`;
-      lead.summary =
-        plan.leadNotes ||
-        `Split goal into ${plan.workers.length} parallel tasks (${plan.workers.map((w) => `@${w.name}`).join(", ")}).`;
-
-      this.postBoard(
-        state,
-        "lead",
-        "all",
-        "progress",
-        `@all Plan ready (${plan.workers.length} workers): ${lead.summary}\nVerification criteria: ${plan.verificationCriteria}`
-      );
-
-      const workerMembers: TeamMember[] = plan.workers.map((spec) => {
-        state.instructionsByMember.set(spec.name, spec.instructions);
-        state.contextByMember.set(spec.name, spec.context);
-        return {
-          name: spec.name,
-          role: "worker",
-          ...(geminiReady && geminiModel && (allGemini || spec.agent === "gemini")
-            ? { provider: "gemini" as const, model: geminiModel }
-            : record.run.economy
-              ? {
-                  ...chooseForTask(spec.difficulty, userEffort, spec.choice, record.run.leadModel),
-                  difficulty: spec.difficulty,
-                }
-              : spec.difficulty === "simple" && cheaperWorkers.length > 0
-                ? {
-                    ...chooseForTask(
-                      "simple",
-                      userEffort,
-                      cheaperWorkers.includes(spec.choice.model ?? "") ? spec.choice : {},
-                      workerCeiling
-                    ),
-                    difficulty: spec.difficulty,
-                  }
-                : { model: allGemini ? "default" : record.run.workerModel, effort: lead.effort }),
-          status: "waiting",
-          taskTitle: spec.taskTitle,
-          ownedFiles: spec.ownedFiles,
-          ...(spec.dependsOn.length > 0 ? { dependsOn: spec.dependsOn } : {}),
-          currentActivity: "Queued for parallel execution",
-          recentTools: [],
-          outputText: "",
-          claudeSessionId: null,
-        };
-      });
-
-      this.prepareVerifier(state, plan, userEffort);
-
-      // Insert workers between @lead and @verifier for clean pipeline visualization
-      record.members = [lead, ...workerMembers, verifier];
-
-      for (const spec of plan.workers) {
-        const filesBadge =
-          spec.ownedFiles.length > 0
-            ? `Owned files: ${spec.ownedFiles.join(", ")}`
-            : "Owned scope: assigned slice";
-        const startsAfter =
-          spec.dependsOn.length > 0 ? `\nStarts after: ${mentions(spec.dependsOn)}` : "";
-        this.postBoard(
-          state,
-          "lead",
-          spec.name,
-          "brief",
-          `@${spec.name} [${spec.taskTitle}]\n${filesBadge}${startsAfter}\n\n${spec.instructions}`
-        );
-      }
-      this.saveRuns();
-
-      // ================= PHASE 2: PARALLEL @worker EXECUTION =================
-      if (state.cancelled) return;
-      record.run.status = "executing";
-      this.saveRuns();
-
-      const request = clip(withoutFiles(followUp?.request ?? goal), MAX_WORKER_GOAL_CHARS);
-
-      const runWorker = async (worker: TeamMember): Promise<void> => {
-        const instructions = state.instructionsByMember.get(worker.name) || worker.taskTitle;
-
-        // Built when the worker starts, so it has the notes and reports of those that already finished
-        const workerPrompt = async () => [
-          `[TEAMWORK_ROLE: @${worker.name}]`,
-          `You are worker @${worker.name} in a parallel Claude Code Teamwork swarm.`,
-          `Overall Goal: ${request}`,
-          `Plan: ${clip(lead.summary ?? "", MAX_WORKER_PLAN_CHARS)}`,
-          `Your Task: ${worker.taskTitle}`,
-          `Your Owned Files: ${worker.ownedFiles.length > 0 ? worker.ownedFiles.join(", ") : "(see instructions — stay strictly inside your assigned scope)"}`,
-          ...peerSection(worker, workerMembers),
-          ...dependencyReports(worker, workerMembers),
-          `\nYour Assignment:\n${instructions}`,
-          ...filesSection(record.files),
-          ...(await this.contextSection(record, worker, instructions)),
-          ...(await this.excerptSection(state, worker, workerMembers, instructions)),
-          ``,
-          ...WORKING_RULES,
-          `\nIf you learned something lasting and not obvious that other agents need (a decision, a contract, a trap), put this block before your final "[done]". Otherwise leave it out. Do not list your changes in it.`,
-          ...NOTES_FORMAT,
-          `\nExecute your assignment thoroughly. End your final response with "[done] <concise summary of what you implemented or found>".`,
-        ].join("\n");
-
-        const res = await this.runTurnWithInbox({
-          state,
-          member: worker,
-          prompt: workerPrompt,
-          ...access,
-          binaryPath,
-          configuredApiKey,
-        });
-
-        if (state.cancelled || res.stopped) {
-          // A new user message may already have restarted this worker.
-          if (!state.activeProcs.has(worker.name)) {
-            worker.status = "stopped";
-            worker.currentActivity = "Stopped";
-          }
-          return;
-        }
-
-        if (!res.ok) {
-          worker.status = "error";
-          worker.currentActivity = "Failed";
-          worker.summary = res.error || "Worker execution error";
-          this.postBoard(
-            state,
-            worker.name,
-            "verifier",
-            "error",
-            `@verifier Error in @${worker.name}: ${worker.summary}`
-          );
-        } else {
-          worker.status = "done";
-          worker.currentActivity = "Completed";
-          const summary = extractConciseDoneSummary(res.assistantText, worker.taskTitle);
-          worker.summary = summary;
-          const donePost = summary.toLowerCase().startsWith("[done]")
-            ? `@verifier ${summary}`
-            : `@verifier [done] ${summary}`;
-          this.postBoard(state, worker.name, "verifier", "done", donePost);
-        }
-        this.saveRuns();
-      };
-
-      await this.runInOrder(state, workerMembers, runWorker);
-      if (state.cancelled) return;
-
-      // ================= PHASE 3: @verifier AUDIT & AUTO-FIX LOOP =================
-      await this.runVerificationLoop(
-        state,
-        workerMembers,
-        verifier,
-        access,
-        goal,
-        binaryPath,
-        configuredApiKey
-      );
+      await this.runVerificationLoop(state, pipeline, access);
     } catch (err) {
       if (!state.cancelled) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -1413,7 +1260,392 @@ export class TeamworkEngine {
       state.orchestrating = false;
       state.queued.clear();
       this.reportUndelivered(state);
+      release();
     }
+  }
+
+  /**
+   * Runs one step of a member. When Resume finds that step cut off, its conversation goes on
+   * with `continuePrompt` in place of the whole prompt.
+   */
+  private async runStep(
+    opts: TurnWithInboxOptions & { step: string; continuePrompt: string }
+  ): Promise<MemberTurnResult> {
+    const { step, continuePrompt, ...turnOptions } = opts;
+    const { state, member } = opts;
+    const cutOff = state.turns.get(member.name);
+    let result: MemberTurnResult | undefined;
+
+    if (cutOff?.step === step && cutOff.session && member.claudeSessionId) {
+      const messages = [...(state.inbox.get(member.name) ?? [])];
+      result = await this.runTurnWithInbox({
+        ...turnOptions,
+        prompt: [`[TEAMWORK_ROLE: @${member.name}]`, CONTINUE_RULE, continuePrompt].join("\n"),
+        resumeSession: true,
+        inPipeline: true,
+      });
+      if (!result.ok && !result.stopped && LOST_CONVERSATION.test(result.error ?? "")) {
+        result = undefined;
+        member.claudeSessionId = null;
+        if (messages.length > 0) {
+          state.inbox.set(member.name, [...messages, ...(state.inbox.get(member.name) ?? [])]);
+        }
+      }
+    }
+    if (!result) {
+      state.turns.set(member.name, { step });
+      result = await this.runTurnWithInbox({ ...turnOptions, inPipeline: true });
+    }
+    if (result.ok) state.turns.set(member.name, { step });
+    return result;
+  }
+
+  /** Returns whether there is work to do; otherwise the run has already ended. */
+  private async runPlanning(state: InternalRunState, access: StepAccess): Promise<boolean> {
+    const { record } = state;
+    const pipeline = record.pipeline!;
+    const { followUp, userEffort } = pipeline;
+    const goal = pipelineGoal(record);
+    const lead = record.members.find((m) => m.name === "lead")!;
+    const verifier = record.members.find((m) => m.name === "verifier")!;
+    const allGemini = isGeminiModel(record.run.workerModel);
+    const geminiModel = allGemini ? record.run.workerModel : pipeline.geminiWorkerModel;
+
+    // Resuming sends the whole old conversation again, so efficiency mode starts a new one.
+    // After a cheaper work turn, the last conversation is not the planning one.
+    const resumeLead = !(followUp && (record.run.economy || followUp.previous.leadLowered));
+    let geminiReady = pipeline.geminiReady ?? false;
+    const models = allowedModels(record.run.leadModel);
+    // The verifier is not offered Haiku unless nothing else is allowed
+    const verifierModels = models.length > 1 ? models.slice(1) : models;
+    // Outside efficiency mode, the models a simple task may go down to
+    const workerCeiling = ceilingModel(record.run.workerModel);
+    const cheaperWorkers =
+      record.run.splitSimple && !record.run.economy && !allGemini
+        ? allowedModels(workerCeiling).filter((m) => capModel(m, workerCeiling) !== workerCeiling)
+        : [];
+    const efforts = (offered: string[]) =>
+      allowedEfforts(offered, record.run.leadModel, userEffort).join(" | ");
+    const leadPrompt = async () => {
+      let geminiQuota: GeminiQuota[] | null = null;
+      if (geminiModel) {
+        lead.currentActivity = "Checking the Antigravity CLI...";
+        geminiQuota = await this.checkGemini(state, geminiModel, allGemini);
+      }
+      geminiReady = pipeline.geminiReady = geminiQuota !== null;
+      return [
+        `[TEAMWORK_ROLE: @lead]`,
+        `You are @lead, the Team Lead architect for a parallel Claude Code Teamwork swarm.`,
+        `Workspace directory: ${record.run.workspacePath}`,
+        `User Goal: ${goal}`,
+        ...filesSection(record.files),
+        ...(followUp ? followUpContext(record, !resumeLead) : []),
+        ...(await this.contextSection(record, lead, followUp?.request ?? goal)),
+        ``,
+        `Inspect the workspace using Read, Glob, or Grep as needed, then split the goal into worker tasks, or keep a very simple one for yourself.`,
+        // A follow-up already has this in its context
+        ...(followUp
+          ? []
+          : [`If the request is only a question that needs no file changes and no team, ${ANSWER_FORMAT}.`]),
+        ...LEAD_TASK_RULES,
+        ...(record.run.economy && models.length > 1 ? cheaperLeadRules(models) : []),
+        ...(record.run.permissionMode === "edit" ? [COMMANDS_ASK_RULE] : []),
+        ...(canRunCommands(record.run.permissionMode)
+          ? []
+          : [
+              `- In this run you cannot run commands, not even in "leadTask", but @verifier may. So keep "verify" true when the work needs a check, a build or an install.`,
+            ]),
+        ...teamSizeRules(Boolean(record.run.splitSimple)),
+        ...(cheaperWorkers.length > 0 ? splitModelRules(cheaperWorkers, record.run.workerModel) : []),
+        ...(record.run.economy ? economyPlanningRules(models, record.run.leadModel, lead.effort!) : []),
+        ...(!geminiReady ? [] : allGemini ? ALL_GEMINI_PLANNING_RULES : GEMINI_PLANNING_RULES),
+        ...DEPENDENCY_RULES,
+        ...CONTEXT_RULES,
+        ...SHORT_PLAN_RULES,
+        ...(record.files?.length ? [ATTACHMENT_RULE] : []),
+        ...limitsSection({
+          claude: latestPlanLimits(),
+          gemini: geminiQuota,
+          allGemini,
+          economy: Boolean(record.run.economy),
+        }),
+        ``,
+        `Output ONLY a valid JSON object matching this exact schema (no extra commentary needed):`,
+        `{`,
+        `  "summary": "Brief architectural overview of the parallel plan",`,
+        `  "workers": [`,
+        `    {`,
+        `      "name": "worker-1",`,
+        `      "taskTitle": "Short imperative task title",`,
+        `      "ownedFiles": ["relative/path1.ts", "relative/path2.ts"],`,
+        ...(record.run.economy && !(geminiReady && allGemini)
+          ? [
+              `      "difficulty": "simple | normal | hard",`,
+              `      "model": "${models.join(" | ")}",`,
+              `      "effort": "${efforts(models)}",`,
+            ]
+          : cheaperWorkers.length > 0
+            ? [
+                `      "difficulty": "simple | normal | hard",`,
+                `      "model": "${cheaperWorkers.join(" | ")}",`,
+              ]
+            : []),
+        ...(geminiReady && !allGemini ? [`      "agent": "claude | gemini",`] : []),
+        `      "dependsOn": ["worker-name"],`,
+        `      "context": [{"file": "relative/path.ts", "lines": "120-180", "note": "why it matters"}],`,
+        `      "instructions": "Short, self-contained instructions for what this worker owns, must implement, and must not touch."`,
+        `    }`,
+        `  ],`,
+        ...(record.run.economy
+          ? [`  "verifier": {"model": "${verifierModels.join(" | ")}", "effort": "${efforts(verifierModels)}"},`]
+          : []),
+        `  "verificationCriteria": "Concrete checks @verifier should run to confirm correctness",`,
+        `  "sharedContext": [{"file": "relative/path.ts or null", "note": "Fact useful to other agents, with line numbers"}]`,
+        `}`,
+        `To do a very simple request yourself, replace "workers" with "leadTask" and keep the other fields:`,
+        `  "leadTask": {"taskTitle": "Short imperative task title", "ownedFiles": ["relative/path.ts"], "verify": true${
+          record.run.economy && models.length > 1
+            ? `, "model": "${models.join(" | ")}", "effort": "${efforts(models)}", "instructions": "All that a cheaper model needs to do the task"`
+            : ""
+        }},`,
+        `"sharedContext" is optional, with at most 8 notes: only facts that took effort to discover and are not already in the instructions.`,
+      ].join("\n");
+    };
+
+    const leadOut = await this.runStep({
+      state,
+      member: lead,
+      step: "plan",
+      prompt: leadPrompt,
+      continuePrompt: `Finish the planning, then output ONLY the JSON object you were asked for.`,
+      allowedTools: "Read,Glob,Grep",
+      binaryPath: access.binaryPath,
+      configuredApiKey: access.configuredApiKey,
+      resumeSession: resumeLead,
+    });
+
+    if (state.cancelled) return false;
+    if (leadOut.stopped) {
+      // Without a plan there is nothing left to run.
+      verifier.status = "stopped";
+      record.run.status = "stopped";
+      this.saveRuns();
+      return false;
+    }
+
+    if (!leadOut.ok) {
+      lead.status = "error";
+      record.run.status = "error";
+      record.run.error = leadOut.error || "@lead planning failed";
+      state.runProblem = record.run.error;
+      verifier.status = "stopped";
+      this.postBoard(
+        state,
+        "lead",
+        "all",
+        "error",
+        `@all Planning failed: ${record.run.error}`
+      );
+      this.saveRuns();
+      return false;
+    }
+
+    const answer = followUp
+      ? parseLeadAnswer(leadOut.assistantText)
+      : parseExplicitAnswer(leadOut.assistantText);
+    if (answer !== null) {
+      lead.status = "done";
+      lead.currentActivity = "Answered the user";
+      lead.summary = answer.slice(0, 600);
+      this.postBoard(state, "lead", "user", "done", `@user ${answer}`);
+      delete record.pipeline;
+      if (!followUp) {
+        skipVerifier(verifier, "Skipped: nothing to check");
+        this.settleRun(state);
+        return false;
+      }
+      // Nothing was changed, so the earlier result still stands.
+      record.run.status = followUp.previous.status;
+      record.run.error = followUp.previous.error;
+      this.saveRuns();
+      return false;
+    }
+
+    const plan = parseLeadPlan(
+      leadOut.assistantText,
+      goal,
+      geminiReady,
+      record.run.workspacePath
+    );
+    this.sharedContext.saveNotes(record.run.workspacePath, lead.name, plan.sharedNotes);
+    record.run.leadWorks = Boolean(plan.leadTask);
+    // What the previous request left behind
+    state.turns.clear();
+    state.instructionsByMember.clear();
+    state.contextByMember.clear();
+    if (plan.leadTask) {
+      this.prepareVerifier(state, plan, userEffort);
+      this.prepareLeadTask(state, plan, plan.leadTask);
+      return true;
+    }
+
+    record.run.verificationCriteria = plan.verificationCriteria;
+    lead.status = "done";
+    lead.currentActivity = `Planned ${plan.workers.length} parallel worker tasks`;
+    lead.summary =
+      plan.leadNotes ||
+      `Split goal into ${plan.workers.length} parallel tasks (${plan.workers.map((w) => `@${w.name}`).join(", ")}).`;
+
+    this.postBoard(
+      state,
+      "lead",
+      "all",
+      "progress",
+      `@all Plan ready (${plan.workers.length} workers): ${lead.summary}\nVerification criteria: ${plan.verificationCriteria}`
+    );
+
+    const workerMembers: TeamMember[] = plan.workers.map((spec) => {
+      state.instructionsByMember.set(spec.name, spec.instructions);
+      state.contextByMember.set(spec.name, spec.context);
+      return {
+        name: spec.name,
+        role: "worker",
+        ...(geminiReady && geminiModel && (allGemini || spec.agent === "gemini")
+          ? { provider: "gemini" as const, model: geminiModel }
+          : record.run.economy
+            ? {
+                ...chooseForTask(spec.difficulty, userEffort, spec.choice, record.run.leadModel),
+                difficulty: spec.difficulty,
+              }
+            : spec.difficulty === "simple" && cheaperWorkers.length > 0
+              ? {
+                  ...chooseForTask(
+                    "simple",
+                    userEffort,
+                    cheaperWorkers.includes(spec.choice.model ?? "") ? spec.choice : {},
+                    workerCeiling
+                  ),
+                  difficulty: spec.difficulty,
+                }
+              : { model: allGemini ? "default" : record.run.workerModel, effort: lead.effort }),
+        status: "waiting",
+        taskTitle: spec.taskTitle,
+        ownedFiles: spec.ownedFiles,
+        ...(spec.dependsOn.length > 0 ? { dependsOn: spec.dependsOn } : {}),
+        currentActivity: "Queued for parallel execution",
+        recentTools: [],
+        outputText: "",
+        claudeSessionId: null,
+      };
+    });
+
+    this.prepareVerifier(state, plan, userEffort);
+
+    // Insert workers between @lead and @verifier for clean pipeline visualization
+    record.members = [lead, ...workerMembers, verifier];
+
+    for (const spec of plan.workers) {
+      const filesBadge =
+        spec.ownedFiles.length > 0
+          ? `Owned files: ${spec.ownedFiles.join(", ")}`
+          : "Owned scope: assigned slice";
+      const startsAfter =
+        spec.dependsOn.length > 0 ? `\nStarts after: ${mentions(spec.dependsOn)}` : "";
+      this.postBoard(
+        state,
+        "lead",
+        spec.name,
+        "brief",
+        `@${spec.name} [${spec.taskTitle}]\n${filesBadge}${startsAfter}\n\n${spec.instructions}`
+      );
+    }
+    pipeline.step = "work";
+    this.saveRuns();
+    return true;
+  }
+
+  /** Runs the workers that have not finished. Returns false when the run was stopped. */
+  private async runWorkers(state: InternalRunState, access: StepAccess): Promise<boolean> {
+    const { record } = state;
+    const lead = record.members.find((m) => m.name === "lead")!;
+    const workerMembers = record.members.filter((m) => m.role === "worker");
+    record.run.status = "executing";
+    this.saveRuns();
+
+    const request = clip(
+      withoutFiles(record.pipeline?.followUp?.request ?? record.run.goal),
+      MAX_WORKER_GOAL_CHARS
+    );
+
+    const runWorker = async (worker: TeamMember): Promise<void> => {
+      const instructions = state.instructionsByMember.get(worker.name) || worker.taskTitle;
+
+      // Built when the worker starts, so it has the notes and reports of those that already finished
+      const workerPrompt = async () => [
+        `[TEAMWORK_ROLE: @${worker.name}]`,
+        `You are worker @${worker.name} in a parallel Claude Code Teamwork swarm.`,
+        `Overall Goal: ${request}`,
+        `Plan: ${clip(lead.summary ?? "", MAX_WORKER_PLAN_CHARS)}`,
+        `Your Task: ${worker.taskTitle}`,
+        `Your Owned Files: ${worker.ownedFiles.length > 0 ? worker.ownedFiles.join(", ") : "(see instructions — stay strictly inside your assigned scope)"}`,
+        ...peerSection(worker, workerMembers),
+        ...dependencyReports(worker, workerMembers),
+        `\nYour Assignment:\n${instructions}`,
+        ...filesSection(record.files),
+        ...(await this.contextSection(record, worker, instructions)),
+        ...(await this.excerptSection(state, worker, workerMembers, instructions)),
+        ``,
+        ...WORKING_RULES,
+        `\nIf you learned something lasting and not obvious that other agents need (a decision, a contract, a trap), put this block before your final "[done]". Otherwise leave it out. Do not list your changes in it.`,
+        ...NOTES_FORMAT,
+        `\nExecute your assignment thoroughly. End your final response with "[done] <concise summary of what you implemented or found>".`,
+      ].join("\n");
+
+      const res = await this.runStep({
+        state,
+        member: worker,
+        // A fix that failed goes on in the same conversation
+        step: state.turns.get(worker.name)?.step ?? "work",
+        prompt: workerPrompt,
+        continuePrompt: `Finish your assignment, then end your final response with "[done] <concise summary of all you implemented or found>".`,
+        ...access,
+      });
+
+      if (state.cancelled || res.stopped) {
+        // A new user message may already have restarted this worker.
+        if (!state.activeProcs.has(worker.name)) {
+          worker.status = "stopped";
+          worker.currentActivity = "Stopped";
+        }
+        return;
+      }
+
+      if (!res.ok) {
+        worker.status = "error";
+        worker.currentActivity = "Failed";
+        worker.summary = res.error || "Worker execution error";
+        this.postBoard(
+          state,
+          worker.name,
+          "verifier",
+          "error",
+          `@verifier Error in @${worker.name}: ${worker.summary}`
+        );
+      } else {
+        worker.status = "done";
+        worker.currentActivity = "Completed";
+        const summary = extractConciseDoneSummary(res.assistantText, worker.taskTitle);
+        worker.summary = summary;
+        const donePost = summary.toLowerCase().startsWith("[done]")
+          ? `@verifier ${summary}`
+          : `@verifier [done] ${summary}`;
+        this.postBoard(state, worker.name, "verifier", "done", donePost);
+      }
+      this.saveRuns();
+    };
+
+    await this.runInOrder(state, workerMembers, runWorker);
+    return !state.cancelled;
   }
 
   /** Clears what the previous request left, now that the new one has work to do. */
@@ -1441,25 +1673,13 @@ export class TeamworkEngine {
     }
   }
 
-  /**
-   * The lead does a simple request itself, in the conversation where it planned, or in a new
-   * one when efficiency mode moves it to a cheaper model.
-   * Returns whether @verifier has to check it; otherwise the run has already ended.
-   */
-  private async runLeadTask(
-    state: InternalRunState,
-    plan: ParsedLeadPlan,
-    task: LeadTask,
-    lead: TeamMember,
-    verifier: TeamMember,
-    turn: Pick<
-      MemberTurnOptions,
-      "allowedTools" | "permissionMode" | "binaryPath" | "configuredApiKey"
-    >,
-    current: { request: string; messages: string[]; userEffort: EffortSetting | undefined }
-  ): Promise<boolean> {
+  /** Gives the lead its own task, on a cheaper model when efficiency mode allows it. */
+  private prepareLeadTask(state: InternalRunState, plan: ParsedLeadPlan, task: LeadTask): void {
     const { record } = state;
     const { run } = record;
+    const pipeline = record.pipeline!;
+    const lead = record.members.find((m) => m.name === "lead")!;
+    const verifier = record.members.find((m) => m.name === "verifier")!;
     record.members = [lead, verifier];
     run.status = "executing";
     run.verificationCriteria = task.verify ? plan.verificationCriteria : undefined;
@@ -1470,7 +1690,7 @@ export class TeamworkEngine {
     // A new conversation knows nothing of the planning, so it is not lowered without instructions
     const choice =
       run.economy && task.choice.model && task.instructions
-        ? chooseForTask("simple", current.userEffort, task.choice, run.leadModel)
+        ? chooseForTask("simple", pipeline.userEffort, task.choice, run.leadModel)
         : null;
     const lowered = choice !== null && choice.model !== run.leadModel;
     if (lowered) {
@@ -1485,6 +1705,15 @@ export class TeamworkEngine {
       // Resuming on another model would lose the prompt cache
       Object.assign(lead, choice, { activeModel: undefined, claudeSessionId: null });
     }
+    pipeline.leadWork = {
+      task,
+      lowered,
+      messages: record.board
+        .slice(pipeline.boardStart)
+        .filter((p) => p.from === "user" && p.kind === "brief" && ["lead", "team", "all"].includes(p.to))
+        .map((p) => p.text),
+    };
+    pipeline.step = "work";
     this.postBoard(
       state,
       "lead",
@@ -1497,6 +1726,24 @@ export class TeamworkEngine {
       }`
     );
     this.saveRuns();
+  }
+
+  /**
+   * The lead does a simple request itself, in the conversation where it planned, or in a new
+   * one when efficiency mode moves it to a cheaper model.
+   * Returns whether @verifier has to check it; otherwise the run has already ended.
+   */
+  private async runLeadTask(
+    state: InternalRunState,
+    { task, lowered, messages }: NonNullable<Pipeline["leadWork"]>,
+    access: StepAccess
+  ): Promise<boolean> {
+    const { record } = state;
+    const { run } = record;
+    const lead = record.members.find((m) => m.name === "lead")!;
+    const verifier = record.members.find((m) => m.name === "verifier")!;
+    const request = pipelineGoal(record);
+    run.status = "executing";
 
     const workPrompt = (context: string[]) => [
       `[TEAMWORK_ROLE: @lead]`,
@@ -1504,9 +1751,9 @@ export class TeamworkEngine {
         ? [
             `You planned this request in another conversation, which you do not see here. Now you do it yourself, without workers. Use your tools to do the work, and reply in text, not in JSON.`,
             `Workspace directory: ${run.workspacePath}`,
-            `User Goal: ${current.request}`,
-            ...(current.messages.length > 0
-              ? [``, `Messages the user sent after it (follow them):`, toBullets(current.messages)]
+            `User Goal: ${request}`,
+            ...(messages.length > 0
+              ? [``, `Messages the user sent after it (follow them):`, toBullets(messages)]
               : []),
           ]
         : [
@@ -1545,14 +1792,16 @@ export class TeamworkEngine {
       `End your final response with "[done] <concise summary of what you did>", in the language of the user's request. Only the text from "[done]" on is shown to the user.`,
     ].join("\n");
 
-    const res = await this.runTurnWithInbox({
-      ...turn,
+    const res = await this.runStep({
+      ...access,
       state,
       member: lead,
+      step: state.turns.get("lead")?.step ?? "work",
+      continuePrompt: `Finish the task, then end your final response with "[done] <concise summary of all you did>", in the language of the user's request.`,
       prompt: lowered
         ? async () =>
             workPrompt(
-              await this.contextSection(record, lead, `${current.request}\n${task.instructions}`)
+              await this.contextSection(record, lead, `${request}\n${task.instructions}`)
             )
         : workPrompt([]),
       resumeSession: !lowered,
@@ -1605,7 +1854,7 @@ export class TeamworkEngine {
     return verify;
   }
 
-  /** Runs each worker once, after those it depends on, with only some at the same time. */
+  /** Runs each waiting worker once, after those it depends on, with only some at the same time. */
   private async runInOrder(
     state: InternalRunState,
     workers: TeamMember[],
@@ -1616,7 +1865,8 @@ export class TeamworkEngine {
     const running = new Map<string, Promise<void>>();
     // The whole chain counts, because a worker may share a file with an indirect dependency
     const chains = new Map(workers.map((w) => [w.name, [...dependencyChain(w.name, workers)]]));
-    for (const { name } of workers) queued.add(name);
+    // The others ended before a Resume
+    for (const { name, status } of workers) if (status === "waiting") queued.add(name);
 
     while (queued.size > 0 && !state.cancelled) {
       let changed = false;
@@ -1663,6 +1913,7 @@ export class TeamworkEngine {
     if (state.runProblem) problems.push(state.runProblem);
     run.status = problems.length > 0 ? "error" : "done";
     run.error = problems.length > 0 ? problems.join(" · ") : undefined;
+    if (run.status === "done") delete state.record.pipeline;
     this.saveRuns();
   }
 
@@ -1793,20 +2044,19 @@ export class TeamworkEngine {
 
   private async runVerificationLoop(
     state: InternalRunState,
-    workerMembers: TeamMember[],
-    verifier: TeamMember,
-    access: ReturnType<typeof workerAccess>,
-    goal: string,
-    binaryPath: string,
-    configuredApiKey?: string
+    pipeline: Pipeline,
+    access: StepAccess
   ): Promise<void> {
     const { record } = state;
-    /** The audit that asked for a fix, so that the next one only checks the fix. */
-    let firstAudit:
-      | { report: string; reports: string; fixed: TeamMember[]; edits: number }
-      | undefined;
+    const goal = pipelineGoal(record);
+    const verifier = record.members.find((m) => m.name === "verifier")!;
+    const workerMembers = record.members.filter((m) =>
+      record.run.leadWorks ? m.role === "lead" : m.role === "worker"
+    );
 
     while (!state.cancelled) {
+      if (pipeline.fixes?.length) await this.runFixes(state, pipeline.fixes, access);
+
       // Never audit files that a worker is still changing on the user's request.
       while (state.followUps.size > 0) {
         await Promise.all(state.followUps.keys());
@@ -1815,6 +2065,7 @@ export class TeamworkEngine {
 
       if (state.stoppedMembers.has("verifier")) {
         verifier.status = "stopped";
+        endPipeline(state);
         this.settleRun(state);
         return;
       }
@@ -1844,13 +2095,14 @@ export class TeamworkEngine {
         .join("\n\n");
 
       // Changes the user asked for since then need a full audit again
+      const { firstAudit } = pipeline;
       const deliverables = () =>
         firstAudit && firstAudit.edits === state.userEdits
           ? [
               `You already audited this work and asked for a fix. Your first report:`,
               firstAudit.report,
               ``,
-              ...firstAudit.fixed.flatMap((fixed) => [
+              ...workerMembers.filter((w) => firstAudit.fixed.includes(w.name)).flatMap((fixed) => [
                 `@${fixed.name} (${fixed.status}) then replied. Owned files: ${fixed.ownedFiles.join(", ") || "(assigned slice)"}`,
                 `Fix summary: ${fixed.summary || "(no summary)"}`,
               ]),
@@ -1920,18 +2172,25 @@ export class TeamworkEngine {
       ].join("\n");
 
       const editsBefore = state.userEdits;
-      const verRes = await this.runTurnWithInbox({
+      const verRes = await this.runStep({
         state,
         member: verifier,
+        // Work that changed after a cut needs a new audit
+        step: `audit ${record.run.fixRound} ${editsBefore}`,
+        continuePrompt: `Finish the audit, then reply with your complete final report in the format you were asked for, starting with one of its tags.`,
         prompt: async () => verifierPrompt(await changedCode()),
         allowedTools: verifierTools(record.run.permissionMode),
-        binaryPath,
-        configuredApiKey,
+        binaryPath: access.binaryPath,
+        configuredApiKey: access.configuredApiKey,
         resumeSession: false,
       });
 
       if (state.cancelled) return;
-      if (verRes.stopped) continue;
+      if (verRes.stopped) {
+        // If a message restarts it, the audit begins again
+        state.turns.delete(verifier.name);
+        continue;
+      }
 
       if (!verRes.ok) {
         verifier.status = "error";
@@ -1959,108 +2218,15 @@ export class TeamworkEngine {
           : [];
 
       if (fixes.length > 0) {
-        firstAudit = {
+        pipeline.firstAudit = {
           report: verRes.assistantText.trim(),
           reports: workerReports,
-          fixed: fixes.map((f) => f.worker),
+          fixed: fixes.map((f) => f.worker.name),
           edits: editsBefore,
         };
+        pipeline.fixes = fixes.map((f) => ({ worker: f.worker.name, feedback: f.feedback }));
         record.run.fixRound += 1;
-        record.run.status = "fixing";
-        verifier.status = "waiting";
-        verifier.currentActivity = `Waiting on fix from ${mentions(fixes.map((f) => f.worker.name))}`;
-
-        // One at a time, so that two fixes never write together
-        for (const fixDirective of fixes) {
-          this.postBoard(
-            state,
-            "verifier",
-            fixDirective.worker.name,
-            "verify",
-            `@${fixDirective.worker.name} [fix requested] ${fixDirective.feedback}`
-          );
-          this.saveRuns();
-
-          const targetWorker = fixDirective.worker;
-          if (!state.stoppedMembers.has(targetWorker.name) && !state.cancelled) {
-            // A lead that did the work on a cheaper model fixes it on its own one
-            if (targetWorker.role === "lead" && record.run.leadPlan) {
-              const { model, effort } = record.run.leadPlan;
-              Object.assign(targetWorker, { model, effort, activeModel: undefined });
-            }
-            // Gemini workers have one model, and the lead's is the user's choice
-            if (!record.run.economy && targetWorker.difficulty) {
-              // A simple task on a cheaper model is fixed on the workers' own one
-              Object.assign(targetWorker, {
-                model: record.run.workerModel,
-                effort: record.members.find((m) => m.name === "lead")!.effort,
-                difficulty: undefined,
-                activeModel: undefined,
-              });
-            }
-            if (record.run.economy && targetWorker.provider !== "gemini" && targetWorker.role !== "lead") {
-              targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
-              targetWorker.model = strongerModel(targetWorker.model, record.run.leadModel);
-              // The stronger model may be the lead's own, which allows less effort
-              targetWorker.effort = capEffort(
-                targetWorker.effort ?? "medium",
-                targetWorker.model,
-                record.run.leadModel,
-                record.members.find((m) => m.name === "lead")!.effort
-              );
-            }
-            const fixPrompt = [
-              `[TEAMWORK_ROLE: @${targetWorker.name}]`,
-              `@verifier audited your changes and reported an issue to fix:`,
-              fixDirective.feedback,
-              ``,
-              `Fix what concerns your work, within your owned files (${targetWorker.ownedFiles.join(", ") || "your assigned scope"}) and reply starting with "[done] <summary of fix>".`,
-            ].join("\n");
-
-            const fixRes = await this.runTurnWithInbox({
-              state,
-              member: targetWorker,
-              prompt: fixPrompt,
-              ...access,
-              binaryPath,
-              configuredApiKey,
-              resumeSession: true,
-              textReply: true,
-            });
-
-            if (fixRes.stopped) {
-              targetWorker.status = "stopped";
-            } else if (!state.cancelled) {
-              if (fixRes.ok) {
-                targetWorker.status = "done";
-                targetWorker.currentActivity = "Fix applied";
-                targetWorker.summary = extractConciseDoneSummary(
-                  fixRes.assistantText,
-                  targetWorker.taskTitle
-                );
-                this.postBoard(
-                  state,
-                  targetWorker.name,
-                  "verifier",
-                  "done",
-                  `@verifier [done] ${targetWorker.summary}`
-                );
-              } else {
-                targetWorker.status = "error";
-                targetWorker.summary = fixRes.error || "Fix attempt failed";
-                this.postBoard(
-                  state,
-                  targetWorker.name,
-                  "verifier",
-                  "error",
-                  `@verifier Fix attempt failed: ${fixRes.error || "unknown error"}`
-                );
-              }
-              this.saveRuns();
-            }
-          }
-        }
-        // Loop back for final verification pass
+        // The fixes, then the final verification pass
         continue;
       }
 
@@ -2077,8 +2243,131 @@ export class TeamworkEngine {
         passed ? "verify" : "error",
         `@all ${report || "The verifier returned no report."}`
       );
+      endPipeline(state);
       this.settleRun(state);
       return;
+    }
+  }
+
+  /** One at a time, so that two fixes never write together. */
+  private async runFixes(
+    state: InternalRunState,
+    fixes: NonNullable<Pipeline["fixes"]>,
+    access: StepAccess
+  ): Promise<void> {
+    const { run, members } = state.record;
+    const verifier = members.find((m) => m.name === "verifier")!;
+    run.status = "fixing";
+    verifier.status = "waiting";
+    verifier.currentActivity = `Waiting on fix from ${mentions(fixes.map((f) => f.worker))}`;
+    while (fixes.length > 0) {
+      const worker = members.find((m) => m.name === fixes[0].worker);
+      if (worker) await this.runFix(state, worker, fixes[0], access);
+      // Resume goes on with the fix that was cut off
+      if (state.cancelled) return;
+      fixes.shift();
+    }
+  }
+
+  private async runFix(
+    state: InternalRunState,
+    targetWorker: TeamMember,
+    fix: NonNullable<Pipeline["fixes"]>[number],
+    access: StepAccess
+  ): Promise<void> {
+    const { record } = state;
+    const isNew = !fix.started;
+    fix.started = true;
+    if (isNew) {
+      this.postBoard(
+        state,
+        "verifier",
+        targetWorker.name,
+        "verify",
+        `@${targetWorker.name} [fix requested] ${fix.feedback}`
+      );
+    }
+    this.saveRuns();
+    if (state.stoppedMembers.has(targetWorker.name)) return;
+    if (isNew) this.raiseForFix(record, targetWorker);
+    const fixPrompt = [
+      `[TEAMWORK_ROLE: @${targetWorker.name}]`,
+      `@verifier audited your changes and reported an issue to fix:`,
+      fix.feedback,
+      ``,
+      `Fix what concerns your work, within your owned files (${targetWorker.ownedFiles.join(", ") || "your assigned scope"}) and reply starting with "[done] <summary of fix>".`,
+    ].join("\n");
+
+    const fixRes = await this.runStep({
+      state,
+      member: targetWorker,
+      step: "fix",
+      prompt: fixPrompt,
+      continuePrompt: `Finish the fix @verifier asked for, then reply starting with "[done] <summary of fix>".`,
+      ...access,
+      resumeSession: true,
+      textReply: true,
+    });
+
+    if (fixRes.stopped) {
+      targetWorker.status = "stopped";
+    } else if (!state.cancelled) {
+      if (fixRes.ok) {
+        targetWorker.status = "done";
+        targetWorker.currentActivity = "Fix applied";
+        targetWorker.summary = extractConciseDoneSummary(
+          fixRes.assistantText,
+          targetWorker.taskTitle
+        );
+        this.postBoard(
+          state,
+          targetWorker.name,
+          "verifier",
+          "done",
+          `@verifier [done] ${targetWorker.summary}`
+        );
+      } else {
+        targetWorker.status = "error";
+        targetWorker.summary = fixRes.error || "Fix attempt failed";
+        this.postBoard(
+          state,
+          targetWorker.name,
+          "verifier",
+          "error",
+          `@verifier Fix attempt failed: ${fixRes.error || "unknown error"}`
+        );
+      }
+      this.saveRuns();
+    }
+  }
+
+  /** A fix runs on a stronger model than the work that failed the audit. */
+  private raiseForFix({ run, members }: TeamRunRecord, targetWorker: TeamMember): void {
+    // A lead that did the work on a cheaper model fixes it on its own one
+    if (targetWorker.role === "lead" && run.leadPlan) {
+      const { model, effort } = run.leadPlan;
+      Object.assign(targetWorker, { model, effort, activeModel: undefined });
+    }
+    // Gemini workers have one model, and the lead's is the user's choice
+    if (!run.economy && targetWorker.difficulty) {
+      // A simple task on a cheaper model is fixed on the workers' own one
+      Object.assign(targetWorker, {
+        model: run.workerModel,
+        effort: members.find((m) => m.name === "lead")!.effort,
+        difficulty: undefined,
+        activeModel: undefined,
+      });
+    }
+    if (run.economy && targetWorker.provider !== "gemini" && targetWorker.role !== "lead") {
+      targetWorker.difficulty = harder(targetWorker.difficulty ?? "normal");
+      targetWorker.model = strongerModel(targetWorker.model, run.leadModel);
+      // The stronger model may be the lead's own, which allows less effort
+      targetWorker.effort = capEffort(
+        targetWorker.effort ?? "medium",
+        targetWorker.model,
+        run.leadModel,
+        members.find((m) => m.name === "lead")!.effort
+      );
     }
   }
 
@@ -2122,7 +2411,7 @@ export class TeamworkEngine {
         error: "The Antigravity CLI (agy) was not found, so this Gemini worker cannot run.",
       };
     }
-    return this.runCliTurn(state, member, (out) => {
+    return this.runCliTurn(opts, (out) => {
       const reader = new GeminiTurnReader(out);
       return {
         name: "Antigravity CLI",
@@ -2155,12 +2444,20 @@ export class TeamworkEngine {
     } = opts;
     const { record } = state;
 
+    const asks = asksUser(permissionMode);
+    // Remote Control is asked for through the same input as the approvals
+    const keepsInput = asks || state.remoteControl;
     const args: string[] = [
       "-p",
-      promptArg(prompt),
+      ...(asks
+        ? approvalArgs(record.grants)
+        : keepsInput
+          ? ["--input-format", "stream-json"]
+          : [promptArg(prompt)]),
       "--output-format",
       "stream-json",
       "--verbose",
+      "--include-partial-messages",
     ];
     // --add-dir takes several values, so a flag must follow it
     if (record.files?.length) {
@@ -2185,7 +2482,7 @@ export class TeamworkEngine {
       extraEnv.ANTHROPIC_API_KEY = configuredApiKey.trim();
     }
 
-    return this.runCliTurn(state, member, (out, hasText) => {
+    return this.runCliTurn(opts, (out, hasText) => {
       const handleBlock = (blk: Record<string, unknown>) => {
         const bType = typeof blk.type === "string" ? blk.type : "";
         if (bType === "thinking") {
@@ -2207,7 +2504,8 @@ export class TeamworkEngine {
           state.pool.observe(member.name, name, input);
           noteStrayEdit(state, member, name, input);
           const { label, command } = describeToolCall(name, input);
-          out.addTool(label, command);
+          const { diff } = buildToolDiffPreview(name, input, record.run.workspacePath);
+          out.addTool(label, command, diff);
           return;
         }
         if (bType === "text" && typeof blk.text === "string" && blk.text) {
@@ -2232,6 +2530,8 @@ export class TeamworkEngine {
 
         const type = typeof evt.type === "string" ? evt.type : "";
         if (type === "stream_event" || type === "content_block_delta") {
+          // A subagent, whose text is not part of the answer
+          if (typeof evt.parent_tool_use_id === "string") return;
           const inner =
             evt.event && typeof evt.event === "object"
               ? (evt.event as Record<string, unknown>)
@@ -2242,7 +2542,7 @@ export class TeamworkEngine {
               : null;
           if (delta?.type === "text_delta" && typeof delta.text === "string") {
             out.live += delta.text;
-            out.setActivity("Streaming output...");
+            out.setActivity("Writing response...");
           } else if (delta?.type === "thinking_delta") {
             out.setActivity("Thinking...");
           }
@@ -2304,14 +2604,24 @@ export class TeamworkEngine {
         }
       };
 
-      return { name: "Claude CLI", binaryPath, args, env: extraEnv, onEvent };
+      return {
+        name: "Claude CLI",
+        binaryPath,
+        args,
+        env: extraEnv,
+        stdinData: keepsInput ? userMessageLine(prompt) : undefined,
+        keepsInput,
+        remoteName: state.remoteControl
+          ? `Team @${member.name}: ${clip(withoutFiles(record.run.goal).replace(/\s+/g, " "), 60)}`
+          : undefined,
+        onEvent,
+      };
     });
   }
 
   /** Runs one process for a member and collects what it reports. */
   private runCliTurn(
-    state: InternalRunState,
-    member: TeamMember,
+    { state, member, textReply, inPipeline }: MemberTurnOptions,
     /** `hasText` tells whether the member has written any complete text. */
     prepare: (out: AgentTurnOutput, hasText: () => boolean) => CliTurn
   ): Promise<MemberTurnResult> {
@@ -2327,7 +2637,7 @@ export class TeamworkEngine {
       const isCurrent = () => state.activeProcs.get(member.name) === child;
 
       const appendOutputLog = (snippet: string) => {
-        member.outputText = ((member.outputText || "") + snippet).slice(-24000);
+        member.outputText = appendToLog(member.outputText || "", snippet);
       };
 
       const out: AgentTurnOutput = {
@@ -2335,19 +2645,23 @@ export class TeamworkEngine {
         log: appendOutputLog,
         addText: (text, shown = false) => {
           textChunks.push(text);
-          appendOutputLog(shown ? "\n" : `${text}\n`);
+          appendOutputLog(shown ? "\n" : `${text}\n\n`);
         },
-        addTool: (label, command) => {
+        addTool: (label, command, diff) => {
           member.recentTools = [...member.recentTools.slice(-11), label];
           member.currentActivity = label;
-          // The interface reads this format to show each call as a row
-          appendOutputLog(`\n▶ [${label}]\n${command ? `  $ ${command}\n` : ""}`);
+          appendOutputLog(logToolCall(label, command, diff));
         },
         setActivity: (text) => {
           member.currentActivity = text;
         },
         setConversation: (id) => {
+          const turn = inPipeline && isCurrent() ? state.turns.get(member.name) : undefined;
+          if (member.claudeSessionId === id && (!turn || turn.session === id)) return;
           member.claudeSessionId = id;
+          if (turn) turn.session = id;
+          // At once, because a crash would lose the conversation
+          this.saveRuns();
         },
         setModel: (id) => {
           if (isCurrent()) member.activeModel = id;
@@ -2374,6 +2688,8 @@ export class TeamworkEngine {
           cwd: state.record.run.workspacePath,
           env: cli.env,
           binaryPath: cli.binaryPath,
+          stdinData: cli.stdinData,
+          keepStdinOpen: cli.keepsInput,
         });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
@@ -2382,6 +2698,36 @@ export class TeamworkEngine {
       }
 
       state.activeProcs.set(member.name, child);
+      appendOutputLog(logNewTurn(member.outputText || ""));
+      state.writing.set(child, () => ({
+        live: out.live,
+        // Between two texts, the last one stays
+        reply: leadReply(out.live || textChunks.at(-1) || "", Boolean(textReply)),
+      }));
+      const { workspacePath } = state.record.run;
+      const desk = cli.keepsInput
+        ? new ApprovalDesk(
+            child,
+            workspacePath,
+            (state.record.grants ??= { allow: [], directories: [] }),
+            (tool, input) => buildToolDiffPreview(tool, input, workspacePath)
+          )
+        : undefined;
+      if (desk) state.desks.set(child, desk);
+      const remote = cli.remoteName
+        ? new RemoteLink(child, cli.remoteName, () => {
+            if (!remote?.error || state.remoteWarned) return;
+            state.remoteWarned = true;
+            this.postBoard(
+              state,
+              member.name,
+              "user",
+              "progress",
+              `@user Remote Control is not available, so the team works without it: ${clip(remote.error, 300)}`
+            );
+          })
+        : undefined;
+      if (remote) state.remotes.set(child, remote);
 
       if (child.stdout) {
         const rl = readline.createInterface({
@@ -2391,10 +2737,19 @@ export class TeamworkEngine {
         rl.on("line", (line) => {
           const trimmed = line.trim();
           if (!trimmed) return;
+          this.saveSoon();
           if (trimmed.startsWith("{")) {
             try {
               const parsed = JSON.parse(trimmed) as Record<string, unknown>;
+              if (remote?.onEvent(parsed)) return;
+              if (desk?.onEvent(parsed)) {
+                if (isCurrent() && desk.list().length > 0) {
+                  member.currentActivity = "Waiting for your approval";
+                }
+                return;
+              }
               cli.onEvent(parsed);
+              if (parsed.type === "result") desk?.close();
               return;
             } catch {
               // treat as plain stdout
@@ -2425,8 +2780,9 @@ export class TeamworkEngine {
 
       child.once("close", (code) => {
         const stopped = !releaseSlot();
-        if (out.live && textChunks.length === 0) {
-          textChunks.push(out.live);
+        if (out.live) {
+          // The turn ended in the middle of a text
+          if (textChunks.length === 0) textChunks.push(out.live);
           appendOutputLog(`${out.live}\n`);
         }
         if (textChunks.length === 0 && plainLines.length > 0) {
@@ -2470,6 +2826,7 @@ export class TeamworkEngine {
     members: TeamMember[];
     board: TeamBoardPost[];
     nextSeq: number;
+    approvals: Array<ApprovalRequest & { agent: string }>;
     planLimits: PlanLimits | null;
   } {
     const state = this.runs.get(runId);
@@ -2485,17 +2842,42 @@ export class TeamworkEngine {
     const nextSeq = lastPost ? lastPost.seq : 0;
 
     return {
-      run: { ...state.record.run },
-      members: state.record.members.map((m) => ({
-        ...m,
-        ownedFiles: [...m.ownedFiles],
-        recentTools: [...m.recentTools],
-        outputText: outputOf === undefined || outputOf === m.name ? m.outputText : undefined,
-      })),
+      run: runSummary(state),
+      members: state.record.members.map((m) => {
+        const child = state.activeProcs.get(m.name);
+        const writing = child && state.writing.get(child)?.();
+        const open = outputOf === undefined || outputOf === m.name;
+        return {
+          ...m,
+          remoteUrl: remoteUrl(state, m.name),
+          ownedFiles: [...m.ownedFiles],
+          recentTools: [...m.recentTools],
+          outputText: open ? m.outputText : undefined,
+          liveText: (open && writing?.live) || undefined,
+          replyText: (m.role === "lead" && writing?.reply) || undefined,
+        };
+      }),
       board,
       nextSeq,
+      approvals: [...state.activeProcs].flatMap(([agent, child]) =>
+        (state.desks.get(child)?.list() ?? []).map((request) => ({ ...request, agent }))
+      ),
       planLimits: latestPlanLimits(),
     };
+  }
+
+  /** False when the request is no longer open. */
+  public replyApproval(runId: string, requestId: string, decision: ApprovalDecision): boolean {
+    const state = this.runs.get(runId);
+    for (const [name, child] of state?.activeProcs ?? []) {
+      const desk = state!.desks.get(child);
+      if (!desk?.reply(requestId, decision)) continue;
+      const member = state!.record.members.find((m) => m.name === name);
+      if (member && desk.list().length === 0) member.currentActivity = "Working...";
+      this.saveRuns();
+      return true;
+    }
+    return false;
   }
 
   public stopRun(
@@ -2573,6 +2955,14 @@ export class TeamworkEngine {
     }
 
     const cleanTarget = target.replace(/^@+/, "").trim().toLowerCase() || "all";
+    if (
+      cleanTarget === "team" &&
+      prepared.length === 0 &&
+      RESUME_WORD.test(trimmedMsg) &&
+      canResume(state)
+    ) {
+      return this.resume(state, defaults, trimmedMsg);
+    }
     if (cleanTarget === "team" && !state.orchestrating && state.followUps.size === 0) {
       return this.startFollowUpRound(state, trimmedMsg, defaults, prepared);
     }
@@ -2624,6 +3014,7 @@ export class TeamworkEngine {
       .join("\n");
 
     const run = state.record.run;
+    state.remoteControl = Boolean(defaults.remoteControl);
     for (const member of recipients) {
       // Un-stop member if user explicitly messages them
       state.stoppedMembers.delete(member.name);
@@ -2677,6 +3068,7 @@ export class TeamworkEngine {
         run.status = "executing";
       }
 
+      const release = keepAwake();
       const followUp = this.runTurnWithInbox({
         state,
         member,
@@ -2727,10 +3119,78 @@ export class TeamworkEngine {
           this.reportUndelivered(state);
         }
         this.saveRuns();
-      });
+      }).finally(release);
       state.followUps.set(followUp, member.name);
     }
 
+    return { ok: true };
+  }
+
+  /** Continues a run that was stopped, cut off or failed, from the step where it was. */
+  public resumeRun(runId: string, defaults: TeamDefaults): { ok: boolean } {
+    const state = this.runs.get(runId);
+    if (!state) throw new Error(`Teamwork run not found: ${runId}`);
+    return this.resume(state, defaults);
+  }
+
+  private resume(state: InternalRunState, defaults: TeamDefaults, message?: string): { ok: boolean } {
+    const { run, members, pipeline } = state.record;
+    if (isBusy(state)) {
+      throw new Error(
+        state.cancelled
+          ? "The team is still stopping. Try again in a moment."
+          : "The team is already working."
+      );
+    }
+    const lead = members.find((m) => m.name === "lead");
+    const verifier = members.find((m) => m.name === "verifier");
+    if (!pipeline || !lead || !verifier) throw new Error("There is nothing to resume in this run.");
+    const binaryPath = locateClaudeBinary();
+    if (!binaryPath) {
+      throw new Error("Claude CLI was not found. Open the setup guide to install it.");
+    }
+
+    state.cancelled = false;
+    state.stoppedMembers.clear();
+    state.runProblem = undefined;
+    run.error = undefined;
+    run.interrupted = undefined;
+
+    if (pipeline.step !== "plan") {
+      const fixing = new Set(pipeline.fixes?.map((f) => f.worker));
+      const unfinished = members.filter((m) => {
+        if (!doesWork(run, m) || fixing.has(m.name)) return false;
+        // After the work, only what failed is done again
+        if (pipeline.step === "verify") return m.status === "error";
+        // One that only answered a message has not done its task
+        return m.status !== "done" || !state.turns.has(m.name);
+      });
+      for (const member of unfinished) {
+        member.status = "waiting";
+        member.currentActivity = "Queued for parallel execution";
+      }
+      if (pipeline.step === "verify" && unfinished.length > 0) {
+        pipeline.step = "work";
+        pipeline.firstAudit = undefined;
+        state.turns.delete(verifier.name);
+      }
+    }
+    if (pipeline.step === "plan" || (pipeline.step === "work" && pipeline.leadWork)) {
+      lead.status = "working";
+      lead.currentActivity = "Continuing...";
+    }
+    verifier.status = "waiting";
+    verifier.currentActivity = "Waiting for its turn";
+    run.status = { plan: "planning", work: "executing", verify: "verifying" }[
+      pipeline.step
+    ] as TeamRunStatus;
+
+    // Not a "brief", which would make it part of the request
+    if (message) this.postBoard(state, "user", "team", "progress", `@team ${message}`);
+    this.postBoard(state, "lead", "all", "progress", "@all Resumed from where it stopped.");
+    this.warnIfShared(state);
+    this.saveRuns();
+    void this.orchestrateRun(state, binaryPath, defaults);
     return { ok: true };
   }
 
@@ -2769,6 +3229,7 @@ export class TeamworkEngine {
     state.inbox.clear();
     run.status = "planning";
     run.error = undefined;
+    run.interrupted = undefined;
     run.fixRound = 0;
     // From here on, what the members hold is the spending of this request only
     for (const member of members) moveToPast(run, member);
@@ -2780,11 +3241,12 @@ export class TeamworkEngine {
     const metas = prepared.map((a) => a.meta);
     this.postBoard(state, "user", "team", "brief", `@team ${request}`, metas);
     this.warnIfShared(state);
-    this.saveRuns();
-    void this.orchestrateRun(state, binaryPath, defaults, {
+    this.beginPipeline(state, defaults, {
       request: [request, ...filesSection(newFiles)].join("\n"),
       previous,
     });
+    this.saveRuns();
+    void this.orchestrateRun(state, binaryPath, defaults);
     return { ok: true };
   }
 }
@@ -2836,6 +3298,14 @@ function parseLeadAnswer(text: string): string | null {
   }
   // Plain text, which may hold something that merely looks like JSON
   return text.trim() || null;
+}
+
+/** What the lead is telling the user: its answer or its report, but not a plan for the team. */
+function leadReply(text: string, textReply: boolean): string {
+  const answer = readAnswerJson(text);
+  if (answer !== null) return answer.trim();
+  if (textReply) return extractNotes(text).text;
+  return text.split(/^[ \t]*(?:\{|```json)/m, 1)[0].trim();
 }
 
 /** An answer to a first request, where anything but explicit JSON is still planned as work. */

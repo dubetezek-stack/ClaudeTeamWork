@@ -240,7 +240,8 @@ const tests = {
   async "plan mode denies edits and commands, whatever the saved rules allow"() {
     const plan = await chatArgs("hi", "plan");
     assert.equal(plan[plan.indexOf("--disallowedTools") + 1], "Edit,Write,NotebookEdit,Bash");
-    assert.ok(!(await chatArgs("hi", "edit")).includes("--disallowedTools"));
+    const edit = await chatArgs("hi", "edit");
+    assert.equal(edit[edit.indexOf("--disallowedTools") + 1], "AskUserQuestion,EnterPlanMode,ExitPlanMode");
     assert.deepEqual(readOnlyArgs("Read,Glob,Grep,Bash"), []);
   },
 

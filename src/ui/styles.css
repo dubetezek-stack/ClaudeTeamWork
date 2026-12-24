@@ -794,15 +794,15 @@ html[data-host="vscode"] .cc-brand {
   white-space: nowrap;
 }
 
-/* Conversation Stream */
+/* Conversation Stream: plain text on the background, in a column that stays readable */
 .cc-chat-stream {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
-  padding: 12px 12px 16px;
+  padding: 18px max(16px, calc((100% - 820px) / 2)) 20px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 /* Without it, a long chat squeezes what hides its overflow to a line */
@@ -998,39 +998,58 @@ html[data-host="vscode"] .cc-brand {
 
 /* Stream Items */
 .cc-msg-user {
-  align-self: flex-end;
-  max-width: 92%;
-  background: var(--cc-accent-soft);
-  border: 1px solid var(--cc-accent-border);
+  position: relative;
+  align-self: flex-start;
+  max-width: 100%;
+  margin-top: 8px;
+  padding: 7px 11px;
+  border: 1px solid var(--cc-border-primary);
   border-radius: var(--cc-radius-md);
-  padding: 8px 11px;
+  background: var(--cc-bg-elevated);
   color: var(--cc-text-primary);
+  line-height: 1.5;
   white-space: pre-wrap;
-  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.cc-msg-user:first-child {
+  margin-top: 0;
 }
 
 .cc-msg-user-meta {
+  margin-bottom: 2px;
+  font-size: 11px;
+  color: var(--cc-text-secondary);
+}
+
+/* Over the corner of a message, only while the mouse or the focus is on it */
+.cc-msg-copy {
+  position: absolute;
+  top: 4px;
+  right: 4px;
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 10.5px;
-  font-weight: 600;
-  color: var(--cc-accent);
-  margin-bottom: 3px;
-}
-
-/* Copy button at the top right of a prompt: discreet until hovered or focused */
-.cc-msg-user-copy {
-  margin-left: auto;
-  opacity: 0.45;
+  gap: 4px;
+  opacity: 0;
   user-select: none;
+  transition: opacity 0.12s ease;
 }
 
-.cc-msg-user:hover .cc-msg-user-copy,
-.cc-msg-user-copy:hover,
-.cc-msg-user-copy:focus-visible {
+.cc-msg-copy.cc-btn-xs,
+.cc-msg-copy > .cc-btn-xs {
+  background: var(--cc-bg-elevated);
+}
+
+.cc-msg-user:hover > .cc-msg-copy,
+.cc-msg-assistant:hover > .cc-msg-copy,
+.cc-msg-copy:focus-visible,
+.cc-msg-copy:focus-within {
   opacity: 1;
+}
+
+@media (hover: none) {
+  .cc-msg-copy {
+    opacity: 0.7;
+  }
 }
 
 .cc-msg-attachments {
@@ -1079,81 +1098,231 @@ html[data-host="vscode"] .cc-brand {
   color: var(--cc-text-secondary);
 }
 
+/* The dot in the margin is the same as that of the tool calls */
 .cc-msg-assistant {
-  background: var(--cc-bg-secondary);
-  border: 1px solid var(--cc-border-primary);
-  border-radius: var(--cc-radius-md);
-  padding: 10px 12px;
+  position: relative;
+  padding-left: 21px;
+}
+
+.cc-msg-assistant::before {
+  content: "";
+  position: absolute;
+  top: 7px;
+  left: 6px;
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--cc-text-secondary);
+}
+
+.cc-msg-assistant.is-live::before {
+  background: var(--cc-accent);
 }
 
 .cc-msg-assistant-head {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 8px;
-  margin-bottom: 6px;
-  font-size: 11px;
+  margin-bottom: 3px;
+  font-size: 12px;
+}
+
+.cc-msg-provider {
+  margin-bottom: 2px;
+  font-size: 11.5px;
+  font-weight: 600;
   color: var(--cc-text-secondary);
 }
 
-.cc-msg-assistant-role {
-  font-weight: 650;
-  color: var(--cc-accent);
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-/* Thinking Accordion */
+/* Thinking: quiet text, closed once it is over */
 .cc-thinking-card {
-  border: 1px solid var(--cc-border-primary);
-  border-left: 3px solid var(--cc-accent);
-  border-radius: var(--cc-radius-sm);
-  background: var(--cc-bg-secondary);
-  overflow: hidden;
+  padding-left: 21px;
+  color: var(--cc-text-tertiary);
 }
 
 .cc-thinking-header {
-  width: 100%;
+  padding: 0;
   border: none;
   background: transparent;
-  padding: 6px 10px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 11.5px;
-  color: var(--cc-text-secondary);
-  text-align: left;
+  font-size: 12.5px;
+  font-style: italic;
+  color: inherit;
 }
 
 .cc-thinking-header:hover {
-  background: var(--cc-bg-tertiary);
   color: var(--cc-text-primary);
 }
 
-.cc-thinking-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-weight: 600;
+.cc-thinking-header:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.cc-thinking-card.is-open .cc-tool-arrow {
+  transform: rotate(90deg);
 }
 
 .cc-thinking-body {
-  padding: 8px 10px;
-  border-top: 1px solid var(--cc-border-secondary);
-  font-size: 12px;
-  color: var(--cc-text-secondary);
-  white-space: pre-wrap;
-  word-break: break-word;
-  font-family: var(--cc-font-mono);
-  max-height: 280px;
+  margin-top: 4px;
+  padding-left: 10px;
+  border-left: 2px solid var(--cc-border-primary);
+  max-height: 320px;
   overflow-y: auto;
-  background: var(--cc-bg-code);
+  font-size: 12.5px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cc-thinking-card.is-live .cc-thinking-body {
+  margin-top: 0;
+  max-height: 120px;
 }
 
 .cc-thinking-body.is-hidden {
   display: none;
+}
+
+/* What is happening now, at the end of a chat that is running */
+.cc-working {
+  display: flex;
+  align-items: baseline;
+  gap: 7px;
+  padding-left: 4px;
+  font-size: 12.5px;
+  color: var(--cc-text-secondary);
+}
+
+.cc-working-mark {
+  color: var(--cc-accent);
+  animation: cc-pulse 1.4s ease-in-out infinite;
+}
+
+.cc-working-detail {
+  font-size: 11.5px;
+  color: var(--cc-text-tertiary);
+  font-variant-numeric: tabular-nums;
+}
+
+.cc-tool-row.is-waiting .cc-tool-dot {
+  background: var(--cc-accent);
+  animation: cc-pulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cc-working-mark,
+  .cc-tool-row.is-waiting .cc-tool-dot {
+    animation: none;
+  }
+}
+
+/* Permission request, above the input */
+.cc-approval {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 8px;
+  padding: 11px 12px;
+  border: 1px solid var(--cc-accent-border);
+  border-radius: var(--cc-radius-lg);
+  background: var(--cc-bg-elevated);
+}
+
+.cc-approval[hidden] {
+  display: none;
+}
+
+.cc-approval-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cc-approval-count,
+.cc-approval-note {
+  font-size: 12px;
+  color: var(--cc-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.cc-approval-details {
+  max-height: 160px;
+  overflow-y: auto;
+  padding: 7px 9px;
+  border-radius: var(--cc-radius-sm);
+  background: var(--cc-bg-code);
+  font-family: var(--cc-font-mono);
+  font-size: 12px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.cc-approval > .cc-file-link {
+  align-self: flex-start;
+}
+
+.cc-approval > .cc-diff-box {
+  max-height: 200px;
+}
+
+.cc-approval-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cc-approval-btn {
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 10px;
+  border: 1px solid var(--cc-border-primary);
+  border-radius: var(--cc-radius-sm);
+  background: transparent;
+  color: var(--cc-text-primary);
+  text-align: left;
+}
+
+.cc-approval-btn > span {
+  flex-shrink: 0;
+}
+
+/* In full, as it says what is allowed from now on */
+.cc-approval-btn > code {
+  min-width: 0;
+  max-height: 72px;
+  overflow-y: auto;
+  font-family: var(--cc-font-mono);
+  font-size: 11.5px;
+  color: var(--cc-text-secondary);
+  overflow-wrap: anywhere;
+}
+
+.cc-approval-btn.is-allow {
+  border-color: var(--cc-accent);
+  background: var(--cc-accent);
+  color: #ffffff;
+}
+
+.cc-approval-btn:hover:not(:disabled) {
+  border-color: var(--cc-accent);
+}
+
+.cc-approval-btn.is-allow:hover:not(:disabled) {
+  background: var(--cc-accent-hover);
+}
+
+.cc-approval-btn:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
+}
+
+.cc-approval-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
 }
 
 /* Tool calls: one line each, which opens to the command and its output */
@@ -1163,7 +1332,7 @@ html[data-host="vscode"] .cc-brand {
 
 /* Calls made one after the other read as one list */
 .cc-tool-row + .cc-tool-row {
-  margin-top: -7px;
+  margin-top: -9px;
 }
 
 .cc-tool-line {
@@ -1248,7 +1417,15 @@ button.cc-tool-main:focus-visible::after {
   display: block;
   flex: 0 1 auto;
   min-width: 60px;
-  font-weight: 600;
+  padding: 0;
+  border: none;
+  background: none;
+  font-size: 12px;
+}
+
+.cc-tool-line > .cc-file-link:hover {
+  background: none;
+  text-decoration: underline;
 }
 
 .cc-tool-range {
@@ -1431,20 +1608,19 @@ button.cc-tool-main:focus-visible::after {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  font-family: var(--cc-font-mono);
-  font-size: 11px;
+  padding-left: 21px;
+  font-size: 11.5px;
   color: var(--cc-text-tertiary);
-  padding: 3px 4px;
 }
 
 /* Markdown Typography */
 .cc-md {
   display: flex;
   flex-direction: column;
-  gap: 7px;
+  gap: 10px;
   font-size: 13px;
-  line-height: 1.52;
-  word-break: break-word;
+  line-height: 1.6;
+  overflow-wrap: anywhere;
 }
 
 .cc-md p {
@@ -1459,27 +1635,60 @@ button.cc-tool-main:focus-visible::after {
   line-height: 1.3;
   font-weight: 650;
 }
-.cc-md h1 { font-size: 16px; }
-.cc-md h2 { font-size: 14.5px; }
-.cc-md h3 { font-size: 13.5px; }
+.cc-md h1 { font-size: 17px; }
+.cc-md h2 { font-size: 15px; }
+.cc-md h3 { font-size: 14px; }
 .cc-md h4 { font-size: 13px; }
 
 .cc-md ul,
 .cc-md ol {
   margin: 0;
-  padding-left: 19px;
-  display: flex;
-  flex-direction: column;
-  gap: 3px;
+  padding-left: 22px;
+}
+
+.cc-md li + li,
+.cc-md li > ul,
+.cc-md li > ol {
+  margin-top: 4px;
+}
+
+.cc-md li::marker {
+  color: var(--cc-text-secondary);
+}
+
+.cc-md-task {
+  list-style: none;
+  margin-left: -18px;
+}
+
+.cc-md-table {
+  overflow-x: auto;
+}
+
+.cc-md-table table {
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.cc-md-table th,
+.cc-md-table td {
+  padding: 5px 10px;
+  border: 1px solid var(--cc-border-primary);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: normal;
+}
+
+.cc-md-table th {
+  background: var(--cc-bg-code);
+  font-weight: 600;
 }
 
 .cc-md blockquote {
   margin: 0;
-  padding: 4px 10px;
-  border-left: 3px solid var(--cc-accent);
-  background: var(--cc-bg-code);
+  padding-left: 10px;
+  border-left: 3px solid var(--cc-border-primary);
   color: var(--cc-text-secondary);
-  border-radius: 0 4px 4px 0;
 }
 
 .cc-md hr {
@@ -1490,11 +1699,10 @@ button.cc-tool-main:focus-visible::after {
 
 .cc-inline-code {
   font-family: var(--cc-font-mono);
-  font-size: 11.5px;
-  padding: 1px 5px;
+  font-size: 12px;
+  padding: 1px 4px;
   border-radius: 4px;
   background: var(--cc-bg-code);
-  border: 1px solid var(--cc-border-secondary);
 }
 
 .cc-code-block {
@@ -1537,14 +1745,37 @@ button.cc-tool-main:focus-visible::after {
 .cc-composer-dock {
   position: relative;
   flex-shrink: 0;
-  padding: 6px 10px 10px;
+  padding: 6px max(12px, calc((100% - 820px) / 2)) 12px;
+}
+
+.cc-resume-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 5px 8px;
+  border: 1px solid var(--cc-accent-border);
+  border-radius: var(--cc-radius-xs);
+  background: var(--cc-accent-soft);
+  font-size: 11.5px;
+}
+
+.cc-resume-bar.is-hidden,
+.cc-remote-link.is-hidden {
+  display: none;
+}
+
+.cc-agent-remote {
+  align-self: flex-start;
+  flex-shrink: 0;
 }
 
 .cc-model-popover.is-upward {
   top: auto;
   bottom: calc(100% + 4px);
-  left: 10px;
-  right: 10px;
+  left: max(12px, calc((100% - 820px) / 2));
+  right: 12px;
   width: auto;
   max-width: 370px;
 }
@@ -2052,7 +2283,7 @@ button.cc-tool-main:focus-visible::after {
 .cc-team-live {
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 12px;
 }
 
 /* Centers the welcome text, as on the Code tab */
@@ -2068,12 +2299,12 @@ button.cc-tool-main:focus-visible::after {
   gap: 4px;
 }
 
-.cc-msg-assistant.is-ok {
-  border-color: var(--cc-success-border);
+.cc-msg-assistant.is-ok::before {
+  background: var(--cc-success);
 }
 
-.cc-msg-assistant.is-error {
-  border-color: var(--cc-danger-border);
+.cc-msg-assistant.is-error::before {
+  background: var(--cc-danger);
 }
 
 .cc-team-role,
@@ -2086,7 +2317,7 @@ button.cc-tool-main:focus-visible::after {
 }
 
 .cc-team-role {
-  font-size: 11px;
+  font-size: 12px;
 }
 
 .cc-team-agent {
@@ -2295,38 +2526,58 @@ button.cc-tool-main:focus-visible::after {
   flex: 1 1 auto;
   min-height: 0;
   overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-wrap: anywhere;
+}
+
+.cc-agent-output > * {
+  flex-shrink: 0;
+  min-width: 0;
+}
+
+.cc-log-tool + .cc-log-tool {
+  margin-top: -4px;
+}
+
+.cc-log-line {
+  display: flex;
+  align-items: baseline;
+  padding-left: 6px;
+  font-size: 12px;
+}
+
+.cc-log-command {
+  padding-left: 21px;
+  font-family: var(--cc-font-mono);
+  font-size: 11px;
+  color: var(--cc-text-tertiary);
+}
+
+.cc-log-tool > .cc-diff-box {
+  margin: 4px 0 2px 21px;
+  max-height: 220px;
+}
+
+.cc-log-error {
+  padding: 6px 9px;
+  border: 1px solid var(--cc-danger-border);
+  border-radius: var(--cc-radius-sm);
+  background: var(--cc-danger-soft);
+  font-size: 12px;
+  white-space: pre-wrap;
+}
+
+.cc-log-data {
+  margin: 0;
   padding: 8px;
   border-radius: var(--cc-radius-sm);
   background: var(--cc-bg-code);
   font-family: var(--cc-font-mono);
   font-size: 11px;
   color: var(--cc-text-secondary);
-  overflow-wrap: anywhere;
-}
-
-.cc-log-text {
   white-space: pre-wrap;
-}
-
-.cc-log-text + .cc-log-tool,
-.cc-log-tool + .cc-log-text {
-  margin-top: 8px;
-}
-
-.cc-log-tool + .cc-log-tool {
-  margin-top: 4px;
-}
-
-.cc-log-line {
-  display: flex;
-  align-items: baseline;
-  font-family: var(--cc-font-sans);
-  font-size: 12px;
-}
-
-.cc-log-command {
-  padding-left: 15px;
-  color: var(--cc-text-tertiary);
 }
 
 .cc-agent-row .cc-team-line {
@@ -2451,6 +2702,45 @@ button.cc-tool-main:focus-visible::after {
 
 .cc-checkbox-label[hidden] {
   display: none;
+}
+
+/* A checkbox drawn as a switch */
+.cc-switch {
+  appearance: none;
+  position: relative;
+  flex-shrink: 0;
+  width: 28px;
+  height: 16px;
+  margin: 0;
+  border: 1px solid var(--cc-border-primary);
+  border-radius: 8px;
+  background: var(--cc-bg-primary);
+  cursor: pointer;
+}
+
+.cc-switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--cc-text-secondary);
+}
+
+.cc-switch:checked {
+  border-color: var(--cc-accent);
+  background: var(--cc-accent);
+}
+
+.cc-switch:checked::after {
+  left: 14px;
+  background: var(--cc-bg-primary);
+}
+
+.cc-remote-card {
+  flex-shrink: 0;
 }
 
 /* ==========================================================================

@@ -20,7 +20,17 @@ fs.writeFileSync(
   mockCli,
   `const fs = require("node:fs");
 const args = process.argv.slice(2);
-const prompt = args[args.indexOf("-p") + 1];
+const firstLine = () => {
+  const byte = Buffer.alloc(1);
+  const bytes = [];
+  for (;;) {
+    try { if (fs.readSync(0, byte, 0, 1) === 0 || byte[0] === 10) break; } catch (e) { if (e.code === "EAGAIN") continue; throw e; }
+    bytes.push(byte[0]);
+  }
+  return Buffer.from(bytes).toString("utf8");
+};
+const viaStdin = args.includes("--input-format");
+const prompt = viaStdin ? JSON.parse(firstLine()).message.content : args[args.indexOf("-p") + 1];
 const role = /^\\[TEAMWORK_ROLE: @([^\\]]+)\\]/.exec(prompt)[1];
 const resume = args.includes("--resume") ? args[args.indexOf("--resume") + 1] : null;
 const read = () => fs.existsSync("calls.jsonl")
@@ -31,10 +41,17 @@ const steps = JSON.parse(fs.readFileSync("scenario.json", "utf8"))[role] || [{}]
 const step = steps[Math.min(index, steps.length - 1)];
 const out = (o) => process.stdout.write(JSON.stringify({ session_id: "s-" + role, ...o }) + "\\n");
 out({ type: "system", subtype: "init", model: "claude-test-" + (args[args.indexOf("--model") + 1] || "x") });
+if (step.remote) {
+  const { request_id, request } = JSON.parse(firstLine());
+  fs.appendFileSync("remote.jsonl", JSON.stringify(request) + "\\n");
+  out({ type: "control_response", response: { request_id, ...step.remote } });
+}
 setTimeout(() => {
   if (step.exit) { process.stderr.write(step.stderr || "boom"); process.exit(step.exit); }
   const text = step.text ?? (role === "verifier" ? "[verified] ok" : "[done] ok");
   for (const input of step.tools || []) out({ type: "assistant", message: { content: [{ type: "tool_use", name: "Bash", input }] } });
+  for (const event of step.stream || []) out({ type: "stream_event", ...event });
+  if (step.hang) return setTimeout(() => {}, 60000);
   for (const [name, input] of step.uses || []) {
     out({ type: "assistant", message: { content: [{ type: "tool_use", name, input }] } });
     if (name === "Edit") fs.writeFileSync(input.file_path, fs.readFileSync(input.file_path, "utf8").replace(input.old_string, input.new_string));
@@ -48,6 +65,7 @@ setTimeout(() => {
 `
 );
 process.env.CLAUDE_TEAMWORK_MOCK_BIN = mockCli;
+process.env.CLAUDE_TEAMWORK_KEEP_AWAKE = "0";
 
 // Answers like agy 1.6.2: `models` is plain text, and each stream line is {event, [event]: {...}}
 const GEMINI = "gemini-4-neon-high";
@@ -119,6 +137,7 @@ const { leanArgs } = await load("economy.ts");
 const gemini = await load("gemini.ts");
 const platform = await load("platform.ts");
 const { describeToolCall, summarizeToolCall } = await load("tool-label.ts");
+const { appendToLog, logNewTurn, logToolCall, readAnswerJson, splitAgentLog } = await load("../shared/agent-log.ts");
 const { UsageMeter, limitsSection, lowestGeminiLimit } = await load("usage.ts");
 const { ModelDiscoveryEngine, isModelNew, selectRelevantModels } = await load("models.ts");
 
@@ -200,7 +219,8 @@ function start(name, scenario, options = {}, parallelWorkers = 2, input = {}, fi
     path.join(ws, "scenario.json"),
     JSON.stringify({ lead: [{ text: PLAN }], ...scenario })
   );
-  const engine = new Engine(path.join(ws, "data"));
+  let dataDir = path.join(ws, "data");
+  let engine = new Engine(dataDir);
   const defaults = {
     workspacePath: ws, defaultModel: "default", leadModel: "", workerModel: "",
     verifierModel: "", parallelWorkers: 2, permissionMode: "edit", useNativeAgentTeams: false,
@@ -216,6 +236,19 @@ function start(name, scenario, options = {}, parallelWorkers = 2, input = {}, fi
     say: (to, msg, changed, files) =>
       engine.postUserMessage(runId, to, msg, { ...defaults, ...changed }, files),
     stop: (m) => engine.stopRun(runId, m),
+    resume: (changed) => engine.resumeRun(runId, { ...defaults, ...changed }),
+    listed: () => engine.listSummaries().find((x) => x.id === runId),
+    saved: () => JSON.parse(fs.readFileSync(path.join(dataDir, "team-runs.json"), "utf8")).find((x) => x.run.id === runId),
+    idle: () => run.until(() => run.poll().run.canResume, "the run to be resumable"),
+    /** A new server that only has what the old one had on disk when it died. */
+    crash: () => {
+      const old = engine;
+      const before = dataDir;
+      dataDir += "-next";
+      fs.cpSync(before, dataDir, { recursive: true });
+      old.stopRun(runId);
+      engine = new Engine(dataDir);
+    },
     context: () => engine.sharedContext.get(ws),
     calls: (role) => {
       const f = path.join(ws, "calls.jsonl");
@@ -266,7 +299,8 @@ const tests = {
     assert.deepEqual(models("verifier"), ["sonnet", "sonnet"]);
     for (const call of r.calls()) {
       assert.equal(flag(call, "--effort"), "medium");
-      assert.equal(flag(call, "--tools"), flag(call, "--allowedTools"));
+      const asks = !["lead", "verifier"].includes(call.role);
+      assert.equal(flag(call, "--tools"), flag(call, "--allowedTools") + (asks ? ",Bash" : ""));
       assert.ok(call.args.includes("--strict-mcp-config"));
     }
   },
@@ -1522,6 +1556,76 @@ const tests = {
       member.outputText
     );
   },
+  async "the log of an agent is read back as calls, changes, texts and errors"() {
+    const diff = ["--- a/x", "+++ b/x", "@@ -1,1 +1,14 @@", "-old", ...Array.from({ length: 14 }, (_, i) => `+n${i}`)].join("\n");
+    const log = [
+      "Hello\n", logToolCall("Bash: Test", "npm test"), logToolCall("Edit: x", undefined, diff),
+      "Text\n\nDone\n", "\n[Error] it broke\nbadly\n",
+    ].join("");
+    const blocks = splitAgentLog(log);
+    assert.deepEqual(blocks.map((b) => b.kind), ["text", "tool", "tool", "text", "error"]);
+    assert.deepEqual(blocks[1], { kind: "tool", label: "Bash: Test", command: "npm test" });
+    const change = blocks[2].change.split("\n");
+    assert.deepEqual([change[0], change[1], change.at(-2), change.at(-1)], ["-old", "+n0", "+n11", " … 2 more lines"]);
+    assert.equal(blocks[3].text, "Text\n\nDone");
+    assert.equal(blocks[4].text, "[Error] it broke\nbadly");
+
+    const turns = `{"a": 1}\n${logNewTurn("x")}Working\n`;
+    assert.deepEqual(splitAgentLog(turns).map((b) => b.text), ['{"a": 1}', "Working"]);
+    assert.equal(logNewTurn(""), "");
+
+    let long = "";
+    for (let i = 0; i < 2000; i++) long = appendToLog(long, logToolCall(`Edit: ${i}`, undefined, diff));
+    assert.ok(long.length <= 40000);
+    assert.ok(splitAgentLog(long).every((b) => b.kind === "tool"));
+  },
+  async "the lead's answer is read while it is still being written"() {
+    const whole = JSON.stringify({ answer: 'Say "hi"\n- a \\ é \u0007' });
+    for (let end = 0; end <= whole.length; end++) {
+      const read = readAnswerJson(whole.slice(0, end));
+      assert.ok(read === null ? end < 11 : 'Say "hi"\n- a \\ é \u0007'.startsWith(read), `${end}: ${read}`);
+    }
+    assert.equal(readAnswerJson('```json\n{ "answer": "two\nlines'), "two\nlines");
+    assert.equal(readAnswerJson('{"summary": "x"}'), null);
+    assert.equal(readAnswerJson("text"), null);
+  },
+  async "text is shown while it is written, without that of subagents"() {
+    const delta = (text, extra) => ({ event: { type: "content_block_delta", delta: { type: "text_delta", text } }, ...extra });
+    const r = start("live", {
+      lead: [{ stream: [delta('{"answer": "It is '), delta("a **test")], hang: true }],
+    });
+    await r.until(() => r.member("lead").liveText?.endsWith("test"), "the lead to write");
+    const [lead] = r.poll("w1").members;
+    assert.equal(lead.replyText, "It is a **test");
+    assert.equal(lead.liveText, undefined);
+    assert.ok(r.calls("lead")[0].args.includes("--include-partial-messages"));
+    r.stop();
+    await r.until(() => /It is a \*\*test/.test(r.member("lead").outputText), "the cut text to stay in the log");
+    assert.equal(r.member("lead").replyText, undefined);
+    assert.equal(r.member("lead").liveText, undefined);
+
+    const w = start("liveworker", {
+      w1: [{ stream: [delta("Mine"), delta("Not mine", { parent_tool_use_id: "t1" })], hang: true }],
+    });
+    await w.until(() => w.member("w1")?.liveText, "the worker to write");
+    await sleep(100);
+    assert.equal(w.member("w1").liveText, "Mine");
+    assert.equal(w.member("w1").replyText, undefined);
+    assert.equal(w.poll("w2").members.find((m) => m.name === "w1").liveText, undefined);
+    w.stop();
+
+    // A plan is not a message to the user
+    const p = start("liveplan", { lead: [{ stream: [delta('Let me see.\n{"summary": "x"')], hang: true }] });
+    await p.until(() => p.member("lead").liveText, "the plan");
+    assert.equal(p.member("lead").replyText, "Let me see.");
+    p.stop();
+  },
+  async "an edit shows its change in the log of the agent"() {
+    const edit = { file_path: "w1.txt", old_string: "a", new_string: "b" };
+    const r = start("editlog", { w1: [{ uses: [["Edit", edit]] }] }, {}, 2, {}, { "w1.txt": "a\n" });
+    await r.finish();
+    assert.match(r.member("w1").outputText, /\n▶ \[Edit: [^\n]*w1\.txt\]\n {2}\| -a\n {2}\| \+b\n/);
+  },
   async "a described Gemini command is shown like a Claude one"() {
     const calls = [];
     const reader = new gemini.GeminiTurnReader({
@@ -1645,6 +1749,139 @@ const tests = {
     assert.doesNotMatch(run(), /Visual Studio Code/);
     assert.match(run("--vscode"), /^0 [^]*INSTALLED\. In Visual Studio Code/);
     assert.match(run("--other"), /^1 [^]*unknown option/);
+  },
+  async "after a crash, only the interrupted worker goes on, in its own conversation"() {
+    const lead = planWith([{}, {}, { dependsOn: ["w2"] }]);
+    const r = start("crash-worker", { lead, w1: [{ text: "[done] one is ready" }], w2: [{ hang: true }, {}] }, { economy: true });
+    await r.until(
+      () => r.saved().members.some((m) => m.name === "w1" && m.status === "done") &&
+        r.saved().members.some((m) => m.name === "w2" && m.claudeSessionId),
+      "the session to be saved"
+    );
+    r.crash();
+    const { run } = r.poll();
+    assert.deepEqual([run.status, run.interrupted, run.canResume], ["stopped", true, true]);
+    assert.equal(r.listed().canResume, true);
+    assert.doesNotMatch(JSON.stringify([r.poll(), r.listed()]), /"pipeline"|"kept"/);
+    assert.deepEqual(r.resume({ economy: false, workerModel: "opus" }), { ok: true });
+    assert.throws(() => r.resume(), /already working/);
+    const ended = await r.finish();
+    assert.deepEqual([ended.status, ended.canResume, ended.interrupted], ["done", false, undefined]);
+    assert.equal(r.saved().pipeline, undefined);
+    assert.deepEqual(r.calls().map((c) => c.role).sort(), ["lead", "verifier", "w1", "w2", "w2", "w3"]);
+    const [first, second] = r.calls("w2");
+    assert.equal(first.resume, null);
+    assert.equal(second.resume, "s-w2");
+    assert.equal(flag(second, "--model"), flag(first, "--model"));
+    assert.match(second.prompt, /Continue from where you stopped/);
+    assert.doesNotMatch(second.prompt, /Your Assignment/);
+    assert.match(r.calls("w3")[0].prompt, /Your Assignment:\ndo w1/);
+    assert.match(r.calls("verifier")[0].prompt, /one is ready/);
+    assert.ok(r.poll().board.some((p) => p.text === "@all Resumed from where it stopped."));
+    assert.throws(() => r.resume(), /nothing to resume/);
+  },
+  async "a cut plan goes on in the lead's conversation, and a lost one is planned again"() {
+    const r = start("crash-plan", { lead: [{ hang: true }, { text: PLAN }] });
+    await r.until(() => r.saved().members[0].claudeSessionId, "the session to be saved");
+    r.crash();
+    r.resume();
+    assert.equal((await r.finish()).status, "done");
+    const [, again] = r.calls("lead");
+    assert.equal(again.resume, "s-lead");
+    assert.doesNotMatch(again.prompt, /User Goal/);
+
+    const lost = start("crash-plan-lost", {
+      lead: [{ hang: true }, { exit: 1, stderr: "No conversation found with session ID: s-lead" }, { text: PLAN }],
+    });
+    await lost.until(() => lost.saved().members[0].claudeSessionId, "the session to be saved");
+    lost.crash();
+    lost.resume();
+    assert.equal((await lost.finish()).status, "done");
+    assert.deepEqual(lost.calls("lead").map((c) => c.resume), [null, "s-lead", null]);
+    assert.match(lost.calls("lead")[2].prompt, /User Goal: goal/);
+  },
+  async "a run cut at the verifier or in a fix goes on from there"() {
+    const r = start("crash-verifier", { verifier: [{ hang: true }, { text: "[fix:@w1] typo" }, {}], w1: [{}, { hang: true }, {}] });
+    await r.until(() => r.saved().members.at(-1).claudeSessionId, "the audit to be saved");
+    r.crash();
+    r.resume();
+    await r.until(() => r.saved().pipeline?.kept.turns.some(([n, t]) => n === "w1" && t.step === "fix" && t.session), "the fix");
+    r.crash();
+    assert.equal(r.poll().run.fixRound, 1);
+    r.resume();
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual(r.calls("verifier").map((c) => c.resume), [null, "s-verifier", null]);
+    assert.match(r.calls("verifier")[2].prompt, /You already audited this work[^]*typo[^]*@w1 \(done\) then replied/);
+    assert.deepEqual([r.calls("lead").length, r.calls("w1").length, r.calls("w2").length], [1, 3, 1]);
+    assert.match(r.calls("w1")[2].prompt, /Finish the fix/);
+    assert.equal(r.poll().board.filter((p) => p.text.includes("[fix requested]")).length, 1);
+  },
+  async "a lead that does the work itself, and a verifier that failed, can resume"() {
+    const r = start("resume-solo", {
+      lead: [{ text: soloPlan(true) }, { exit: 1 }, { text: "[done] renamed" }],
+      verifier: [{ exit: 1 }, {}],
+    });
+    for (const step of ["lead", "verifier"]) {
+      assert.equal((await r.finish()).status, "error", step);
+      await r.idle();
+      r.resume();
+    }
+    const run = await r.finish();
+    assert.deepEqual([run.status, run.error], ["done", undefined]);
+    assert.deepEqual(r.calls().map((c) => c.role), ["lead", "lead", "lead", "verifier", "verifier"]);
+    assert.match(r.calls("lead")[2].prompt, /Finish the task/);
+  },
+  async "a failed worker can be done again after the verdict"() {
+    const r = start("resume-failed", { w1: [{ exit: 1 }, {}], verifier: [{ text: "[failed] no w1" }, {}] });
+    assert.equal((await r.finish()).status, "error");
+    await r.idle();
+    r.resume();
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual([r.calls("w1").length, r.calls("w2").length, r.calls("verifier")[1].resume], [2, 1, null]);
+  },
+  async "a word such as continue resumes a stopped team, and other messages do not"() {
+    const scenario = { w1: [{ hang: true }, {}] };
+    const r = start("resume-word", scenario);
+    await r.until(() => r.member("w1")?.claudeSessionId, "w1 to start");
+    r.stop();
+    if (!r.poll().run.canResume) assert.throws(() => r.resume(), /still stopping/);
+    await r.idle();
+    r.say("team", " Retomar! ");
+    assert.equal((await r.finish()).status, "done");
+    assert.deepEqual([r.calls("lead").length, r.calls("w1").at(-1).resume], [1, "s-w1"]);
+    assert.ok(r.poll().board.some((p) => p.from === "user" && p.text === "@team Retomar!"));
+    assert.doesNotMatch(r.calls("verifier")[0].prompt, /Retomar/);
+
+    const other = start("resume-other", scenario);
+    await other.until(() => other.member("w1")?.claudeSessionId, "w1 to start");
+    other.stop();
+    await other.idle();
+    other.say("team", "continue with the docs");
+    await other.until(() => other.calls("lead").length === 2, "a new plan");
+    assert.match(other.calls("lead")[1].prompt, /User Goal: continue with the docs/);
+    await other.finish();
+  },
+  async "Remote Control links show only while an agent works, and a failure is told once"() {
+    const url = "https://claude.ai/code/session_1";
+    const remote = { subtype: "success", response: { session_url: url } };
+    const r = start("remote", { lead: [{ remote, delay: 500, text: PLAN }], w1: [{ remote }], w2: [{ remote }], verifier: [{ remote }] },
+      { remoteControl: true, permissionMode: "full" });
+    await r.until(() => r.member("lead").remoteUrl, "the link");
+    assert.deepEqual([r.member("lead").remoteUrl, r.poll().run.remoteUrl, r.listed().remoteUrl], [url, url, url]);
+    assert.equal((await r.finish()).status, "done");
+    assert.ok(r.poll().members.every((m) => m.remoteUrl === undefined));
+    assert.doesNotMatch(JSON.stringify(r.saved()), /session_1/);
+    for (const call of r.calls()) {
+      assert.equal(flag(call, "--input-format"), "stream-json");
+      assert.ok(!call.args.includes(call.prompt) && !call.args.includes("--permission-prompt-tool"));
+    }
+    const asked = fs.readFileSync(path.join(tmp, "remote", "remote.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+    assert.deepEqual(asked.map((a) => a.name).sort(), ["Team @lead: goal", "Team @verifier: goal", "Team @w1: goal", "Team @w2: goal"]);
+
+    const failing = { subtype: "error", error: "not signed in" };
+    const bad = start("remote-bad", { lead: [{ remote: failing, text: PLAN }], w1: [{ remote: failing }], w2: [{ remote: failing }] }, { remoteControl: true });
+    assert.equal((await bad.finish()).status, "done");
+    assert.equal(bad.poll().board.filter((p) => p.text.includes("not signed in")).length, 1);
   },
   async "the model list keeps recent versions, once each"() {
     const ids = [

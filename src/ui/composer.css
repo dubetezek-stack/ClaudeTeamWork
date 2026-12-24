@@ -24,8 +24,7 @@
 }
 
 .cc-cmp-box:focus-within {
-  border-color: var(--cc-accent);
-  box-shadow: 0 0 0 2px var(--cc-accent-soft);
+  border-color: var(--cc-accent-border);
 }
 
 .cc-cmp-textarea {

@@ -27,11 +27,20 @@ fs.writeFileSync(
 const path = require("node:path");
 const args = process.argv.slice(2);
 const startedAt = Date.now();
+const firstLine = () => {
+  const byte = Buffer.alloc(1);
+  const bytes = [];
+  for (;;) {
+    try { if (fs.readSync(0, byte, 0, 1) === 0 || byte[0] === 10) break; } catch (e) { if (e.code === "EAGAIN") continue; throw e; }
+    bytes.push(byte[0]);
+  }
+  return Buffer.from(bytes).toString("utf8");
+};
 const viaStdin = args[args.indexOf("--input-format") + 1] === "stream-json" && args.includes("--input-format");
-const stdin = viaStdin ? fs.readFileSync(0, "utf8") : null;
+const stdin = viaStdin ? firstLine() + "\\n" : null;
 const file = path.join(${JSON.stringify(callsDir)}, startedAt + "-" + process.pid + ".json");
 const prompt = viaStdin
-  ? JSON.parse(stdin.split("\\n")[0]).message.content.filter((b) => b.type === "text").map((b) => b.text).pop()
+  ? [JSON.parse(stdin).message.content].flat().map((b) => typeof b === "string" ? b : b.type === "text" ? b.text : null).filter((t) => t !== null).pop()
   : args[args.indexOf("-p") + 1];
 const resume = args.includes("--resume") ? args[args.indexOf("--resume") + 1] : null;
 const out = (o) => fs.writeSync(1, JSON.stringify({ session_id: resume || "mock-" + process.pid, ...o }) + "\\n");
@@ -48,13 +57,49 @@ process.on("SIGTERM", () => setTimeout(() => {
   process.exit(143);
 }, wait("dying")));
 out({ type: "system", subtype: "init" });
-setTimeout(() => { answer(); process.exit(0); }, wait("delay"));
+if (/partial/.test(prompt)) {
+  out({ type: "assistant", message: { content: [{ type: "text", text: "first part" }] } });
+  out({ type: "stream_event", event: { delta: { type: "text_delta", text: "half a sent" } } });
+}
+if (args.includes("--replay-user-messages")) {
+  // Remote Control: stays open, and "phone=..." makes the phone send a message after the answer
+  const replay = (m) => out({ ...m, isReplay: true });
+  const turn = (m) => {
+    const text = [m.message.content].flat().map((b) => b.text ?? b).pop();
+    const say = (t) => {
+      out({ type: "assistant", message: { id: "m" + Math.random(), usage: { input_tokens: 1, output_tokens: 1 }, content: [{ type: "text", text: "answer to: " + t }] } });
+      out({ type: "result", subtype: "success", result: "answer to: " + t, model_usage_since_last_result: { m: { inputTokens: 10, outputTokens: 1, costUSD: 1 } } });
+    };
+    replay(m);
+    setTimeout(() => {
+      say(text);
+      const phone = /phone=(\\w+)/.exec(text);
+      if (phone) setTimeout(() => {
+        replay({ type: "user", uuid: "phone", message: { role: "user", content: phone[1] } });
+        setTimeout(() => say(phone[1]), 100);
+      }, 200);
+    }, wait("delay"));
+  };
+  turn(JSON.parse(stdin));
+  require("node:readline").createInterface({ input: process.stdin }).on("line", (line) => {
+    const m = JSON.parse(line);
+    if (m.type === "user") {
+      fs.appendFileSync(file + ".more", line + "\\n");
+      return turn(m);
+    }
+    const base = { request_id: m.request_id };
+    out({ type: "control_response", response: /nolink/.test(prompt)
+      ? { ...base, subtype: "error", error: "not signed in" }
+      : { ...base, subtype: "success", response: { session_url: "https://claude.ai/code/s1" } } });
+  }).on("close", () => process.exit(0));
+} else setTimeout(() => { answer(); process.exit(0); }, wait("delay"));
 fs.writeFileSync(file + ".part", JSON.stringify({ startedAt, args, stdin, prompt, resume, cwd: fs.realpathSync(process.cwd()) }));
 fs.renameSync(file + ".part", file);
 `
 );
 process.env.CLAUDE_TEAMWORK_MOCK_BIN = mockCli;
 process.env.CLAUDE_CONFIG_DIR = configDir;
+process.env.CLAUDE_TEAMWORK_KEEP_AWAKE = "0";
 
 const mockAgy = path.join(tmp, "mock-agy.cjs");
 fs.writeFileSync(
@@ -151,6 +196,8 @@ function chat(name, options = {}) {
   const self = {
     ws,
     manager,
+    dataDir,
+    defaults: { model: "default", permissionMode: "edit", workspacePath: ws, ...options },
     stored: () => {
       const file = path.join(dataDir, "sessions.json");
       return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
@@ -158,7 +205,7 @@ function chat(name, options = {}) {
     send: (input) =>
       manager.sendMessage(
         { prompt: "", ...input },
-        { model: "default", permissionMode: "edit", workspacePath: ws, ...options }
+        self.defaults
       ).sessionId,
     calls: (cwd = ws) =>
       fs.readdirSync(callsDir)
@@ -520,9 +567,9 @@ const tests = {
     assert.equal(session.status, "idle");
     assert.ok(items.some((i) => i.text === "answer to: delay=400"));
   },
-  async "without attachments the prompt is still an argument"() {
+  async "in a mode that never asks, the prompt without attachments is an argument"() {
     const c = chat("plain");
-    const id = c.send({ prompt: "just text", attachments: [] });
+    const id = c.send({ prompt: "just text", attachments: [], permissionMode: "plan" });
     await c.finish(id);
     const [{ args, stdin }] = c.calls();
     assert.equal(args[args.indexOf("-p") + 1], "just text");
@@ -563,7 +610,8 @@ const tests = {
     }
     const c = chat("auto-off");
     await c.finish(c.send({ prompt: "one", permissionMode: "full" }));
-    assert.ok(!c.calls()[0].args.includes("--permission-mode"));
+    const { args } = c.calls()[0];
+    assert.equal(args[args.indexOf("--permission-mode") + 1], "bypassPermissions");
   },
   async "economy mode plans with Opus, edits with Sonnet, and leaves skills on for commands"() {
     const c = chat("economy", { economy: true });
@@ -696,6 +744,131 @@ const tests = {
     const { session, items } = c.manager.pollSession(id);
     assert.equal(session.status, "stopped");
     assert.ok(!items.some((i) => i.kind === "error" || i.role === "assistant"));
+  },
+
+  // --- Interruptions ---
+  async "the conversation id is saved during the turn, and a new server resumes it"() {
+    const c = chat("resume");
+    const id = c.send({ prompt: "partial delay=9000", model: "sonnet", permissionMode: "plan" });
+    const saved = () => JSON.parse(c.stored() || "[]")[0];
+    await c.until(() => saved()?.claudeSessionId, "the id on the disk");
+    assert.equal(saved().status, "running");
+    await c.until(() => c.manager.pollSession(id).liveText, "the live text");
+    c.manager.flush();
+
+    // The old server is gone, as after a crash
+    const next = new ChatSessionManager(c.dataDir);
+    let poll = next.pollSession(id);
+    assert.equal(poll.session.status, "stopped");
+    assert.equal(poll.session.interrupted, true);
+    assert.equal(poll.session.canResume, true);
+    assert.deepEqual(poll.items.map((i) => i.text), ["partial delay=9000", "first part", "half a sent"]);
+    assert.throws(() => c.manager.resumeSession(id, c.defaults), /already running/);
+    c.manager.stopSession(id);
+
+    next.resumeSession(id, c.defaults);
+    assert.equal(next.pollSession(id).session.interrupted, undefined);
+    await c.until(() => next.pollSession(id).session.status === "idle", "the resumed turn");
+    poll = next.pollSession(id);
+    assert.equal(poll.session.canResume, false);
+    assert.equal(poll.items.filter((i) => i.role === "user").length, 1);
+    assert.equal(poll.items.filter((i) => i.text === "Resumed").length, 1);
+    const [first, second] = c.calls();
+    assert.equal(first.resume, null);
+    assert.equal(second.resume, poll.session.claudeSessionId);
+    assert.match(second.prompt, /Continue exactly where you stopped/);
+    assert.doesNotMatch(second.prompt, /delay=9000/);
+    const model = (call) => call.args[call.args.indexOf("--model") + 1];
+    assert.equal(model(second), model(first));
+    assert.ok(!second.args.includes("--permission-prompt-tool"), "it stays in Plan mode");
+  },
+  async "without a conversation id, resume runs the last message again"() {
+    const c = chat("resume-no-id");
+    const id = c.send({ prompt: "hello" });
+    await c.finish(id);
+    const file = path.join(c.dataDir, "sessions.json");
+    const [rec] = JSON.parse(fs.readFileSync(file, "utf8"));
+    Object.assign(rec, { claudeSessionId: null, status: "running", items: rec.items.slice(0, 1) });
+    fs.writeFileSync(file, JSON.stringify([rec]));
+    const next = new ChatSessionManager(c.dataDir);
+    next.resumeSession(id, c.defaults);
+    await c.until(() => next.pollSession(id).session.status === "idle", "the resumed turn");
+    const call = c.calls()[1];
+    assert.equal(call.resume, null);
+    assert.equal(call.prompt, "hello");
+    const { items } = next.pollSession(id);
+    assert.deepEqual(items.filter((i) => i.kind !== "meta").map((i) => i.text), ["hello", "answer to: hello"]);
+    next.markRemoteControlStarted(id);
+    assert.throws(() => next.resumeSession(id, c.defaults), /Remote Control/);
+  },
+
+  // --- Remote Control ---
+  async "a chat in Remote Control stays open for the phone and the panel"() {
+    const c = chat("remote", { remoteControl: true, permissionMode: "full" });
+    const texts = () => c.manager.pollSession(id).items.filter((i) => i.kind === "text").map((i) => i.text);
+    const id = c.send({ prompt: "one phone=two" });
+    assert.equal(c.manager.isWorkingIn(c.ws), true);
+    let { session } = await c.finish(id);
+    assert.equal(session.status, "idle");
+    assert.equal(session.remoteUrl, "https://claude.ai/code/s1");
+    assert.doesNotMatch(c.stored(), /claude\.ai\/code/);
+    assert.equal(c.manager.isWorkingIn(c.ws), false);
+    assert.deepEqual(texts(), ["one phone=two", "answer to: one phone=two"]);
+
+    await c.until(() => c.manager.pollSession(id).session.status === "running", "the phone turn");
+    ({ session } = await c.finish(id));
+    assert.deepEqual(texts().slice(2), ["two", "answer to: two"]);
+    assert.equal(session.usage.input, 20);
+    assert.equal(session.totalCostUsd, 2);
+
+    c.send({ prompt: "three", sessionId: id });
+    ({ session } = await c.finish(id));
+    assert.deepEqual(texts().slice(4), ["three", "answer to: three"]);
+    assert.equal(session.usage.input, 30);
+    assert.equal(c.calls().length, 1, "the same process answers");
+
+    // Other settings need a new process
+    c.send({ prompt: "four", sessionId: id, model: "sonnet" });
+    ({ session } = await c.finish(id));
+    assert.equal(c.calls().length, 2);
+    assert.equal(c.calls()[1].resume, session.claudeSessionId);
+    assert.deepEqual(texts().slice(6), ["four", "answer to: four"]);
+
+    c.manager.remoteControlTarget(id);
+    assert.equal(c.manager.pollSession(id).session.remoteUrl, undefined);
+    await sleep(200);
+    assert.equal(c.manager.pollSession(id).session.status, "idle");
+
+    c.send({ prompt: "five", sessionId: id });
+    await c.finish(id);
+    c.manager.endRemoteControl();
+    ({ session } = c.manager.pollSession(id));
+    assert.deepEqual([session.status, session.remoteUrl], ["idle", undefined]);
+    c.manager.deleteSession(id);
+  },
+  async "an idle Remote Control process that ends is not an error"() {
+    const c = chat("remote-exit", { remoteControl: true });
+    const id = c.send({ prompt: "one" });
+    const { session } = await c.finish(id);
+    const [{ args }] = c.calls();
+    assert.ok(args.includes("--permission-prompt-tool"));
+    process.kill(Number(session.claudeSessionId.slice("mock-".length)), "SIGKILL");
+    await c.until(() => !c.manager.pollSession(id).session.remoteUrl, "the link to go away");
+    const after = c.manager.pollSession(id);
+    assert.equal(after.session.status, "idle");
+    assert.ok(!after.items.some((i) => i.kind === "error"));
+  },
+  async "a failed Remote Control link says why once, and the turn ends normally"() {
+    const c = chat("remote-fail", { remoteControl: true, permissionMode: "plan" });
+    const id = c.send({ prompt: "nolink delay=300" });
+    await c.finish(id);
+    c.send({ prompt: "nolink again", sessionId: id });
+    const { session, items } = await c.finish(id);
+    await sleep(100);
+    assert.equal(session.status, "idle");
+    assert.equal(session.remoteUrl, undefined);
+    assert.equal(items.filter((i) => /not available: not signed in/.test(i.text ?? "")).length, 1);
+    assert.equal(c.calls().length, 2);
   },
 
   // --- Files ---

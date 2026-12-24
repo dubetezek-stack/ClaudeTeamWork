@@ -33,7 +33,7 @@ import { MAX_PARALLEL_WORKERS, TeamworkEngine } from "./teamwork-engine";
 import { initPlanLimits, latestPlanLimits } from "./usage";
 import { VoiceInput } from "./voice";
 import { listWorkspaceFiles } from "./workspace-files";
-import { CONTEXT_WINDOWS, EFFORT_SETTINGS, isGeminiModel } from "./types";
+import { APPROVAL_DECISIONS, CONTEXT_WINDOWS, EFFORT_SETTINGS, isGeminiModel } from "./types";
 import type {
   AppStatePayload,
   ContextWindow,
@@ -180,9 +180,11 @@ class ConfigStore {
       effort: "default",
       contextWindow: "auto",
       economy: false,
+      teamEconomy: true,
       splitSimple: true,
       parallelWorkers: 0,
       useNativeAgentTeams: false,
+      remoteControl: false,
       customModelIds: [],
     };
 
@@ -222,6 +224,11 @@ class ConfigStore {
         contextWindow:
           CONTEXT_WINDOWS.find((c) => c === parsed.contextWindow) ?? defaults.contextWindow,
         economy: parsed.economy === true,
+        // Settings saved before teams had their own: a Gemini chosen for the workers stays
+        teamEconomy:
+          typeof parsed.teamEconomy === "boolean"
+            ? parsed.teamEconomy
+            : !isGeminiModel(parsed.defaultModel),
         splitSimple: parsed.splitSimple !== false,
         parallelWorkers:
           typeof parsed.parallelWorkers === "number"
@@ -231,6 +238,7 @@ class ConfigStore {
           typeof parsed.useNativeAgentTeams === "boolean"
             ? parsed.useNativeAgentTeams
             : defaults.useNativeAgentTeams,
+        remoteControl: parsed.remoteControl === true,
         anthropicApiKey:
           typeof parsed.anthropicApiKey === "string" && parsed.anthropicApiKey.trim()
             ? parsed.anthropicApiKey.trim()
@@ -275,9 +283,11 @@ class ConfigStore {
       effort: config.effort,
       contextWindow: config.contextWindow,
       economy: config.economy,
+      teamEconomy: config.teamEconomy,
       splitSimple: config.splitSimple,
       parallelWorkers: config.parallelWorkers,
       useNativeAgentTeams: config.useNativeAgentTeams,
+      remoteControl: config.remoteControl,
       hasApiKey: Boolean(
         (config.anthropicApiKey && config.anthropicApiKey.trim()) ||
           (process.env.ANTHROPIC_API_KEY && process.env.ANTHROPIC_API_KEY.trim())
@@ -297,9 +307,11 @@ class ConfigStore {
     effort?: EffortSetting;
     contextWindow?: ContextWindow;
     economy?: boolean;
+    teamEconomy?: boolean;
     splitSimple?: boolean;
     parallelWorkers?: number;
     useNativeAgentTeams?: boolean;
+    remoteControl?: boolean;
     anthropicApiKey?: string;
     customModelId?: string;
     removeCustomModelId?: string;
@@ -331,6 +343,7 @@ class ConfigStore {
     if (patch.effort) this.config.effort = patch.effort;
     if (patch.contextWindow) this.config.contextWindow = patch.contextWindow;
     if (patch.economy !== undefined) this.config.economy = patch.economy;
+    if (patch.teamEconomy !== undefined) this.config.teamEconomy = patch.teamEconomy;
     if (patch.splitSimple !== undefined) this.config.splitSimple = patch.splitSimple;
     if (typeof patch.parallelWorkers === "number" && !Number.isNaN(patch.parallelWorkers)) {
       this.config.parallelWorkers = clampParallel(patch.parallelWorkers);
@@ -338,6 +351,7 @@ class ConfigStore {
     if (typeof patch.useNativeAgentTeams === "boolean") {
       this.config.useNativeAgentTeams = patch.useNativeAgentTeams;
     }
+    if (patch.remoteControl !== undefined) this.config.remoteControl = patch.remoteControl;
     if (patch.anthropicApiKey !== undefined) {
       const key = patch.anthropicApiKey.trim();
       if (key) {
@@ -385,10 +399,12 @@ const SaveConfigInputSchema = z.object({
   effort: z.enum(EFFORT_SETTINGS).optional(),
   contextWindow: z.enum(CONTEXT_WINDOWS).optional(),
   economy: z.boolean().optional(),
+  teamEconomy: z.boolean().optional(),
   splitSimple: z.boolean().optional(),
   permissionMode: PermissionModeSchema.optional(),
   parallelWorkers: z.number().min(0).max(MAX_PARALLEL_WORKERS).optional(),
   useNativeAgentTeams: z.boolean().optional(),
+  remoteControl: z.boolean().optional(),
   anthropicApiKey: z.string().optional(),
   customModelId: z.string().optional(),
   removeCustomModelId: z.string().optional(),
@@ -439,6 +455,10 @@ const RemoteControlInputSchema = z.object({
   action: z.enum(["start", "sync"]),
 });
 
+const TeamResumeInputSchema = z.object({
+  runId: z.string().min(1),
+});
+
 const VoiceInputSchema = z.object({
   action: z.enum(["start", "poll", "stop", "cancel"]),
 });
@@ -471,6 +491,13 @@ const ChatPollInputSchema = z.object({
 
 const ChatSessionIdSchema = z.object({
   sessionId: z.string().min(1),
+});
+
+const ApprovalInputSchema = z.object({
+  sessionId: z.string().optional(),
+  runId: z.string().optional(),
+  requestId: z.string().min(1),
+  decision: z.enum(APPROVAL_DECISIONS),
 });
 
 const TeamStartInputSchema = z.object({
@@ -613,6 +640,12 @@ async function main(): Promise<void> {
     return { ...command, env: terminalEnv(), cwd: workspacePath };
   };
 
+  /** Teams have their own Efficiency mode, which the engine reads as `economy`. */
+  const teamConfig = (): StoredConfig => {
+    const { config } = effectiveConfig();
+    return { ...config, economy: config.teamEconomy };
+  };
+
   const signIn = async ({ provider, action }: z.infer<typeof SignInInputSchema>) => {
     if (action === "check") {
       if (provider === "gemini") return { ...(await getGeminiInfo(true)) };
@@ -635,6 +668,18 @@ async function main(): Promise<void> {
     if (!claude) throw new Error("Claude Code was not found. Install it first, then sign in.");
     return { ...buildTerminalCommand(claude, ["auth", "login"]), env };
   };
+
+  /** What a chat takes from the settings, unless the request says otherwise. */
+  const chatDefaults = (config: StoredConfig) => ({
+    model: config.defaultModel,
+    permissionMode: config.permissionMode,
+    effort: config.effort,
+    contextWindow: config.contextWindow,
+    economy: config.economy,
+    remoteControl: config.remoteControl,
+    workspacePath: config.workspacePath,
+    anthropicApiKey: config.anthropicApiKey,
+  });
 
   const workspaceOrDefault = (requested?: string): string =>
     requested?.trim() || configStore.getRaw().workspacePath;
@@ -762,10 +807,12 @@ async function main(): Promise<void> {
               effort: { type: "string", enum: [...EFFORT_SETTINGS] },
               contextWindow: { type: "string", enum: [...CONTEXT_WINDOWS] },
               economy: { type: "boolean" },
+              teamEconomy: { type: "boolean" },
               splitSimple: { type: "boolean" },
               permissionMode: { type: "string", enum: ["plan", "edit", "auto", "full"] },
               parallelWorkers: { type: "number" },
               useNativeAgentTeams: { type: "boolean" },
+              remoteControl: { type: "boolean" },
               anthropicApiKey: { type: "string" },
               customModelId: { type: "string" },
               removeCustomModelId: { type: "string" },
@@ -842,6 +889,19 @@ async function main(): Promise<void> {
           _meta: APP_ONLY_META,
         },
         {
+          name: "app_chat_resume",
+          description:
+            "Continue a chat whose last answer was cut off or stopped, in the same conversation, when the user asks.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              sessionId: { type: "string" },
+            },
+            required: ["sessionId"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
           name: "app_chat_poll",
           description:
             "Poll incremental sequence-numbered items and live streaming text/thinking for a Claude Code session.",
@@ -852,6 +912,22 @@ async function main(): Promise<void> {
               sinceSeq: { type: "number" },
             },
             required: ["sessionId"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_approval",
+          description:
+            "Answer a permission request of a chat (sessionId) or a team (runId), when the user clicks: allow it once, always in this chat or team, or deny it.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              sessionId: { type: "string" },
+              runId: { type: "string" },
+              requestId: { type: "string" },
+              decision: { type: "string", enum: [...APPROVAL_DECISIONS] },
+            },
+            required: ["requestId", "decision"],
           },
           _meta: APP_ONLY_META,
         },
@@ -937,6 +1013,19 @@ async function main(): Promise<void> {
               useNativeAgentTeams: { type: "boolean" },
               attachments: ATTACHMENTS_JSON_SCHEMA,
             },
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_team_resume",
+          description:
+            "Continue a Teamwork run that was cut off or stopped, from the step it was in, when the user asks.",
+          inputSchema: {
+            type: "object",
+            properties: {
+              runId: { type: "string" },
+            },
+            required: ["runId"],
           },
           _meta: APP_ONLY_META,
         },
@@ -1080,6 +1169,8 @@ async function main(): Promise<void> {
         case "app_save_config": {
           const parsed = SaveConfigInputSchema.parse(args);
           configStore.update(parsed);
+          // Idle chats stay open for the phone until this is turned off
+          if (parsed.remoteControl === false) chatManager.endRemoteControl();
           const { config, models } = effectiveConfig();
           return formatAppToolResponse({
             config: configStore.getPublic(config),
@@ -1122,15 +1213,13 @@ async function main(): Promise<void> {
           const parsed = ChatSendInputSchema.parse(args);
           const { config: rawCfg, resolve } = effectiveConfig();
           if (parsed.model) parsed.model = resolve(parsed.model.trim());
-          const res = chatManager.sendMessage(parsed, {
-            model: rawCfg.defaultModel,
-            permissionMode: rawCfg.permissionMode,
-            effort: rawCfg.effort,
-            contextWindow: rawCfg.contextWindow,
-            economy: rawCfg.economy,
-            workspacePath: rawCfg.workspacePath,
-            anthropicApiKey: rawCfg.anthropicApiKey,
-          });
+          const res = chatManager.sendMessage(parsed, chatDefaults(rawCfg));
+          return formatAppToolResponse(res);
+        }
+
+        case "app_chat_resume": {
+          const { sessionId } = ChatSessionIdSchema.parse(args);
+          const res = await chatManager.resumeSession(sessionId, chatDefaults(effectiveConfig().config));
           return formatAppToolResponse(res);
         }
 
@@ -1138,6 +1227,14 @@ async function main(): Promise<void> {
           const parsed = ChatPollInputSchema.parse(args);
           const res = chatManager.pollSession(parsed.sessionId, parsed.sinceSeq);
           return formatAppToolResponse(res);
+        }
+
+        case "app_approval": {
+          const { sessionId, runId, requestId, decision } = ApprovalInputSchema.parse(args);
+          const ok = sessionId
+            ? chatManager.replyApproval(sessionId, requestId, decision)
+            : teamworkEngine.replyApproval(runId ?? "", requestId, decision);
+          return formatAppToolResponse({ ok });
         }
 
         case "app_chat_stop": {
@@ -1197,11 +1294,17 @@ async function main(): Promise<void> {
 
         case "app_team_start": {
           const parsed = TeamStartInputSchema.parse(args);
-          const { config, resolveRole } = effectiveConfig();
+          const { resolveRole } = effectiveConfig();
           parsed.leadModel = resolveRole(parsed.leadModel?.trim());
           parsed.workerModel = resolveRole(parsed.workerModel?.trim());
           parsed.verifierModel = resolveRole(parsed.verifierModel?.trim());
-          const res = teamworkEngine.startRun(parsed, config);
+          const res = teamworkEngine.startRun(parsed, teamConfig());
+          return formatAppToolResponse(res);
+        }
+
+        case "app_team_resume": {
+          const { runId } = TeamResumeInputSchema.parse(args);
+          const res = await teamworkEngine.resumeRun(runId, teamConfig());
           return formatAppToolResponse(res);
         }
 
@@ -1223,7 +1326,7 @@ async function main(): Promise<void> {
             parsed.runId,
             parsed.target,
             parsed.message,
-            effectiveConfig().config,
+            teamConfig(),
             parsed.attachments
           );
           return formatAppToolResponse(res);
@@ -1267,8 +1370,27 @@ async function main(): Promise<void> {
     }
   });
 
+  // What the agents did so far goes to disk before they are killed, so it can be resumed
+  let flushed = false;
+  const flush = () => {
+    if (flushed) return;
+    flushed = true;
+    for (const owner of [chatManager, teamworkEngine]) {
+      try {
+        owner.flush();
+      } catch {
+        // the other one must still be saved
+      }
+    }
+  };
+  // Ahead of the handlers of platform.ts, which kill the agents and exit
+  process.prependOnceListener("SIGINT", flush);
+  process.prependOnceListener("SIGTERM", flush);
+  process.prependOnceListener("exit", flush);
+
   // The host closes stdin when it goes away; exiting also stops every running agent.
   const exit = () => {
+    flush();
     voice.dispose();
     process.exit(0);
   };

@@ -65,7 +65,7 @@ export function renderMarkdown(
     const line = lines[i];
 
     // 1. Fenced code block ```lang
-    const fenceMatch = line.match(/^\s*```([A-Za-z0-9_+.-]*)\s*$/);
+    const fenceMatch = line.match(/^\s*```([^\s`]*)[^`]*$/);
     if (fenceMatch) {
       const lang = fenceMatch[1] || "code";
       const codeLines: string[] = [];
@@ -99,7 +99,7 @@ export function renderMarkdown(
     }
 
     // 4. Heading (# .. ####)
-    const headingMatch = line.match(/^(#{1,4})\s+(.+)$/);
+    const headingMatch = line.match(/^(#{1,6})\s+(.+)$/);
     if (headingMatch) {
       const level = Math.min(4, headingMatch[1].length) as 1 | 2 | 3 | 4;
       const h = document.createElement(`h${level}`);
@@ -122,42 +122,37 @@ export function renderMarkdown(
       continue;
     }
 
-    // 6. Unordered list (- / * )
-    if (/^\s*[-*]\s+/.test(line)) {
-      const ul = document.createElement("ul");
-      while (i < lines.length && /^\s*[-*]\s+/.test(lines[i])) {
-        const li = document.createElement("li");
-        appendInlineNodes(li, lines[i].replace(/^\s*[-*]\s+/, ""), callbacks);
-        ul.appendChild(li);
-        i++;
-      }
-      container.appendChild(ul);
+    // 6. Lists, with nested ones
+    if (LIST_ITEM.test(line)) {
+      const list = readList(lines, i, callbacks);
+      container.appendChild(list.element);
+      i = list.next;
       continue;
     }
 
-    // 7. Ordered list (1. )
-    if (/^\s*\d+\.\s+/.test(line)) {
-      const ol = document.createElement("ol");
-      while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-        const li = document.createElement("li");
-        appendInlineNodes(li, lines[i].replace(/^\s*\d+\.\s+/, ""), callbacks);
-        ol.appendChild(li);
-        i++;
+    // 7. Table
+    if (isTableStart(lines, i)) {
+      const rows: string[][] = [splitTableRow(line)];
+      i += 2;
+      while (i < lines.length && lines[i].trim() && lines[i].includes("|")) {
+        rows.push(splitTableRow(lines[i++]));
       }
-      container.appendChild(ol);
+      container.appendChild(createTable(rows, callbacks));
       continue;
     }
 
     // 8. Paragraph (collect contiguous plain lines)
-    const paraLines: string[] = [];
+    // The first line always counts, since a half written "## " is nothing else yet and
+    // skipping it would repeat this loop forever
+    const paraLines: string[] = [lines[i++]];
     while (
       i < lines.length &&
       lines[i].trim() !== "" &&
       !/^\s*```/.test(lines[i]) &&
-      !/^(#{1,4})\s+/.test(lines[i]) &&
+      !/^(#{1,6})\s+/.test(lines[i]) &&
       !/^\s*>\s?/.test(lines[i]) &&
-      !/^\s*[-*]\s+/.test(lines[i]) &&
-      !/^\s*\d+\.\s+/.test(lines[i]) &&
+      !LIST_ITEM.test(lines[i]) &&
+      !isTableStart(lines, i) &&
       !/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(lines[i])
     ) {
       paraLines.push(lines[i]);
@@ -172,6 +167,113 @@ export function renderMarkdown(
   }
 
   return container;
+}
+
+/** Indentation, marker and text of a list item. */
+const LIST_ITEM = /^(\s*)([-*+]|\d{1,9}[.)])\s+(.*)$/;
+
+const indentOf = (line: string) => /^\s*/.exec(line)![0].replace(/\t/g, "    ").length;
+
+/** Reads the list that starts at `start`; items further to the right are lists inside it. */
+function readList(
+  lines: string[],
+  start: number,
+  callbacks: MarkdownRenderCallbacks
+): { element: HTMLElement; next: number } {
+  const first = LIST_ITEM.exec(lines[start])!;
+  const ordered = /\d/.test(first[2]);
+  const indent = indentOf(lines[start]);
+  const element = document.createElement(ordered ? "ol" : "ul");
+  // A list that a paragraph or code block interrupted goes on with its own numbers
+  if (ordered) (element as HTMLOListElement).start = parseInt(first[2], 10);
+
+  let item: HTMLElement | null = null;
+  let i = start;
+  while (i < lines.length) {
+    if (!lines[i].trim()) {
+      // Blank lines between items do not end the list
+      let after = i;
+      while (after < lines.length && !lines[after].trim()) after++;
+      const goesOn =
+        after < lines.length && LIST_ITEM.test(lines[after]) && indentOf(lines[after]) >= indent;
+      if (!goesOn) break;
+      i = after;
+    }
+    const match = LIST_ITEM.exec(lines[i]);
+    const depth = indentOf(lines[i]);
+    if (match) {
+      if (depth < indent) break;
+      if (item && depth > indent + 1) {
+        const inner = readList(lines, i, callbacks);
+        item.appendChild(inner.element);
+        i = inner.next;
+        continue;
+      }
+      if (/\d/.test(match[2]) !== ordered) break;
+      item = document.createElement("li");
+      const task = /^\[([ xX])\]\s+/.exec(match[3]);
+      if (task) item.className = "cc-md-task";
+      const text = task ? `${task[1] === " " ? "☐" : "☑"} ${match[3].slice(task[0].length)}` : match[3];
+      appendInlineNodes(item, text, callbacks);
+      element.appendChild(item);
+    } else if (item && depth > indent && !/^\s*```/.test(lines[i])) {
+      item.appendChild(document.createElement("br"));
+      appendInlineNodes(item, lines[i].trim(), callbacks);
+    } else {
+      break;
+    }
+    i++;
+  }
+  return { element, next: i };
+}
+
+function isTableStart(lines: string[], i: number): boolean {
+  const divider = lines[i + 1] ?? "";
+  return (
+    lines[i].includes("|") &&
+    divider.includes("|") &&
+    /^\s*\|?\s*:?-+:?\s*(?:\|\s*:?-+:?\s*)*\|?\s*$/.test(divider)
+  );
+}
+
+/** `\|` and a `|` inside code belong to the text of a cell. */
+function splitTableRow(line: string): string[] {
+  const cells: string[] = [];
+  let cell = "";
+  let inCode = false;
+  const text = line.trim().replace(/^\|/, "");
+  for (let i = 0; i < text.length; i++) {
+    if (text[i] === "\\" && text[i + 1] === "|") {
+      cell += "|";
+      i++;
+    } else if (text[i] === "|" && !inCode) {
+      cells.push(cell.trim());
+      cell = "";
+    } else {
+      if (text[i] === "`") inCode = !inCode;
+      cell += text[i];
+    }
+  }
+  if (cell.trim()) cells.push(cell.trim());
+  return cells;
+}
+
+function createTable(rows: string[][], callbacks: MarkdownRenderCallbacks): HTMLElement {
+  const wrap = document.createElement("div");
+  wrap.className = "cc-md-table";
+  const table = document.createElement("table");
+  const columns = rows[0].length;
+  rows.forEach((cells, index) => {
+    const row = document.createElement("tr");
+    for (let c = 0; c < columns; c++) {
+      const cell = document.createElement(index === 0 ? "th" : "td");
+      appendInlineNodes(cell, cells[c] ?? "", callbacks);
+      row.appendChild(cell);
+    }
+    table.appendChild(row);
+  });
+  wrap.appendChild(table);
+  return wrap;
 }
 
 function createCodeBlock(code: string, lang: string): HTMLElement {
@@ -208,7 +310,7 @@ function createCodeBlock(code: string, lang: string): HTMLElement {
 }
 
 const INLINE_TOKEN_REGEX =
-  /(`[^`\n]+`|\[([^\]]+)\]\((https?:\/\/[^\s)]+|file:\/\/\/[^\s)]+)\)|\*\*([^*]+)\*\*|\*([^*\n]+)\*)/g;
+  /(`[^`\n]+`|\[([^\]]+)\]\((https?:\/\/[^\s)]+|file:\/\/\/[^\s)]+)\)|\*\*((?:`[^`\n]+`|[^*]|\*(?!\*))+)\*\*|\*([^*\n]+)\*)/g;
 
 function appendInlineNodes(
   parent: HTMLElement,
@@ -216,10 +318,11 @@ function appendInlineNodes(
   callbacks: MarkdownRenderCallbacks
 ): void {
   let lastIdx = 0;
-  INLINE_TOKEN_REGEX.lastIndex = 0;
   let match: RegExpExecArray | null;
+  // Its own copy, because bold text calls this again for what it holds
+  const tokens = new RegExp(INLINE_TOKEN_REGEX);
 
-  while ((match = INLINE_TOKEN_REGEX.exec(text)) !== null) {
+  while ((match = tokens.exec(text)) !== null) {
     if (match.index > lastIdx) {
       parent.appendChild(document.createTextNode(text.slice(lastIdx, match.index)));
     }
@@ -255,7 +358,7 @@ function appendInlineNodes(
       }
     } else if (match[4] !== undefined) {
       const strong = document.createElement("strong");
-      strong.textContent = match[4];
+      appendInlineNodes(strong, match[4], callbacks);
       parent.appendChild(strong);
     } else if (match[5] !== undefined) {
       const em = document.createElement("em");
@@ -314,6 +417,17 @@ export function renderDiffBlock(diffText: string): HTMLElement {
   }
 
   return box;
+}
+
+/** The change without its file names and first line numbers, for where the file is named above it. */
+export function renderChangeBlock(diffText: string): HTMLElement {
+  const lines = diffText.split("\n");
+  const headers = [/^--- /, /^\+\+\+ /, /^@@ /];
+  while (headers.length > 0 && lines.length > 1 && headers[0].test(lines[0])) {
+    headers.shift();
+    lines.shift();
+  }
+  return renderDiffBlock(lines.join("\n"));
 }
 
 /**

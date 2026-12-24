@@ -1,4 +1,5 @@
 import { ChildProcess, spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -51,10 +52,36 @@ export function preparePrivateDataDir(dir: string): void {
   for (const name of DATA_FILES) restrict(path.join(dir, name), 0o600);
 }
 
-/** Writes a file that only this user can read. `mode` alone would not change an existing one. */
+/**
+ * Writes a file that only this user can read. It is replaced in one step, so that
+ * a crash or a power loss leaves the old content or the new one, never a part.
+ */
 export function writePrivateFile(file: string, data: string | Uint8Array): void {
-  restrict(file, 0o600);
-  fs.writeFileSync(file, data, { mode: 0o600 });
+  let target = file;
+  try {
+    target = fs.realpathSync(file); // a link stays a link
+  } catch {
+    // a new file
+  }
+  const temp = path.join(path.dirname(target), `.tmp-${process.pid}-${randomBytes(6).toString("hex")}`);
+  try {
+    const fd = fs.openSync(temp, "wx", 0o600);
+    try {
+      fs.writeFileSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    try {
+      fs.renameSync(temp, target);
+    } catch {
+      // Windows refuses while another program has the file open
+      restrict(target, 0o600);
+      fs.writeFileSync(target, data, { mode: 0o600 });
+    }
+  } finally {
+    fs.rmSync(temp, { force: true });
+  }
 }
 
 function registerCleanupHandlers(): void {
@@ -221,7 +248,7 @@ export function findProgram(name: string): string | null {
   return null;
 }
 
-function windowsSystemProgram(name: string): string {
+export function windowsSystemProgram(name: string): string {
   return path.win32.join(process.env.SystemRoot || "C:\\Windows", "System32", name);
 }
 
@@ -364,6 +391,8 @@ export interface SpawnClaudeOptions {
   binaryPath?: string;
   /** Written to the child's stdin, which is then closed. Without it stdin stays closed. */
   stdinData?: string;
+  /** Leaves stdin open after `stdinData`, for a CLI that asks questions while it works. */
+  keepStdinOpen?: boolean;
 }
 
 export function resolveValidWorkingDirectory(requestedCwd?: string): string {
@@ -459,7 +488,8 @@ export function spawnClaudeProcess(
     // The CLI may exit before reading everything (EPIPE, or EOF on Windows). Its
     // exit code and stderr already report the failure, so this must not crash the server.
     child.stdin.on("error", () => {});
-    child.stdin.end(stdinData, "utf8");
+    child.stdin.write(stdinData, "utf8");
+    if (!options.keepStdinOpen) child.stdin.end();
   }
 
   return child;

@@ -3,10 +3,12 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import readline from "node:readline";
+import { ApprovalDesk, approvalArgs, asksUser, userMessageLine } from "./approvals";
 import type { NativeSessionData } from "./claude-history";
 import { loadNativeSession } from "./claude-history";
 import { chooseForChat, contextArgs, leanArgs, modeArgs, modelArgs } from "./economy";
 import { AGY_ENV, geminiArgs, GeminiTurnReader, locateAgyBinary } from "./gemini";
+import { keepAwake } from "./keep-awake";
 import {
   ensurePrivateDir,
   INSTALL_COMMANDS,
@@ -18,6 +20,7 @@ import {
   spawnClaudeProcess,
   writePrivateFile,
 } from "./platform";
+import { RemoteLink } from "./remote-link";
 import { summarizeToolCall } from "./tool-label";
 import { addUsage, latestPlanLimits, UsageMeter } from "./usage";
 import {
@@ -25,6 +28,8 @@ import {
   availableToolsForMode,
   isGeminiModel,
   type AgentTurnOutput,
+  type ApprovalDecision,
+  type ApprovalRequest,
   type ChatAttachment,
   type ChatItem,
   type ChatSessionRecord,
@@ -256,7 +261,15 @@ export function toSessionSummary(rec: ChatSessionRecord): ChatSessionSummary {
     lastError: rec.lastError,
     itemCount: rec.items.length,
     origin: rec.origin ?? "panel",
+    canResume:
+      (rec.status === "stopped" || rec.status === "error") && lastUserMessage(rec) !== undefined,
+    interrupted: rec.interrupted,
+    remoteUrl: rec.remoteUrl,
   };
+}
+
+function lastUserMessage(rec: ChatSessionRecord): ChatItem | undefined {
+  return rec.items.filter((item) => item.role === "user" && item.kind === "text").pop();
 }
 
 export interface AttachmentInput {
@@ -278,6 +291,63 @@ export interface SendChatInput {
 }
 
 type ContentBlock = Record<string, unknown>;
+
+/** What a chat takes from the settings. */
+export interface ChatDefaults {
+  model: string;
+  permissionMode: PermissionMode;
+  effort?: EffortSetting;
+  contextWindow?: ContextWindow;
+  economy?: boolean;
+  /** Shows the chat in Remote Control, from where it can go on after the answer. */
+  remoteControl?: boolean;
+  workspacePath: string;
+  anthropicApiKey?: string;
+}
+
+interface TurnOptions {
+  effort: EffortSetting;
+  economy: boolean;
+  contextWindow?: ContextWindow;
+  configuredApiKey?: string;
+  remoteControl: boolean;
+}
+
+/** A CLI in Remote Control. It stays open between turns, while the chat counts as idle. */
+interface LiveProcess {
+  child: ChildProcess;
+  /** The settings it was started with. A message with others needs a new process. */
+  key: string;
+  /** False once it has to end after its answer. */
+  keep: boolean;
+  send(prompt: string, attachmentBlocks: ContentBlock[]): void;
+}
+
+const SAVE_INTERVAL_MS = 2_000;
+/** A CLI that does not know Remote Control may never answer the request. */
+const REMOTE_LINK_TIMEOUT_MS = 30_000;
+
+const CONTINUE_PROMPT =
+  "Your last answer was interrupted. Continue exactly where you stopped. First check what is already done, and do not repeat it.";
+
+function messageContent(prompt: string, attachmentBlocks: ContentBlock[]): string | ContentBlock[] {
+  if (attachmentBlocks.length === 0) return prompt;
+  return prompt ? [...attachmentBlocks, { type: "text", text: prompt }] : attachmentBlocks;
+}
+
+/** What the user wrote in a `user` event, without tool results and what the CLI adds itself. */
+function typedText(evt: Record<string, unknown>): string {
+  if (evt.type !== "user" || evt.isSynthetic === true || evt.parent_tool_use_id) return "";
+  const content = (evt.message as { content?: unknown } | undefined)?.content;
+  const text = (Array.isArray(content) ? content : [{ type: "text", text: content }])
+    .map((b) => (b?.type === "text" && typeof b.text === "string" ? b.text : ""))
+    .filter(Boolean)
+    .join("\n")
+    .trim();
+  return /^(?:<(?:task-notification|local-command|command-|system-reminder)|\[Request interrupted)/.test(text)
+    ? ""
+    : text;
+}
 
 export interface PreparedAttachment {
   meta: ChatAttachment;
@@ -446,6 +516,13 @@ export class ChatSessionManager {
   private readonly sessionsFilePath: string;
   private sessions = new Map<string, ChatSessionRecord>();
   private activeProcs = new Map<string, ChildProcess>();
+  /** What each process waits for the user to allow. */
+  private desks = new WeakMap<ChildProcess, ApprovalDesk>();
+  /** The Remote Control processes; those not in `activeProcs` wait for a message. */
+  private live = new Map<string, LiveProcess>();
+  /** Releases the computer to sleep, one per running turn. */
+  private awake = new Map<string, () => void>();
+  private saveTimer: NodeJS.Timeout | null = null;
 
   constructor(dataDir: string) {
     preparePrivateDataDir(dataDir);
@@ -495,9 +572,12 @@ export class ChatSessionManager {
         // Reset stale "running" status from previous server lifecycle
         if (rec.status === "running") {
           rec.status = "stopped";
+          rec.interrupted = true;
         }
+        rec.remoteUrl = undefined;
         rec.liveText = undefined;
         rec.liveThinking = undefined;
+        rec.liveTool = undefined;
         if (!Array.isArray(rec.items)) rec.items = [];
         this.sessions.set(rec.id, rec);
       }
@@ -506,15 +586,33 @@ export class ChatSessionManager {
     }
   }
 
+  /** Saves now, with what is being written, before the server ends. */
+  public flush(): void {
+    this.saveSessions();
+  }
+
+  /** Saves while a turn runs, but not at each of its many steps. */
+  private saveSoon(): void {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => this.saveSessions(), SAVE_INTERVAL_MS);
+    this.saveTimer.unref();
+  }
+
   private saveSessions(): void {
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = null;
     try {
       const list = Array.from(this.sessions.values())
         .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
         .slice(0, 60)
         .map((s) => ({
           ...s,
+          // After a crash this is all that is left of the text being written
+          items: s.liveText?.trim() ? [...s.items, this.liveTextItem(s, s.liveText)] : s.items,
+          remoteUrl: undefined,
           liveText: undefined,
           liveThinking: undefined,
+          liveTool: undefined,
         }));
       writePrivateFile(this.sessionsFilePath, JSON.stringify(list, null, 2));
     } catch {
@@ -533,6 +631,17 @@ export class ChatSessionManager {
     return last ? last.seq + 1 : 1;
   }
 
+  private liveTextItem(session: ChatSessionRecord, text: string): ChatItem {
+    return {
+      seq: this.nextItemSeq(session),
+      timestamp: new Date().toISOString(),
+      role: "assistant",
+      kind: "text",
+      text,
+      ...(isGeminiModel(session.model) ? { provider: "gemini" as const } : {}),
+    };
+  }
+
   private appendItem(
     session: ChatSessionRecord,
     partial: Omit<ChatItem, "seq" | "timestamp">
@@ -544,7 +653,45 @@ export class ChatSessionManager {
     };
     session.items.push(item);
     session.updatedAt = item.timestamp;
+    this.saveSoon();
     return item;
+  }
+
+  /** Marks the turn of this process as running. */
+  private hold(sessionId: string, child: ChildProcess): void {
+    this.activeProcs.set(sessionId, child);
+    if (!this.awake.has(sessionId)) this.awake.set(sessionId, keepAwake());
+  }
+
+  /** The turn ended, whatever the reason. */
+  private release(sessionId: string): void {
+    this.activeProcs.delete(sessionId);
+    this.awake.get(sessionId)?.();
+    this.awake.delete(sessionId);
+  }
+
+  /** The process ended or is about to. Its late events no longer reach the chat. */
+  private forget(sessionId: string): void {
+    this.release(sessionId);
+    this.live.delete(sessionId);
+    const session = this.sessions.get(sessionId);
+    if (session) session.remoteUrl = undefined;
+  }
+
+  /** Ends the process that only waits for a message, if there is one. */
+  private endIdle(sessionId: string): void {
+    const live = this.live.get(sessionId);
+    if (!live || this.activeProcs.has(sessionId)) return;
+    this.forget(sessionId);
+    killProcessTree(live.child);
+  }
+
+  /** For when the setting is turned off. A running answer ends first. */
+  public endRemoteControl(): void {
+    for (const [id, live] of [...this.live]) {
+      live.keep = false;
+      this.endIdle(id);
+    }
   }
 
   /** Whether a chat that may change files is running in this folder. */
@@ -557,15 +704,7 @@ export class ChatSessionManager {
 
   public sendMessage(
     input: SendChatInput,
-    defaults: {
-      model: string;
-      permissionMode: PermissionMode;
-      effort?: EffortSetting;
-      contextWindow?: ContextWindow;
-      economy?: boolean;
-      workspacePath: string;
-      anthropicApiKey?: string;
-    }
+    defaults: ChatDefaults
   ): { sessionId: string; status: ChatSessionRecord["status"] } {
     const prompt = input.prompt.trim();
     const attachments = prepareAttachments(input.attachments ?? []);
@@ -628,11 +767,13 @@ export class ChatSessionManager {
       session.workspacePath = workspacePath;
       session.status = "running";
       session.lastError = undefined;
+      session.interrupted = undefined;
       session.updatedAt = now;
     }
 
     session.liveText = undefined;
     session.liveThinking = undefined;
+    session.liveTool = undefined;
     // This turn goes into the same transcript, so a later sync would append it twice
     delete session.remoteControlStartedAt;
 
@@ -649,9 +790,95 @@ export class ChatSessionManager {
       ...(attachments.length > 0 ? { attachments: attachments.map((a) => a.meta) } : {}),
     });
 
-    if (provider === "gemini") {
-      this.startGeminiTurn(session, handoff + prompt, attachments);
-      return { sessionId: session.id, status: session.status };
+    this.startTurn(session, handoff + prompt, attachments, {
+      effort,
+      economy,
+      contextWindow: defaults.contextWindow,
+      configuredApiKey: defaults.anthropicApiKey,
+      remoteControl: defaults.remoteControl ?? false,
+    }, handoff !== "");
+    return { sessionId: session.id, status: session.status };
+  }
+
+  /**
+   * Continues an answer that did not end. The CLI still has the conversation, so
+   * nothing is sent again. Only without one does the last message run again.
+   */
+  public resumeSession(
+    sessionId: string,
+    defaults: ChatDefaults
+  ): { sessionId: string; status: ChatSessionRecord["status"] } {
+    const session = this.sessions.get(sessionId);
+    if (!session) throw new Error(`Chat session not found: ${sessionId}`);
+    if (session.status === "running" || this.activeProcs.has(sessionId)) {
+      throw new Error("This chat is already running.");
+    }
+    if (session.remoteControlStartedAt) {
+      throw new Error("This chat is open in a Remote Control terminal. Bring its messages back first.");
+    }
+    const last = lastUserMessage(session);
+    if (!last) throw new Error("There is no message to resume.");
+
+    const provider = isGeminiModel(session.model) ? "gemini" : "claude";
+    const known = provider === "gemini" ? session.geminiConversationId : session.claudeSessionId;
+    const lastText = last.text ?? "";
+    let prompt: string;
+    let handoff = "";
+    if (known) {
+      handoff = session.seen ? handoffText(session.items, session.seen[provider] ?? 0) : "";
+      // It may have been cut off before the CLI took the message
+      const answered = session.items.some((i) => i.seq > last.seq && i.role !== "user" && i.role !== "system");
+      prompt =
+        answered || handoff || !lastText
+          ? CONTINUE_PROMPT
+          : `${CONTINUE_PROMPT}\n\nMy last message, in case you did not get it:\n\n${lastText}`;
+    } else {
+      if (last.attachments?.length) {
+        throw new Error("The attached files were not kept. Send the message again with the files.");
+      }
+      prompt = lastText;
+      if (!prompt.startsWith("/")) {
+        const before = session.items.filter((i) => i.seq < last.seq);
+        handoff = handoffText(before, session.seen?.[provider] ?? 0);
+      }
+    }
+
+    session.workspacePath = resolveValidWorkingDirectory(session.workspacePath);
+    session.status = "running";
+    session.lastError = undefined;
+    session.interrupted = undefined;
+    session.liveText = undefined;
+    session.liveThinking = undefined;
+    session.liveTool = undefined;
+    this.appendItem(session, { role: "system", kind: "meta", text: "Resumed" });
+
+    const economy = defaults.economy ?? false;
+    const effort = economy
+      ? chooseForChat(session.permissionMode, defaults.effort, defaults.model).effort
+      : (defaults.effort ?? "default");
+    this.startTurn(session, handoff + prompt, [], {
+      effort,
+      economy,
+      contextWindow: defaults.contextWindow,
+      configuredApiKey: defaults.anthropicApiKey,
+      remoteControl: defaults.remoteControl ?? false,
+    }, handoff !== "");
+    return { sessionId: session.id, status: session.status };
+  }
+
+  /** Runs a message that is already in the chat. */
+  private startTurn(
+    session: ChatSessionRecord,
+    prompt: string,
+    attachments: PreparedAttachment[],
+    options: TurnOptions,
+    hasHandoff: boolean
+  ): void {
+    if (!options.remoteControl) this.endRemoteControl();
+    if (isGeminiModel(session.model)) {
+      this.endIdle(session.id);
+      this.startGeminiTurn(session, prompt, attachments);
+      return;
     }
 
     const binaryPath = locateClaudeBinary();
@@ -668,23 +895,29 @@ export class ChatSessionManager {
         isError: true,
       });
       this.saveSessions();
-      return { sessionId: session.id, status: session.status };
+      return;
     }
 
+    const blocks = attachments.map((a) => a.block);
+    // Skills are off in the lean setup, so a command cannot go to such a process
+    const lean = options.economy && !prompt.startsWith("/");
+    const key = JSON.stringify([
+      session.model,
+      session.permissionMode,
+      session.workspacePath,
+      options.effort,
+      options.contextWindow ?? "auto",
+      lean,
+      options.configuredApiKey ?? "",
+    ]);
+    const live = this.live.get(session.id);
+    if (live && !hasHandoff && live.key === key && live.child.stdin?.writable) {
+      live.send(prompt, blocks);
+      return;
+    }
+    this.endIdle(session.id);
     this.saveSessions();
-    this.spawnTurn(
-      session,
-      handoff + prompt,
-      attachments.map((a) => a.block),
-      binaryPath,
-      {
-        effort,
-        economy,
-        contextWindow: defaults.contextWindow,
-        configuredApiKey: defaults.anthropicApiKey,
-      }
-    );
-    return { sessionId: session.id, status: session.status };
+    this.spawnTurn(session, prompt, blocks, binaryPath, options, { lean, key });
   }
 
   /** The CLI that just answered knows the whole chat, unless a command left the context out. */
@@ -765,7 +998,9 @@ export class ChatSessionManager {
       },
       setActivity: () => {},
       setConversation: (id) => {
+        if (session.geminiConversationId === id) return;
         session.geminiConversationId = id;
+        this.saveSessions();
       },
       setModel: () => {},
       setUsage: (spent) => {
@@ -798,7 +1033,7 @@ export class ChatSessionManager {
       fail(err instanceof Error ? err.message : String(err));
       return;
     }
-    this.activeProcs.set(session.id, child);
+    this.hold(session.id, child);
     this.saveSessions();
 
     if (child.stdout) {
@@ -824,7 +1059,7 @@ export class ChatSessionManager {
 
     const finish = (code: number | null) => {
       if (!isCurrent()) return;
-      this.activeProcs.delete(session.id);
+      this.release(session.id);
       flush();
       const problem = stopReason || reader.failure(code);
       if (!problem) session.status = "idle";
@@ -846,51 +1081,59 @@ export class ChatSessionManager {
     prompt: string,
     attachmentBlocks: ContentBlock[],
     binaryPath: string,
-    { effort, economy, contextWindow, configuredApiKey }: {
-      effort: EffortSetting;
-      contextWindow?: ContextWindow;
-      economy: boolean;
-      configuredApiKey?: string;
-    }
+    { effort, contextWindow, configuredApiKey, remoteControl }: TurnOptions,
+    { lean, key }: { lean: boolean; key: string }
   ): void {
-    // Files cannot go on the command line, so those messages are sent through stdin.
+    const mode = session.permissionMode;
+    const asks = asksUser(mode);
+    const grants = (session.grants ??= { allow: [], directories: [] });
+    // Files cannot go on the command line, and neither can the answers to the CLI's
+    // questions, so those messages are sent through stdin. Remote Control needs it too.
     let stdinData: string | undefined;
     const args: string[] = ["-p"];
-    if (attachmentBlocks.length > 0) {
-      const content = prompt
-        ? [...attachmentBlocks, { type: "text", text: prompt }]
-        : attachmentBlocks;
-      stdinData = `${JSON.stringify({
-        type: "user",
-        message: { role: "user", content },
-        parent_tool_use_id: null,
-      })}\n`;
-      args.push("--input-format", "stream-json");
+    /** What the panel sent and the CLI did not repeat yet, to tell it from what the phone sends. */
+    const sent: { uuid: string; text: string }[] = [];
+    const messageLine = (text: string, blocks: ContentBlock[]) => {
+      const line = userMessageLine(messageContent(text, blocks));
+      if (!remoteControl) return line;
+      const uuid = crypto.randomUUID();
+      sent.push({ uuid, text: text.trim() });
+      return `${JSON.stringify({ ...JSON.parse(line), uuid })}\n`;
+    };
+    if (asks || remoteControl || attachmentBlocks.length > 0) {
+      stdinData = messageLine(prompt, attachmentBlocks);
+      args.push(...(asks ? approvalArgs(grants) : ["--input-format", "stream-json"]));
     } else {
       args.push(promptArg(prompt));
     }
-    args.push("--output-format", "stream-json", "--verbose");
+    // Partial messages are what makes the answer appear while it is written
+    args.push("--output-format", "stream-json", "--verbose", "--include-partial-messages");
+    if (remoteControl) args.push("--replay-user-messages");
 
     if (session.claudeSessionId) {
       args.push("--resume", session.claudeSessionId);
     }
-    const mode = session.permissionMode;
     args.push(...modelArgs({ model: session.model, effort }), ...modeArgs(mode));
     args.push(...contextArgs(contextWindow));
     const allowedTools = allowedToolsForMode(mode);
     args.push("--allowedTools", allowedTools, ...readOnlyArgs(allowedTools));
-    // A message starting with "/" may call a skill, which the lean setup turns off.
-    if (economy && !prompt.startsWith("/")) args.push(...leanArgs(availableToolsForMode(mode)));
+    if (lean) args.push(...leanArgs(availableToolsForMode(mode)));
 
     const extraEnv: Record<string, string | undefined> = {};
     if (configuredApiKey && configuredApiKey.trim()) {
       extraEnv.ANTHROPIC_API_KEY = configuredApiKey.trim();
     }
 
-    const meter = new UsageMeter(Boolean(session.claudeSessionId));
-    const usageBefore = session.usage;
-    const costBefore = session.totalCostUsd ?? 0;
-    const turnStartedAt = Date.now();
+    const newTurn = (text: string) => ({
+      prompt: text,
+      meter: new UsageMeter(Boolean(session.claudeSessionId)),
+      usageBefore: session.usage,
+      costBefore: session.totalCostUsd ?? 0,
+      startedAt: Date.now(),
+      answered: false,
+      hasResult: false,
+    });
+    let turn = newTurn(prompt);
     let child: ChildProcess;
     try {
       child = spawnClaudeProcess(args, {
@@ -898,6 +1141,7 @@ export class ChatSessionManager {
         env: extraEnv,
         binaryPath,
         stdinData,
+        keepStdinOpen: asks || remoteControl,
       });
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -913,15 +1157,124 @@ export class ChatSessionManager {
       return;
     }
 
-    this.activeProcs.set(session.id, child);
+    this.hold(session.id, child);
+    const desk = asks
+      ? new ApprovalDesk(child, session.workspacePath, grants, (tool, input) =>
+          buildToolDiffPreview(tool, input, session.workspacePath)
+        )
+      : undefined;
+    if (desk) this.desks.set(child, desk);
     // False once this turn was stopped, deleted or replaced by a newer message. Its
     // late events must not touch the session, which may already be running a new turn.
-    const isCurrent = () => this.activeProcs.get(session.id) === child;
+    const isActive = () => this.activeProcs.get(session.id) === child;
+    const isCurrent = () => isActive() || this.live.get(session.id)?.child === child;
+
+    /** A further turn of the same process, from the panel or the phone. */
+    const beginTurn = (text: string) => {
+      turn = newTurn(text);
+      session.status = "running";
+      session.lastError = undefined;
+      session.interrupted = undefined;
+      this.hold(session.id, child);
+      this.saveSessions();
+    };
+    const closeInput = () => (desk ? desk.close() : child.stdin?.end());
+
+    let live: LiveProcess | undefined;
+    let link: RemoteLink | undefined;
+    if (remoteControl) {
+      const process: LiveProcess = {
+        child,
+        key,
+        keep: true,
+        send: (text, blocks) => {
+          beginTurn(text);
+          child.stdin?.write(messageLine(text, blocks));
+        },
+      };
+      live = process;
+      this.live.set(session.id, process);
+      const unlink = (reason: string) => {
+        clearTimeout(timer);
+        if (!isCurrent() || !process.keep) return;
+        process.keep = false;
+        session.remoteUrl = undefined;
+        const text = `Remote Control is not available: ${reason}`;
+        // Said once, since the reason is often the same for each message
+        if (!session.items.some((item) => item.text === text)) {
+          this.appendItem(session, { role: "system", kind: "meta", text });
+        }
+        if (isActive()) return;
+        this.forget(session.id);
+        closeInput();
+        this.saveSessions();
+      };
+      const timer = setTimeout(() => unlink("Claude Code did not answer"), REMOTE_LINK_TIMEOUT_MS);
+      timer.unref();
+      link = new RemoteLink(child, session.title, () => {
+        clearTimeout(timer);
+        if (link?.error) unlink(link.error);
+        else session.remoteUrl = link?.url;
+      });
+      child.once("close", () => clearTimeout(timer));
+    }
+
+    /** Turns what was streamed but never sent as a whole message into items. */
+    const keepLiveText = () => {
+      session.liveTool = undefined;
+      if (session.liveThinking) {
+        const text = session.liveThinking;
+        session.liveThinking = undefined;
+        this.appendItem(session, { role: "assistant", kind: "thinking", text });
+      }
+      if (session.liveText) {
+        const text = session.liveText;
+        session.liveText = undefined;
+        if (!turn.answered) {
+          turn.answered = true;
+          this.appendItem(session, { role: "assistant", kind: "text", text });
+        }
+      }
+    };
+
+    /** Ends the turn, but not the process, so that the phone can go on. */
+    const settleTurn = () => {
+      keepLiveText();
+      session.status = session.lastError ? "error" : "idle";
+      if (!session.lastError) this.markSeen(session, "claude", turn.prompt);
+      this.release(session.id);
+      this.saveSessions();
+    };
+
+    /** Handles what only a Remote Control process sends. Returns whether the event is done. */
+    const onRemoteEvent = (evt: Record<string, unknown>): boolean => {
+      if (link?.onEvent(evt)) return true;
+      const text = typedText(evt);
+      if (text) {
+        const echo = sent.findIndex((m) => m.uuid === evt.uuid || m.text === text);
+        if (echo >= 0) {
+          sent.splice(echo, 1);
+          return true;
+        }
+        // During a turn the CLI also adds texts of its own, which are not replays
+        if (isActive() && evt.isReplay !== true) return false;
+        if (!isActive()) beginTurn(text);
+        this.appendItem(session, { role: "user", kind: "text", text });
+        return true;
+      }
+      if (isActive()) return false;
+      const starts =
+        evt.type === "control_request" ||
+        evt.type === "result" ||
+        ((evt.type === "assistant" || evt.type === "stream_event") && !evt.parent_tool_use_id);
+      if (starts) beginTurn("");
+      else if (evt.type === "rate_limit_event") turn.meter.observe(evt);
+      // The rest, such as a subagent in the background, belongs to no turn
+      return !starts && evt.type !== "control_cancel_request";
+    };
 
     let stderrBuf = "";
     const plainStdoutLines: string[] = [];
-    let emittedAssistantText = false;
-    let emittedResultEvent = false;
     const toolNameById = new Map<string, string>();
 
     const handleBlock = (block: Record<string, unknown>) => {
@@ -948,7 +1301,7 @@ export class ChatSessionManager {
         const txt = typeof block.text === "string" ? block.text : "";
         session.liveText = undefined;
         if (txt) {
-          emittedAssistantText = true;
+          turn.answered = true;
           this.appendItem(session, {
             role: "assistant",
             kind: "text",
@@ -959,6 +1312,7 @@ export class ChatSessionManager {
       }
 
       if (bType === "tool_use") {
+        session.liveTool = undefined;
         const toolName =
           typeof block.name === "string"
             ? block.name
@@ -1008,14 +1362,15 @@ export class ChatSessionManager {
     };
 
     const handleStreamEvent = (evt: Record<string, unknown>) => {
-      meter.observe(evt);
-      session.usage = addUsage(usageBefore, meter.tokens);
-      session.totalCostUsd = costBefore + meter.costUsd;
+      turn.meter.observe(evt);
+      session.usage = addUsage(turn.usageBefore, turn.meter.tokens);
+      session.totalCostUsd = turn.costBefore + turn.meter.costUsd;
 
-      if (typeof evt.session_id === "string" && evt.session_id.trim()) {
-        session.claudeSessionId = evt.session_id.trim();
-      } else if (typeof evt.sessionId === "string" && evt.sessionId.trim()) {
-        session.claudeSessionId = evt.sessionId.trim();
+      const id = [evt.session_id, evt.sessionId].find((v) => typeof v === "string" && v.trim());
+      if (typeof id === "string" && id.trim() !== session.claudeSessionId) {
+        session.claudeSessionId = id.trim();
+        // A crash must not lose it, or the chat would start over
+        this.saveSessions();
       }
 
       const type = typeof evt.type === "string" ? evt.type : "";
@@ -1029,6 +1384,13 @@ export class ChatSessionManager {
           evt.event && typeof evt.event === "object"
             ? (evt.event as Record<string, unknown>)
             : evt;
+        // What a subagent writes is not part of the answer
+        if (typeof evt.parent_tool_use_id === "string") return;
+        const started = inner.type === "content_block_start" ? inner.content_block : null;
+        if (started && typeof started === "object") {
+          const { type: kind, name } = started as Record<string, unknown>;
+          session.liveTool = kind === "tool_use" && typeof name === "string" ? name : undefined;
+        }
         const delta =
           inner.delta && typeof inner.delta === "object"
             ? (inner.delta as Record<string, unknown>)
@@ -1117,7 +1479,8 @@ export class ChatSessionManager {
       }
 
       if (type === "result") {
-        emittedResultEvent = true;
+        turn.hasResult = true;
+        if (!live?.keep) closeInput();
         const isErr = Boolean(evt.is_error || evt.subtype === "error");
         const resultText = typeof evt.result === "string" ? evt.result : "";
 
@@ -1132,9 +1495,9 @@ export class ChatSessionManager {
             text: errMsg,
             isError: true,
           });
-        } else if (resultText && !emittedAssistantText) {
+        } else if (resultText && !turn.answered) {
           if (session.liveText) session.liveText = undefined;
-          emittedAssistantText = true;
+          turn.answered = true;
           this.appendItem(session, {
             role: "assistant",
             kind: "text",
@@ -1142,21 +1505,22 @@ export class ChatSessionManager {
           });
         }
 
-        const costUsd = meter.costUsd || undefined;
+        const costUsd = turn.meter.costUsd || undefined;
         const durationMs =
           typeof evt.duration_ms === "number"
             ? evt.duration_ms
             : typeof evt.durationMs === "number"
               ? evt.durationMs
-              : Date.now() - turnStartedAt;
+              : Date.now() - turn.startedAt;
 
         this.appendItem(session, {
           role: "system",
           kind: "meta",
           costUsd,
           durationMs,
-          usage: meter.tokens,
+          usage: turn.meter.tokens,
         });
+        if (live?.keep) settleTurn();
       }
     };
 
@@ -1172,7 +1536,8 @@ export class ChatSessionManager {
         if (trimmed.startsWith("{")) {
           try {
             const parsed = JSON.parse(trimmed) as Record<string, unknown>;
-            handleStreamEvent(parsed);
+            if (live && onRemoteEvent(parsed)) return;
+            if (!desk?.onEvent(parsed)) handleStreamEvent(parsed);
             return;
           } catch {
             // fall through to plain stdout collector
@@ -1190,7 +1555,9 @@ export class ChatSessionManager {
 
     child.once("error", (err) => {
       if (!isCurrent()) return;
-      this.activeProcs.delete(session.id);
+      const wasActive = isActive();
+      this.forget(session.id);
+      if (!wasActive) return;
       session.liveText = undefined;
       session.liveThinking = undefined;
       if (session.status !== "stopped") {
@@ -1208,37 +1575,18 @@ export class ChatSessionManager {
 
     child.once("close", (code) => {
       if (!isCurrent()) return;
-      this.activeProcs.delete(session.id);
-
-      // Flush unfinalized live partial streams if any
-      if (session.liveThinking) {
-        const pendingThought = session.liveThinking;
-        session.liveThinking = undefined;
-        this.appendItem(session, {
-          role: "assistant",
-          kind: "thinking",
-          text: pendingThought,
-        });
-      }
-      if (session.liveText) {
-        const pendingText = session.liveText;
-        session.liveText = undefined;
-        if (!emittedAssistantText) {
-          emittedAssistantText = true;
-          this.appendItem(session, {
-            role: "assistant",
-            kind: "text",
-            text: pendingText,
-          });
-        }
-      }
+      const wasActive = isActive();
+      this.forget(session.id);
+      // Between turns there is nothing to lose: the next message starts a new process
+      if (!wasActive) return;
+      keepLiveText();
 
       if (session.status === "stopped") {
         this.saveSessions();
         return;
       }
 
-      if (!emittedAssistantText && plainStdoutLines.length > 0) {
+      if (!turn.answered && plainStdoutLines.length > 0) {
         const plain = plainStdoutLines.join("\n").trim();
         if (plain) {
           this.appendItem(session, {
@@ -1266,9 +1614,9 @@ export class ChatSessionManager {
         session.status = "error";
       } else {
         session.status = "idle";
-        this.markSeen(session, "claude", prompt);
-        if (!emittedResultEvent) {
-          const durationMs = Date.now() - turnStartedAt;
+        this.markSeen(session, "claude", turn.prompt);
+        if (!turn.hasResult) {
+          const durationMs = Date.now() - turn.startedAt;
           this.appendItem(session, {
             role: "system",
             kind: "meta",
@@ -1276,6 +1624,12 @@ export class ChatSessionManager {
             text: `Completed in ${(durationMs / 1000).toFixed(1)}s`,
           });
         }
+      }
+
+      // Cut off before the CLI saved anything: with this id every new message would fail
+      const lostId = /No conversation found/i.test(`${session.lastError ?? ""}\n${stderrBuf}`);
+      if (code !== 0 && lostId && !session.items.some((i) => i.role === "assistant")) {
+        session.claudeSessionId = null;
       }
 
       this.saveSessions();
@@ -1354,6 +1708,8 @@ export class ChatSessionManager {
     if (!session.claudeSessionId) {
       throw new Error("Send a first message to Claude before starting Remote Control.");
     }
+    // Two processes must not write to the same conversation
+    this.endIdle(sessionId);
     const { claudeSessionId, model, workspacePath } = session;
     return { claudeSessionId, model, workspacePath };
   }
@@ -1410,6 +1766,8 @@ export class ChatSessionManager {
     items: ChatItem[];
     liveText?: string;
     liveThinking?: string;
+    liveTool?: string;
+    approvals: ApprovalRequest[];
     nextSeq: number;
     planLimits: PlanLimits | null;
   } {
@@ -1429,9 +1787,23 @@ export class ChatSessionManager {
       items,
       liveText: session.liveText,
       liveThinking: session.liveThinking,
+      liveTool: session.liveTool,
+      approvals: this.deskOf(sessionId)?.list() ?? [],
       nextSeq,
       planLimits: latestPlanLimits(),
     };
+  }
+
+  private deskOf(sessionId: string): ApprovalDesk | undefined {
+    const child = this.activeProcs.get(sessionId);
+    return child && this.desks.get(child);
+  }
+
+  /** False when the request is no longer open. */
+  public replyApproval(sessionId: string, requestId: string, decision: ApprovalDecision): boolean {
+    const answered = this.deskOf(sessionId)?.reply(requestId, decision) ?? false;
+    if (answered) this.saveSessions();
+    return answered;
   }
 
   public stopSession(sessionId: string): {
@@ -1446,9 +1818,14 @@ export class ChatSessionManager {
     const proc = this.activeProcs.get(sessionId);
     if (proc) {
       session.status = "stopped";
+      // The user has already read it, so it must not disappear
+      if (session.liveText?.trim()) {
+        session.items.push(this.liveTextItem(session, session.liveText));
+      }
       session.liveText = undefined;
       session.liveThinking = undefined;
-      this.activeProcs.delete(sessionId);
+      session.liveTool = undefined;
+      this.forget(sessionId);
       killProcessTree(proc);
       this.appendItem(session, {
         role: "system",
@@ -1469,9 +1846,9 @@ export class ChatSessionManager {
     ok: boolean;
     sessions: ChatSessionSummary[];
   } {
-    const proc = this.activeProcs.get(sessionId);
+    const proc = this.activeProcs.get(sessionId) ?? this.live.get(sessionId)?.child;
     if (proc) {
-      this.activeProcs.delete(sessionId);
+      this.forget(sessionId);
       killProcessTree(proc);
     }
     const existed = this.sessions.delete(sessionId);

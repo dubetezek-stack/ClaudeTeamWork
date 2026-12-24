@@ -3,8 +3,9 @@
  * turns the team's board into messages like those of the Code tab, and the
  * panel with the details of one agent.
  */
+import { readAnswerJson, splitAgentLog, type AgentLogBlock } from "../shared/agent-log";
 import { classifyMemberStatus } from "./graph";
-import { createFileLinkButton, renderMarkdown, type MarkdownRenderCallbacks } from "./markdown";
+import { createFileLinkButton, renderDiffBlock, renderMarkdown, type MarkdownRenderCallbacks } from "./markdown";
 import { agentModelName, memberEffortName } from "./model-name";
 import type {
   ChatItemAttachment,
@@ -34,20 +35,25 @@ export class TeamConversation {
 
   /** Posts never change, so each is drawn once: open sections and selected text survive updates. */
   private readonly postsEl = make("div", "cc-team-posts");
+  /** What the lead is writing to the user, until its message is on the board. */
+  private readonly replyEl = make("div", "cc-msg-assistant is-live");
   private readonly liveEl = make("div", "cc-team-live");
   private lastSeq = 0;
   private lastKind = "";
   private liveSignature = "";
+  private replyText = "";
   /** Task list of the latest plan; the briefs that follow it go inside. */
   private tasksEl: HTMLElement | null = null;
   private queued: { el: HTMLElement; names: string[] } | null = null;
 
   constructor(private readonly options: TeamConversationOptions) {
-    this.element.append(this.postsEl, this.liveEl);
+    this.replyEl.hidden = true;
+    this.element.append(this.postsEl, this.replyEl, this.liveEl);
   }
 
   public clear(): void {
     this.postsEl.textContent = "";
+    this.renderReply("");
     this.liveEl.textContent = "";
     this.lastSeq = 0;
     this.liveSignature = "";
@@ -79,9 +85,23 @@ export class TeamConversation {
       this.lastSeq = post.seq;
       this.addPost(post);
     }
+    this.renderReply((active && members.find((m) => m.role === "lead")?.replyText) || "");
     this.renderLive(members, active, this.lastKind === "error" ? undefined : problem);
 
     if (follow) box.scrollTop = box.scrollHeight;
+  }
+
+  private renderReply(text: string): void {
+    if (text === this.replyText) return;
+    this.replyText = text;
+    this.replyEl.hidden = !text;
+    this.replyEl.textContent = "";
+    if (!text) return;
+    const head = make("div", "cc-msg-assistant-head");
+    const role = button("cc-team-role", "@lead", () => this.options.onOpenAgent("lead"));
+    role.title = "Show this agent";
+    head.append(role);
+    this.replyEl.append(head, renderMarkdown(text, this.options.markdown()));
   }
 
   private addPost(post: TeamBoardPost): void {
@@ -137,20 +157,19 @@ export class TeamConversation {
     const bubble = make("div", "cc-msg-user");
     const text = userPromptText(post);
     const showTo = to !== "team" && post.seq > 1;
-    if (showTo || text) {
-      const meta = make("div", "cc-msg-user-meta");
-      if (showTo) meta.appendChild(make("span", "", to === "all" ? "To all workers" : `To @${to}`));
-      if (text) {
-        const copy = button("cc-btn-xs cc-msg-user-copy", "Copy", () => this.options.onCopy(text));
-        copy.title = "Copy this prompt";
-        copy.setAttribute("aria-label", "Copy this prompt");
-        meta.appendChild(copy);
-      }
-      bubble.appendChild(meta);
+    if (showTo) {
+      bubble.appendChild(
+        make("div", "cc-msg-user-meta", to === "all" ? "To all workers" : `To @${to}`)
+      );
     }
     if (post.attachments) bubble.appendChild(this.options.buildAttachments(post.attachments));
     // Files may be sent without any text
-    if (text) bubble.appendChild(make("div", "cc-msg-user-text", text));
+    if (text) {
+      const copy = button("cc-btn-xs cc-msg-copy", "Copy", () => this.options.onCopy(text));
+      copy.title = "Copy this prompt";
+      copy.setAttribute("aria-label", "Copy this prompt");
+      bubble.append(make("div", "cc-msg-user-text", text), copy);
+    }
     this.add(bubble);
   }
 
@@ -159,8 +178,12 @@ export class TeamConversation {
     const head = make("div", "cc-msg-assistant-head");
     const role = button("cc-team-role", label, () => this.options.onOpenAgent(bare(post.from)));
     role.title = "Show this agent";
-    head.append(role, button("cc-btn-xs", "Copy", () => this.options.onCopy(text)));
-    card.append(head, renderMarkdown(text, this.options.markdown()));
+    head.append(role);
+    card.append(
+      head,
+      renderMarkdown(text, this.options.markdown()),
+      button("cc-btn-xs cc-msg-copy", "Copy", () => this.options.onCopy(text))
+    );
     this.add(card);
     return card;
   }
@@ -249,6 +272,7 @@ export interface AgentPanelOptions {
   onMessage: (name: string) => void;
   onStop: (name: string) => void;
   onOpenFile: (path: string) => void;
+  markdown: () => MarkdownRenderCallbacks;
   onClose: () => void;
   getModels: () => ClaudeModelInfo[];
 }
@@ -296,10 +320,22 @@ export class AgentPanel {
     if (!member) return;
 
     const model = agentModelName(member, this.options.getModels());
-    const signature = JSON.stringify([member, model]);
-    if (!changed && signature === this.signature) return;
-    this.signature = signature;
+    const { outputText, liveText, replyText: _, ...about } = member;
+    const signature = JSON.stringify([about, model]);
+    // The text grows several times a second, and the rest must not be drawn again with it
+    if (changed || signature !== this.signature) {
+      this.signature = signature;
+      this.renderAbout(member, model);
+    }
 
+    const out = this.outputEl;
+    const follow = changed || out.scrollHeight - out.scrollTop - out.clientHeight < 40;
+    const log = (outputText || (liveText ? "" : member.summary) || "").trim();
+    this.renderOutput(log || (liveText ? "" : "Nothing yet."), liveText?.trim() ?? "");
+    if (follow) out.scrollTop = out.scrollHeight;
+  }
+
+  private renderAbout(member: TeamMember, model: string): void {
     const state = classifyMemberStatus(member.status);
     this.nameEl.textContent = `@${bare(member.name)}`;
     this.nameEl.title = this.nameEl.textContent;
@@ -325,24 +361,21 @@ export class AgentPanel {
       value.title = usageTooltip(member.usage);
       this.addInfo("Spent", value);
     }
-
-    const out = this.outputEl;
-    const follow = changed || out.scrollHeight - out.scrollTop - out.clientHeight < 40;
-    const text = (member.outputText || member.summary || "").trim() || "Nothing yet.";
-    this.renderOutput(text);
-    if (follow) out.scrollTop = out.scrollHeight;
   }
 
   /** The log mostly grows at its end, so what is above keeps its place and its selected text. */
-  private renderOutput(text: string): void {
-    const blocks = splitLog(text);
+  private renderOutput(log: string, live: string): void {
+    const parts: PanelBlock[] = splitAgentLog(log);
+    if (live) parts.push({ kind: "live", text: live });
+    const blocks = parts.map((part) => JSON.stringify(part));
     let same = 0;
     while (same < blocks.length && blocks[same] === this.outputBlocks[same]) same++;
     const out = this.outputEl;
     if (same === blocks.length && same === this.outputBlocks.length) return;
     const { scrollTop } = out;
     while (out.childNodes.length > same) out.lastChild!.remove();
-    out.append(...blocks.slice(same).map(renderLogBlock));
+    const markdown = this.options.markdown();
+    out.append(...parts.slice(same).map((part) => renderPanelBlock(part, markdown)));
     this.outputBlocks = blocks;
     out.scrollTop = scrollTop;
   }
@@ -354,47 +387,26 @@ export class AgentPanel {
   }
 }
 
-const LOG_TOOL = /^▶ \[(.*)\]$/;
-const LOG_COMMAND = /^ {2}\$ (.*)$/;
+type PanelBlock = AgentLogBlock | { kind: "live"; text: string };
 
-/**
- * Splits the log of an agent into its tool calls and the text between them. A
- * call is "▶ [Bash: Run the tests]", with "  $ npm test" below it when the
- * label does not show the command.
- */
-function splitLog(text: string): string[] {
-  const blocks: string[] = [];
-  let plain: string[] = [];
-  const endPlain = () => {
-    const body = plain.join("\n").replace(/^(?:[ \t]*\n)+|\s+$/g, "");
-    if (body) blocks.push(body);
-    plain = [];
-  };
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!LOG_TOOL.test(lines[i])) {
-      plain.push(lines[i]);
-      continue;
-    }
-    endPlain();
-    const hasCommand = LOG_COMMAND.test(lines[i + 1] ?? "");
-    blocks.push(hasCommand ? `${lines[i]}\n${lines[++i]}` : lines[i]);
+function renderPanelBlock(block: PanelBlock, markdown: MarkdownRenderCallbacks): HTMLElement {
+  if (block.kind === "tool") {
+    const row = make("div", "cc-log-tool");
+    const line = make("div", "cc-log-line");
+    line.append(make("span", "cc-tool-dot"), toolLabel(block.label));
+    row.appendChild(line);
+    if (block.command) row.appendChild(make("div", "cc-log-command", block.command));
+    if (block.change) row.appendChild(renderDiffBlock(block.change));
+    return row;
   }
-  endPlain();
-  return blocks;
-}
-
-function renderLogBlock(block: string): HTMLElement {
-  const [head, next = ""] = block.split("\n", 2);
-  const tool = LOG_TOOL.exec(head);
-  if (!tool) return make("div", "cc-log-text", block);
-  const row = make("div", "cc-log-tool");
-  const line = make("div", "cc-log-line");
-  line.append(make("span", "cc-tool-dot"), toolLabel(tool[1]));
-  row.appendChild(line);
-  const command = LOG_COMMAND.exec(next);
-  if (command) row.appendChild(make("div", "cc-log-command", command[1]));
-  return row;
+  if (block.kind === "error") return make("div", "cc-log-error", block.text);
+  const card = make("div", `cc-msg-assistant${block.kind === "live" ? " is-live" : ""}`);
+  const text = readAnswerJson(block.text) ?? block.text;
+  // The lead's plan for the team, which is JSON
+  card.appendChild(
+    /^\s*\{/.test(text) ? make("pre", "cc-log-data", text) : renderMarkdown(text, markdown)
+  );
+  return card;
 }
 
 /** "Bash: Run the tests", with the name of the tool muted and what it does in bold. */

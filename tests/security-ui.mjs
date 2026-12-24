@@ -109,6 +109,17 @@ async function loadExtension(name, { folders, windows = false }) {
   return {
     seen,
     replies,
+    /** A second view of the panel, which hears what the first one changed. */
+    addView: (postMessage) =>
+      seen.provider.resolveWebviewView({
+        webview: {
+          cspSource: "stub:",
+          asWebviewUri: () => "stub:",
+          postMessage,
+          onDidReceiveMessage: () => ({ dispose() {} }),
+        },
+        onDidDispose() {},
+      }),
     remoteControl: (sessionId) => receive({ type: "remoteControl", sessionId }),
     call: async (tool, args = {}) => {
       await receive({ type: "callTool", id: 1, name: tool, args });
@@ -149,6 +160,20 @@ async function testTools(ext) {
   await ext.signIn();
   assert.deepEqual(ext.seen.tools.at(-1), ["app_sign_in", { provider: "claude", action: "login" }]);
   assert.equal(ext.seen.terminals.length, 1);
+}
+
+/** The other views read their lists again after a resume. */
+async function testResume(ext) {
+  for (const [tool, args] of [
+    ["app_chat_resume", { sessionId: "a" }],
+    ["app_team_resume", { runId: "r" }],
+  ]) {
+    const other = [];
+    ext.addView((message) => other.push(message));
+    assert.equal((await ext.call(tool, args)).type, "toolResult", tool);
+    assert.deepEqual(ext.seen.tools.at(-1), [tool, args]);
+    assert.deepEqual(other, [{ type: "changed" }], tool);
+  }
 }
 
 async function testRemoteControl(ext) {
@@ -295,6 +320,7 @@ try {
   fs.mkdirSync(project);
   const ext = await loadExtension("local", { folders: [project] });
   await testTools(ext);
+  await testResume(ext);
   await testRemoteControl(ext);
   await testOpenFile(ext, project);
   await testNetworkPaths();

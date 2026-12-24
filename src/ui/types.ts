@@ -52,7 +52,12 @@ export interface AppConfig {
   permissionMode: PermissionMode;
   effort: string;
   contextWindow: string;
+  /** Efficiency mode of the chats. */
   economy: boolean;
+  /** Efficiency mode of the teams. */
+  teamEconomy: boolean;
+  /** Shows chats and teams in Claude Code's Remote Control. */
+  remoteControl: boolean;
   splitSimple: boolean;
   parallelWorkers: number;
   useNativeAgentTeams: boolean;
@@ -85,6 +90,11 @@ export interface ChatSessionSummary {
   lastError?: string;
   /** Claude Code's own id for the conversation, shared with the CLI history. */
   claudeSessionId?: string;
+  /** It ended before its work did, and can go on from there. */
+  canResume?: boolean;
+  interrupted?: boolean;
+  /** Its page in Remote Control; https only. */
+  remoteUrl?: string;
 }
 
 export interface ChatItemAttachment {
@@ -133,6 +143,47 @@ export interface ChatPollResponse {
   nextSeq: number;
 }
 
+export type ApprovalDecision = "allow" | "always" | "deny";
+
+/** Something an agent waits for the user to allow. */
+export interface ApprovalRequest {
+  id: string;
+  toolName: string;
+  title: string;
+  details: string;
+  isCommand: boolean;
+  filePath?: string;
+  diff?: string;
+  reason?: string;
+  /** What "allow in this chat" covers; empty when that is not offered. */
+  remembers: string[];
+  /** Set in a team. */
+  agent?: string;
+}
+
+export function normalizeApprovals(raw: unknown): ApprovalRequest[] {
+  if (!Array.isArray(raw)) return [];
+  const optional = (value: unknown) => (typeof value === "string" && value ? value : undefined);
+  return raw.map(asRecord).flatMap((r) => {
+    const id = asString(r.id);
+    if (!id) return [];
+    return {
+      id,
+      toolName: asString(r.toolName, "Tool"),
+      title: asString(r.title),
+      details: asString(r.details),
+      isCommand: r.isCommand === true,
+      filePath: optional(r.filePath),
+      diff: optional(r.diff),
+      reason: optional(r.reason),
+      remembers: Array.isArray(r.remembers)
+        ? r.remembers.filter((v): v is string => typeof v === "string")
+        : [],
+      agent: optional(r.agent),
+    };
+  });
+}
+
 export interface TeamRunSummary {
   id: string;
   goal: string;
@@ -152,6 +203,9 @@ export interface TeamRunSummary {
   pastCostUsd?: number;
   /** The lead right after planning; present only when its model was lowered for a simple task. */
   leadPlan?: LeadPlan;
+  canResume?: boolean;
+  interrupted?: boolean;
+  remoteUrl?: string;
   /** Sent with the app state, not with the team poll. */
   members?: TeamMemberBrief[];
 }
@@ -174,9 +228,14 @@ export interface TeamMember {
   summary?: string;
   recentTools: string[];
   outputText?: string;
+  /** What it is writing now, after `outputText`. */
+  liveText?: string;
+  /** What the lead is telling the user while it works. */
+  replyText?: string;
   effort?: string;
   usage?: TokenUsage;
   costUsd?: number;
+  remoteUrl?: string;
 }
 
 export interface TeamBoardPost {
@@ -239,6 +298,8 @@ export interface SaveConfigPayload {
   effort?: string;
   contextWindow?: string;
   economy?: boolean;
+  teamEconomy?: boolean;
+  remoteControl?: boolean;
   splitSimple?: boolean;
   parallelWorkers?: number;
   useNativeAgentTeams?: boolean;
@@ -273,6 +334,11 @@ function asBool(val: unknown, fallback = false): boolean {
 
 function asNumber(val: unknown, fallback = 0): number {
   return typeof val === "number" && Number.isFinite(val) ? val : fallback;
+}
+
+/** A link from the server is only offered when it is a secure web page. */
+function asHttpsUrl(val: unknown): string | undefined {
+  return typeof val === "string" && /^https:\/\/\S+$/i.test(val) ? val : undefined;
 }
 
 function normalizeUsage(raw: unknown): TokenUsage | undefined {
@@ -337,6 +403,9 @@ export function normalizeSessionSummary(raw: unknown): ChatSessionSummary {
     lastError: typeof r.lastError === "string" ? r.lastError : undefined,
     claudeSessionId:
       typeof r.claudeSessionId === "string" ? r.claudeSessionId : undefined,
+    canResume: r.canResume === true,
+    interrupted: r.interrupted === true,
+    remoteUrl: asHttpsUrl(r.remoteUrl),
   };
 }
 
@@ -374,6 +443,9 @@ export function normalizeTeamRunSummary(raw: unknown): TeamRunSummary {
     pastUsage: normalizeUsage(r.pastUsage),
     pastCostUsd: typeof r.pastCostUsd === "number" ? r.pastCostUsd : undefined,
     leadPlan: normalizeLeadPlan(r.leadPlan),
+    canResume: r.canResume === true,
+    interrupted: r.interrupted === true,
+    remoteUrl: asHttpsUrl(r.remoteUrl),
     createdAt:
       typeof r.createdAt === "string" || typeof r.createdAt === "number"
         ? r.createdAt
@@ -433,6 +505,8 @@ export function normalizeConfig(raw: unknown): AppConfig {
     effort: asString(r.effort, "default"),
     contextWindow: asString(r.contextWindow, "auto"),
     economy: asBool(r.economy, false),
+    teamEconomy: asBool(r.teamEconomy, true),
+    remoteControl: asBool(r.remoteControl, false),
     splitSimple: asBool(r.splitSimple, true),
     parallelWorkers: asNumber(r.parallelWorkers, 0),
     useNativeAgentTeams: asBool(r.useNativeAgentTeams, false),
@@ -597,9 +671,12 @@ export function normalizeTeamMember(raw: unknown): TeamMember {
       ? r.recentTools.filter((t): t is string => typeof t === "string")
       : [],
     outputText: typeof r.outputText === "string" ? r.outputText : undefined,
+    liveText: typeof r.liveText === "string" ? r.liveText : undefined,
+    replyText: typeof r.replyText === "string" ? r.replyText : undefined,
     effort: typeof r.effort === "string" ? r.effort : undefined,
     usage: normalizeUsage(r.usage),
     costUsd: typeof r.costUsd === "number" ? r.costUsd : undefined,
+    remoteUrl: asHttpsUrl(r.remoteUrl),
   };
 }
 

@@ -32,6 +32,7 @@ Both share the same engine and interface. The extension keeps sessions and runs 
    - **Parallel `@worker-*` Agents** execute concurrently via your local `claude` CLI while the conversation shows what each one is doing.
    - **Split simple tasks** (in **Team options**, on by default): `@lead` uses one worker unless parts of the work are independent, and keeps the same feature with one worker. A simple, independent part that is large enough gets its own worker on a cheaper model, also with Efficiency mode off; a failed check sends its fix back to the model of **Workers**. Turned off, the team splits only to run independent parts at the same time.
    - **No shared files at once**: workers that may touch the same files (same file, folder or pattern, or no files listed) run one after the other. Workers are told not to discard changes with git, `@verifier` is told about edits outside a worker's files and can send more than one worker to fix, and you are warned when another team or a Code chat is working in the same folder.
+   - **Live agent panel**: click an agent to see its text while it is written, formatted as in the Code tab, with each tool call and the red/green change of each edit. The team conversation keeps one line per agent, plus the text of `@lead` when it does the task itself or answers you.
    - **`@verifier` Auditor** inspects modified files, diffs, and tests against the briefs — automatically triggering a targeted worker fix loop if issues are found before marking `[verified]`. It also checks the code that uses what changed, looks for regressions, runs the project's checks, and ends with a summary of what each worker changed.
    - **Simple requests**: for a very simple request, `@lead` can do the work itself instead of creating workers, and it answers plain questions directly. If your prompt asks to split the work or for a team, it always splits. `@verifier` normally still checks the result; the lead skips it only when it did a trivial task itself and checked it. When workers do the work, `@verifier` always runs. In Efficiency mode, the lead can also do a very simple request on a cheaper model. If your prompt asks not to lower the model, it keeps its own. If `@verifier` finds a problem, the fix runs on the lead's selected model.
    - **One conversation**: the tab works like the **Code** tab, with the same input at the bottom. Your goal, the plan, each agent's result and the final check appear as messages.
@@ -135,13 +136,26 @@ Click **Past conversations** in the **Code** tab, or type `/resume`, to find and
 - Search by title or first message, then click a chat to open it. Your next message continues that same conversation.
 - Removing a chat from the panel does not delete Claude Code's own history. The chat stays available in the terminal.
 
-## Remote Control (follow a chat from your phone)
+## Sleep, lock and Resume
 
-In the **Code** tab, type `/remote-control` (or `/rc`) to open the current chat in a terminal with Claude Code's Remote Control. The terminal shows a link: open it in the Claude app or at claude.ai/code to follow the chat and answer it. When you close the terminal, the messages exchanged on the phone come back to the panel.
+While an agent works, in a chat or a team, the computer is kept awake. The screen can still turn off and lock.
 
-- You must be signed in with a Claude account. It does not work with an API key.
-- The computer must stay on, and the terminal open.
-- It works for chats that Claude has already answered, not for Teamwork runs.
+Closing the lid, choosing sleep yourself, shutting down or, on Windows, running `wsl --shutdown` still interrupts the work. A **Resume** button then appears above the input (or type `/continue`), and it continues the same conversation or the step where the team was, not a new one. Claude still reads the earlier conversation when it resumes, so this is not free.
+
+---
+
+## Remote Control (follow chats and teams from your phone)
+
+Turn on **Show chats and teams in Remote Control** in **Settings** to follow and answer them in the Claude app or at claude.ai/code. It applies from the next turn. **Open remote** appears in the chat, the team and the agent views once there is a link. In **Teamwork**, `/remote-control` (or `/rc`) turns the setting on.
+
+- It needs a Claude account sign-in, not an API key.
+- Anyone signed in to your account can control those chats and teams.
+- The computer must stay on and connected.
+
+Without the setting, in the **Code** tab, type `/remote-control` (or `/rc`) to open the current chat in a terminal with Claude Code's Remote Control. The terminal shows a link: open it in the Claude app or at claude.ai/code to follow the chat and answer it. When you close the terminal, the messages exchanged on the phone come back to the panel.
+
+- The terminal must stay open.
+- The terminal way works for chats that Claude has already answered.
 - While the terminal is open, the panel does not send messages in that chat.
 
 ## The Input Box
@@ -169,9 +183,11 @@ The same in the **Code** and **Teamwork** tabs. In Teamwork, attached files are 
 | Mode | What Claude can do |
 |---|---|
 | Plan | Reads the project and proposes, without changing files |
-| Edit | Changes files, but runs no commands |
-| Auto | Changes files, and Claude decides which commands are safe to run. The others are blocked |
-| Full | Changes files and also runs terminal commands without asking |
+| Edit | Changes files, and asks you before running a command or using another tool |
+| Auto | Changes files, and Claude decides which commands are safe to run. The others are blocked, or you are asked |
+| Full | Does everything without asking, also outside the project |
+
+The question appears above the input box, with the command in full. **Allow once** covers that request only. **Allow in this chat** (or **team**) also covers the next requests of the kind shown on the button, and is forgotten with the chat. After **Deny**, Claude goes on without it. While a question is open, the agent waits and spends no tokens.
 
 In **Teamwork**, `@verifier` can run commands for its checks in every mode.
 
@@ -195,7 +211,8 @@ Click the model name to open the menu. Claude and Gemini models are in one list,
   - If no Claude model is selected, Opus is the limit.
   - Claude starts without connectors (MCP) and skills, except when your message starts with `/`.
   - The effort you choose is the lead's, and it is also the limit. **Default** means Medium. Agents on the lead's model use the same effort or lower. Agents on cheaper models can use up to High, or the lead's effort if that is higher. The lead picks by what the task needs first, then by cost. Example: with the lead on Opus 5.6 Medium, a worker can be Opus 5.6 Medium or Low, or Sonnet High, Medium or Low. In a chat, the effort you choose is used as it is.
-  - Picking another Claude model keeps the mode on. Picking a Gemini model turns it off.
+  - It is on by default in **Teamwork** and off in the **Code** tab. Each tab keeps its own choice.
+  - Picking another Claude model keeps the mode on. Picking a Gemini model turns it off in that tab.
 - **Team options**, in the **Teamwork** tab, set a model for each role and how many workers run at the same time; the others wait in line. The size of the team is decided by the lead, or by you when you write a number in the goal.
 - **Tokens** appear under each answer, for the whole chat, and for each Teamwork agent. The count of an agent covers the current request only; earlier requests stay in the team total. The dollar value is the API price; with a Claude plan it counts toward your limit instead.
 - **View Usage**, in the model menu, opens when the mouse is over it, and a click keeps it open. It shows how much is left of your Claude plan (5-hour and weekly limits) and of your Gemini quota, and when each resets. The Claude numbers are read when the panel opens, without sending a message or spending tokens, and are also updated with each answer; with an older CLI they appear after the first message. They are kept after a restart, and the panel shows when they were read.
@@ -219,7 +236,7 @@ Good to know:
 - In a team, only workers can be Gemini. The lead and the verifier are always Claude.
 - With mixed workers, the lead picks Gemini for self-contained tasks. You can also ask for a split in the goal, such as "use Gemini for the texts".
 - The lead knows how much is left of your Claude plan and of your Gemini quota. An AI with little left gets only simple tasks, or none. With mixed workers, Gemini gets no tasks when 5% or less is left.
-- The permission mode applies to Gemini too, together with the permission rules you saved in Antigravity. If `agy` cannot work in that mode, the chat or worker stops with an error.
+- The permission mode applies to Gemini too, together with the permission rules you saved in Antigravity. Gemini cannot ask you for permission in the panel. If `agy` cannot work in that mode, the chat or worker stops with an error.
 - If Gemini is not available when a team starts, the team works with Claude only and says why.
 
 ---
