@@ -32,6 +32,8 @@ const PANEL_TOOLS = new Set([
   "app_chat_poll",
   "app_approval",
   "app_history_list",
+  "app_cloud_list",
+  "app_cloud_open",
   "app_list_files",
   "app_team_poll",
   "app_team_context",
@@ -317,10 +319,17 @@ async function remoteControl(sessionId: string): Promise<void> {
     });
     remoteTerminals.set(sessionId, terminal);
     terminal.show();
+    if ((reply as { structuredContent: { firstUse?: boolean } }).structuredContent.firstUse) explainFirstUse();
   } catch (err) {
     remoteTerminals.delete(sessionId);
     void vscode.window.showErrorMessage(`Could not start Remote Control: ${errorText(err)}`);
   }
+}
+
+function explainFirstUse(): void {
+  void vscode.window.showInformationMessage(
+    "Claude Code has never been set up in a terminal here, so it first asks for a theme and a few other things. Answer them in the terminal; it asks only once, and then goes on with what you opened."
+  );
 }
 
 /** Brings the messages from the phone into the chat, then tells the views to reload it. */

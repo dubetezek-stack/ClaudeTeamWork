@@ -136,6 +136,8 @@ Click **Past conversations** in the **Code** tab, or type `/resume`, to find and
 - Search by title or first message, then click a chat to open it. Your next message continues that same conversation.
 - Removing a chat from the panel does not delete Claude Code's own history. The chat stays available in the terminal.
 
+The list of sessions has two tabs. **Local** has the ones of this computer. **Cloud** has the ones on claude.ai, also those that other computers share through Remote Control. It shows the sessions of this project's GitHub repository first; those of other projects are in a group of their own and open in the browser. Click a session to copy its conversation here and continue it. What you write next stays on this computer, and the code of the cloud session stays in its own branch. A session that this computer already has opens without a copy. The history of a Remote Control session is only on the computer where it started, so on another one it opens in the browser. Claude Code itself reads the list with your sign-in, which this panel never sees. It is an internal feature of Claude Code, so a new version may change it.
+
 ## Sleep, lock and Resume
 
 While an agent works, in a chat or a team, the computer is kept awake. The screen can still turn off and lock.

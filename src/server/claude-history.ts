@@ -719,3 +719,90 @@ export async function loadNativeSession(
     items,
   };
 }
+
+// ---------------------------------------------------------------------------
+// Conversations that are also in the cloud
+// ---------------------------------------------------------------------------
+
+/** Where Claude Code keeps the conversations it starts in this workspace, and the path it uses. */
+export async function projectFolderFor(workspacePath: string): Promise<{ dir: string; cwd: string }> {
+  const absolute = path.resolve(workspacePath);
+  const cwd = (await fs.promises.realpath(absolute).catch(() => absolute)).normalize("NFC");
+  const slug = slugify(cwd);
+  if (slug.length <= MAX_SLUG_LENGTH) return { dir: path.join(projectsRoot(), slug), cwd };
+  // A long name ends in a hash that only the CLI knows, so its folder must exist already
+  for (const { dir } of await findProjectFolders([cwd])) {
+    for (const file of await listTranscripts({ dir, verifyCwd: true })) {
+      if (cwdMatches((await summarizeTranscript(file))?.cwd, [cwd])) return { dir, cwd };
+    }
+  }
+  throw new Error("Start a chat in this project first, then open the cloud session again.");
+}
+
+export interface CloudOrigins {
+  /** The conversation itself, when Remote Control sent it to the cloud from this computer. */
+  original?: string;
+  /** The last copy made of it here. */
+  copy?: {
+    claudeSessionId: string;
+    filePath: string;
+    savedAt: string;
+    savedBy: string;
+    /** Nothing was written after it was copied. */
+    untouched: boolean;
+  };
+}
+
+export async function findCloudOrigins(workspacePath: string, cloudId: string): Promise<CloudOrigins> {
+  const variants = await workspaceVariants(workspacePath);
+  const files: TranscriptFile[] = [];
+  for (const folder of await findProjectFolders(variants)) files.push(...(await listTranscripts(folder)));
+  files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+  // Remote Control saves "cse_…" for what claude.ai calls "session_…"
+  const tail = cloudId.replace(/^(?:session|cse)_/, "");
+  const result: CloudOrigins = {};
+  await mapInBatches(files, async (file) => {
+    let copy: JsonObject | null = null;
+    let last = "";
+    let isOriginal = false;
+    let cwd: string | undefined;
+    try {
+      for await (const line of readLines(file.filePath)) {
+        if (!line.trim()) continue;
+        last = line;
+        const isMark = line.includes('"bridge-session"') || line.includes('"teleported-from"');
+        const needsCwd = file.verifyCwd && !cwd && line.includes('"cwd"');
+        if (!needsCwd && !(isMark && line.includes(tail))) continue;
+        const entry = asObject(JSON.parse(line));
+        cwd ??= asText(entry?.cwd) || undefined;
+        if (entry?.sessionId !== file.id) continue; // brought along by a fork
+        if (entry?.type === "teleported-from" && entry.remoteSessionId === cloudId) copy = entry;
+        if (
+          entry?.type === "bridge-session" &&
+          asText(entry.bridgeSessionId).replace(/^(?:session|cse)_/, "") === tail
+        ) {
+          isOriginal = true;
+        }
+      }
+    } catch {
+      return null; // unreadable, or being written now
+    }
+    if (file.verifyCwd && !cwdMatches(cwd, variants)) return null;
+    if (isOriginal) result.original ??= file.id;
+    if (copy) {
+      const savedAt = asText(copy.savedAt);
+      if (!result.copy || savedAt > result.copy.savedAt) {
+        result.copy = {
+          claudeSessionId: file.id,
+          filePath: file.filePath,
+          savedAt,
+          savedBy: asText(copy.savedBy),
+          untouched: last.includes('"teleported-from"') && last.includes(tail),
+        };
+      }
+    }
+    return null;
+  });
+  return result;
+}

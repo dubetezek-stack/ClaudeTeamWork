@@ -18,7 +18,7 @@ const require = createRequire(import.meta.url);
 
 /** Bundles the real extension. With `windows`, it sees Windows paths and a fake disk. */
 async function loadExtension(name, { folders, windows = false }) {
-  const seen = { secrets: new Map(), tools: [], opened: [], warnings: [], terminals: [], created: [], shown: 0, disk: [], answer: undefined };
+  const seen = { infos: [], reply: {}, secrets: new Map(), tools: [], opened: [], warnings: [], terminals: [], created: [], shown: 0, disk: [], answer: undefined };
   globalThis.__stub = globalThis.__stub ?? {};
   const disk = (p) => (seen.disk.push(p), p);
   globalThis.__stub[name] = {
@@ -26,7 +26,7 @@ async function loadExtension(name, { folders, windows = false }) {
     ServerClient: class {
       async callTool(tool, args) {
         seen.tools.push([tool, args]);
-        return { structuredContent: { command: "/bin/fake", args: [], env: {} } };
+        return { structuredContent: { command: "/bin/fake", args: [], env: {}, ...seen.reply } };
       }
       async dispose() {}
     },
@@ -43,6 +43,7 @@ async function loadExtension(name, { folders, windows = false }) {
           return terminal;
         },
         showErrorMessage: () => {},
+        showInformationMessage: async (text) => void seen.infos.push(text),
         showWarningMessage: async (...args) => (seen.warnings.push(args), seen.answer),
       },
       commands: {
@@ -166,6 +167,15 @@ async function testTools(ext) {
   await ext.signIn();
   assert.deepEqual(ext.seen.tools.at(-1), ["app_sign_in", { provider: "claude", action: "login" }]);
   assert.equal(ext.seen.terminals.length, 1);
+}
+
+/** The cloud list is only read, and opening a session needs no terminal. */
+async function testCloudTools(ext) {
+  ext.replies.length = 0;
+  assert.equal((await ext.call("app_cloud_list")).type, "toolResult");
+  assert.ok(!ext.replies.some((r) => r.type === "changed"));
+  assert.equal((await ext.call("app_cloud_open", { cloudSessionId: "session_1" })).type, "toolResult");
+  assert.equal(ext.seen.terminals.length, 1, "no terminal is opened");
 }
 
 /** The key goes to the editor's secret storage, and one from an old settings file moves there. */
@@ -358,6 +368,7 @@ try {
   await testTools(ext);
   await testResume(ext);
   await testApiKey(ext);
+  await testCloudTools(ext);
   await testRemoteControl(ext);
   await testOpenFile(ext, project);
   await testNetworkPaths();

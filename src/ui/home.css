@@ -81,6 +81,78 @@
   border-color: var(--cc-accent-border);
 }
 
+.cc-home-places {
+  display: flex;
+  gap: 14px;
+  border-bottom: 1px solid var(--cc-border-primary);
+}
+
+.cc-home-place {
+  padding: 3px 1px 5px;
+  font-size: 12px;
+  color: var(--cc-text-secondary);
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  cursor: pointer;
+}
+
+.cc-home-place:hover,
+.cc-home-place[aria-pressed="true"] {
+  color: var(--cc-text-primary);
+}
+
+.cc-home-place[aria-pressed="true"] {
+  border-bottom-color: var(--cc-accent);
+}
+
+.cc-home-top > [hidden],
+.cc-home-scroll[hidden] {
+  display: none;
+}
+
+.cc-home-cloud {
+  width: 100%;
+  max-width: 720px;
+  margin: 0 auto;
+  padding: 4px 12px 10px;
+}
+
+.cc-home-cloud .cc-home-list {
+  padding: 0;
+}
+
+.cc-home-cloud .cc-home-empty,
+.cc-home-cloud .cc-home-error {
+  padding: 10px 2px;
+}
+
+.cc-home-cloud-bar {
+  display: flex;
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.cc-home-cloud-bar > input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cc-home-cloud-group > summary {
+  padding: 8px 2px 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--cc-text-secondary);
+  cursor: pointer;
+}
+
+.cc-home-cloud-note {
+  margin: 12px 0 8px;
+  font-size: 11px;
+  line-height: 1.45;
+  color: var(--cc-text-secondary);
+}
+
 /* The menu of the side bar, which stays in place while the view below it changes */
 .cc-side-menu {
   flex-shrink: 0;
@@ -118,6 +190,7 @@
 }
 
 .cc-side-tab:focus-visible,
+.cc-home-place:focus-visible,
 .cc-home-filter:focus-visible {
   outline: 1px solid var(--cc-accent);
   outline-offset: -1px;

@@ -12,7 +12,7 @@ import { APP_VERSION, APP_VERSION_LABEL, APP_VERSION_TOOLTIP } from "./app-versi
 import { ContextView, createContextIcon } from "./context-view";
 import { HistoryPanel, type NativeHistoryEntry } from "./history-panel";
 import type { OpenTarget, SignInProvider } from "../shared/webview-protocol";
-import { HomeView } from "./home-view";
+import { cloudSessionUrl, HomeView, type CloudList } from "./home-view";
 import { UpdatesCard } from "./updates-card";
 import {
   buildFallbackDiffFromInput,
@@ -732,6 +732,18 @@ class ClaudeTeamworkUI {
       onOpenTeam: (id) => this.openTarget({ kind: "team", id }),
       onNewChat: () => this.openTarget({ kind: "new-chat" }),
       onNewTeam: () => this.openTarget({ kind: "new-team" }),
+      cloud: {
+        list: async () => {
+          const res = await bridge.callTool<Partial<CloudList>>("app_cloud_list", {});
+          return {
+            sessions: Array.isArray(res.sessions) ? res.sessions : [],
+            repository: res.repository ?? "",
+            truncated: res.truncated === true,
+          };
+        },
+        open: (id) => this.openCloudConversation(id),
+        openUrl: (url) => void bridge.openExternalUrl(url),
+      },
     });
     return this.homeView.element;
   }
@@ -2808,6 +2820,33 @@ class ClaudeTeamworkUI {
   }
 
   /** Continues a conversation from Claude Code's own history. Throws if it cannot be opened. */
+  /** Opens the conversation from this computer, copying it first, or on claude.ai when it is only there. */
+  private async openCloudConversation(cloudSessionId: string): Promise<void> {
+    this.showToast("Getting the conversation from the cloud…");
+    try {
+      const { claudeSessionId, copied, branch } = await bridge.callTool<{
+        claudeSessionId?: string;
+        copied?: boolean;
+        branch?: string;
+      }>("app_cloud_open", { cloudSessionId });
+      if (!claudeSessionId) {
+        this.showToast(
+          "The history of this Remote Control session is only on the computer where it started. Continue it on claude.ai."
+        );
+        await bridge.openExternalUrl(cloudSessionUrl(cloudSessionId));
+        return;
+      }
+      this.openTarget({ kind: "native", id: claudeSessionId });
+      if (copied) {
+        this.showToast(
+          `Copied from the cloud. New messages stay on this computer.${branch ? ` Its code is in the branch ${branch}.` : ""}`
+        );
+      }
+    } catch (err) {
+      this.showToast(err instanceof Error ? err.message : "Could not open this cloud session.");
+    }
+  }
+
   private async openNativeConversation(claudeSessionId: string): Promise<void> {
     const navigation = ++this.chatNavigation;
     const res = await bridge.callTool<{ sessionId?: string; session?: unknown }>(
@@ -4805,7 +4844,7 @@ class ClaudeTeamworkUI {
       if (t.parentNode) {
         t.parentNode.removeChild(t);
       }
-    }, 3400);
+    }, Math.max(3400, message.length * 60)); // enough to read it
   }
 }
 

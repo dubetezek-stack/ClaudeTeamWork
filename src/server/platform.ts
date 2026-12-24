@@ -704,6 +704,12 @@ function readJsonFileSafe(filePath: string): Record<string, unknown> | null {
   }
 }
 
+/** Claude Code asks for a theme and more the first time it opens in a terminal, before anything else. */
+export function isFirstTerminalUse(): boolean {
+  const dir = process.env.CLAUDE_CONFIG_DIR?.trim() || os.homedir();
+  return readJsonFileSafe(path.join(dir, ".claude.json"))?.hasCompletedOnboarding !== true;
+}
+
 const SIGNED_OUT_HINT =
   "Click Sign in, or run `claude auth login` in a terminal, to use your Claude Pro/Max/Team account (or add an Anthropic API key in Settings).";
 

@@ -11,6 +11,9 @@ export interface ServerOptions {
   log: (line: string) => void;
 }
 
+/** They download something, which may take longer than the usual limit. */
+const SLOW_TOOLS = new Set(["app_update_cli", "app_cloud_open"]);
+
 /**
  * Runs the same `server.cjs` as the MCP App plugin, one process per window.
  * It starts on the first call and starts again if it ever exits.
@@ -31,7 +34,7 @@ export class ServerClient {
     this.connection ??= this.connect();
     const client = await this.connection;
     // The server gives `claude update` 180 s, but the SDK stops waiting after 60 s by default
-    const options = name === "app_update_cli" ? { timeout: 200_000 } : undefined;
+    const options = SLOW_TOOLS.has(name) ? { timeout: 200_000 } : undefined;
     return client.callTool({ name, arguments: args }, undefined, options);
   }
 

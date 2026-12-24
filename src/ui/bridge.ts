@@ -322,7 +322,12 @@ function extractResultPayload(result: unknown): unknown {
 
 function extractErrorText(result: unknown): string | null {
   if (!result || typeof result !== "object") return null;
-  const r = result as { content?: Array<{ type?: string; text?: string }> };
+  const r = result as {
+    content?: Array<{ type?: string; text?: string }>;
+    structuredContent?: { error?: unknown };
+  };
+  // The text has the same error, but as JSON
+  if (typeof r.structuredContent?.error === "string") return r.structuredContent.error;
   if (Array.isArray(r.content)) {
     const texts = r.content
       .map((b) => (b && typeof b.text === "string" ? b.text : ""))

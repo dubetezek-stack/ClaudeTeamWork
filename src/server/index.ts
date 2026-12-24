@@ -14,6 +14,8 @@ import {
 import { z } from "zod";
 import { ChatSessionManager } from "./chat-runner";
 import { listNativeSessions, loadNativeSession } from "./claude-history";
+import { bringCloudSession } from "./cloud-copy";
+import { isCloudSessionId, listCloudSessions, type CloudSession } from "./cloud-sessions";
 import { getGeminiInfo, locateAgyBinary } from "./gemini";
 import { ModelDiscoveryEngine, resolveModelAlias } from "./models";
 import { addPanelKey, loadPanelKey } from "./panel-key";
@@ -23,6 +25,7 @@ import {
   buildTerminalCommand,
   detectClaudeCli,
   invalidateCliCache,
+  isFirstTerminalUse,
   locateClaudeBinary,
   preparePrivateDataDir,
   resolveValidWorkingDirectory,
@@ -471,6 +474,10 @@ const RemoteControlInputSchema = z.object({
   action: z.enum(["start", "sync"]),
 });
 
+const CloudOpenInputSchema = z.object({
+  cloudSessionId: z.string().refine(isCloudSessionId, "This is not a cloud session."),
+});
+
 const TeamResumeInputSchema = z.object({
   runId: z.string().min(1),
 });
@@ -658,7 +665,15 @@ async function main(): Promise<void> {
       "--remote-control",
     ]);
     chatManager.markRemoteControlStarted(sessionId);
-    return { ...command, env: terminalEnv(), cwd: workspacePath };
+    return { ...command, env: terminalEnv(), cwd: workspacePath, firstUse: isFirstTerminalUse() };
+  };
+
+  /** The last list, by ID, so that opening a session needs only its ID. */
+  let cloudSessions = new Map<string, CloudSession>();
+  const cloudList = async () => {
+    const list = await listCloudSessions(configStore.getRaw().workspacePath);
+    cloudSessions = new Map(list.sessions.map((session) => [session.id, session]));
+    return list;
   };
 
   /** Teams have their own Efficiency mode, which the engine reads as `economy`. */
@@ -885,6 +900,23 @@ async function main(): Promise<void> {
               action: { type: "string", enum: ["start", "sync"] },
             },
             required: ["sessionId", "action"],
+          },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_cloud_list",
+          description: "List the Claude Code sessions that run on claude.ai.",
+          inputSchema: { type: "object", properties: {} },
+          _meta: APP_ONLY_META,
+        },
+        {
+          name: "app_cloud_open",
+          description:
+            "Copy the conversation of a claude.ai session to this computer. Gives no ID when it can only be continued on claude.ai.",
+          inputSchema: {
+            type: "object",
+            properties: { cloudSessionId: { type: "string" } },
+            required: ["cloudSessionId"],
           },
           _meta: APP_ONLY_META,
         },
@@ -1233,6 +1265,19 @@ async function main(): Promise<void> {
 
         case "app_remote_control": {
           return formatAppToolResponse(await remoteControl(RemoteControlInputSchema.parse(args)));
+        }
+
+        case "app_cloud_list": {
+          return formatAppToolResponse({ ...(await cloudList()) });
+        }
+
+        case "app_cloud_open": {
+          const { cloudSessionId } = CloudOpenInputSchema.parse(args);
+          if (!cloudSessions.has(cloudSessionId)) await cloudList();
+          const cloud = cloudSessions.get(cloudSessionId);
+          if (!cloud) throw new Error("This session is no longer in the cloud.");
+          const copy = await bringCloudSession(configStore.getRaw().workspacePath, cloud);
+          return formatAppToolResponse({ ...copy, branch: cloud.branch });
         }
 
         case "app_chat_send": {

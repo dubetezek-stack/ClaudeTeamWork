@@ -42,6 +42,8 @@ const REQUIRED_APP_TOOLS = [
   "app_update_cli",
   "app_sign_in",
   "app_remote_control",
+  "app_cloud_list",
+  "app_cloud_open",
   "app_chat_send",
   "app_chat_resume",
   "app_chat_poll",
@@ -1499,6 +1501,10 @@ async function verifyStandaloneMcpAndE2E() {
       "app_sign_in gemini install",
       `Unexpected command: ${JSON.stringify(agyInstall?.args)}`
     );
+    for (const bad of ["--dangerously-skip-permissions", "a b; rm x 12345", "../../secret-file", "short"]) {
+      const problem = await client.callTool("app_cloud_open", { cloudSessionId: bad }).then(() => "no error", (err) => err.message);
+      assert(/not a cloud session/.test(problem), "@backend", `app_cloud_open ${bad}`, `Got: ${problem}`);
+    }
     const checkedClaude = (await signIn("claude", "check")).data;
     const checkedGemini = (await signIn("gemini", "check")).data;
     assert(
