@@ -2503,6 +2503,25 @@ button.cc-tool-main:focus-visible::after {
   flex-wrap: wrap;
 }
 
+.cc-updates-card {
+  flex-shrink: 0;
+}
+
+.cc-updates-card .cc-checkbox-label {
+  align-self: flex-start;
+}
+
+.cc-updates-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.cc-updates-actions [hidden] {
+  display: none;
+}
+
 .cc-gemini-callout {
   border-color: var(--cc-accent-border);
   background: var(--cc-accent-soft);

@@ -111,8 +111,13 @@ Code that the team already read is shared too: the next agent gets the relevant 
 
 When the editor opens, the extension looks for a newer release on [GitHub](https://github.com/dubetezek-stack/ClaudeTeamWork/releases) and installs it. A message then offers **Reload Window**; until you reload, the current version keeps working. If agents are working, the message waits for them. No GitHub account is needed.
 
-- To check now, run **Claude Teamwork: Check for Updates** from the Command Palette.
-- To turn it off, clear **Claude Teamwork: Check For Updates** in the editor settings.
+The **Updates** card in **Settings**, next to **New team** in the side bar, shows the current state. There you can:
+
+- check now, or reload when a new version is installed;
+- turn automatic updates off with **Install new versions automatically**;
+- open the releases on GitHub.
+
+The same check is in the Command Palette, as **Claude Teamwork: Check for Updates**.
 
 ## Tips
 

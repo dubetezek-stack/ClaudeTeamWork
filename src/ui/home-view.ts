@@ -30,6 +30,8 @@ export interface HomeViewOptions {
   onOpenTeam: (runId: string) => void;
   onNewChat: () => void;
   onNewTeam: () => void;
+  /** Only where Settings has no tab of its own. */
+  onSettings?: () => void;
 }
 
 interface HomeItem {
@@ -72,9 +74,15 @@ export class HomeView {
     const actions = make("div", "cc-home-actions");
     const newChat = makeButton("cc-btn-primary", "New chat");
     newChat.addEventListener("click", () => options.onNewChat());
-    const newTeam = makeButton("cc-btn-primary cc-home-new-team", "New team");
+    const newTeam = makeButton("cc-btn-primary cc-home-secondary", "New team");
     newTeam.addEventListener("click", () => options.onNewTeam());
     actions.append(newChat, newTeam);
+    if (options.onSettings) {
+      const settings = makeButton("cc-btn-primary cc-home-secondary", "Settings");
+      settings.title = "Models, updates and accounts";
+      settings.addEventListener("click", options.onSettings);
+      actions.append(settings);
+    }
 
     this.searchInput = make("input", "cc-input-sm cc-home-search");
     this.searchInput.type = "text";

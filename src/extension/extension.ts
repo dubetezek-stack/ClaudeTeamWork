@@ -37,6 +37,7 @@ const PANEL_TOOLS = new Set([
 ]);
 
 let server: ServerClient | undefined;
+let updater: Updater | undefined;
 const webviews = new Set<vscode.Webview>();
 /** The full panel. There is one, and it moves to whatever is opened. */
 let panel: vscode.WebviewPanel | undefined;
@@ -62,7 +63,16 @@ export function activate(context: vscode.ExtensionContext): void {
   });
 
   const open = (target?: OpenTarget) => openPanel(context.extensionUri, target);
-  const updater = new Updater({ context, isBusy, log: (line) => log.appendLine(line) });
+  updater = new Updater({
+    context,
+    isBusy,
+    log: (line) => log.appendLine(line),
+    onState: (state) => {
+      for (const webview of webviews) {
+        void webview.postMessage({ type: "updateState", state } satisfies FromHost);
+      }
+    },
+  });
 
   context.subscriptions.push(
     log,
@@ -97,7 +107,7 @@ export function activate(context: vscode.ExtensionContext): void {
     vscode.commands.registerCommand("claudeTeamwork.openInEditor", () => open()),
     vscode.commands.registerCommand("claudeTeamwork.newSession", () => open({ kind: "new-chat" })),
     vscode.commands.registerCommand("claudeTeamwork.newTeam", () => open({ kind: "new-team" })),
-    vscode.commands.registerCommand("claudeTeamwork.checkForUpdates", () => updater.check(true))
+    vscode.commands.registerCommand("claudeTeamwork.checkForUpdates", () => updater?.check(true))
   );
   updater.start();
 }
@@ -203,6 +213,14 @@ function connectWebview(
         return signIn(message.provider, message.action);
       case "remoteControl":
         return remoteControl(message.sessionId);
+      case "updates":
+        if (message.action === "check") return updater?.check(true);
+        if (message.action === "reload") return updater?.reload();
+        if (updater) void webview.postMessage({ type: "updateState", state: updater.state } satisfies FromHost);
+        return;
+      case "setAutomaticUpdates":
+        if (typeof message.enabled === "boolean") await updater?.setAutomatic(message.enabled);
+        return;
       case "openUrl":
         if (/^https?:\/\//i.test(message.url)) {
           await vscode.env.openExternal(vscode.Uri.parse(message.url));

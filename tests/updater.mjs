@@ -33,7 +33,18 @@ globalThis.__vscode = {
   ProgressLocation: { Window: 10, Notification: 15 },
   Uri: { file: (fsPath) => ({ fsPath }), parse: (value) => value },
   env: { openExternal: async (url) => void seen.urls.push(url) },
-  workspace: { getConfiguration: () => ({ get: () => seen.enabled }) },
+  ConfigurationTarget: { Global: 1 },
+  workspace: {
+    getConfiguration: () => ({
+      get: () => seen.enabled,
+      update: async (key, value, target) => {
+        assert.deepEqual([key, target], ["checkForUpdates", 1]);
+        if (seen.refuse) throw new Error("refused");
+        seen.enabled = value;
+      },
+    }),
+    onDidChangeConfiguration: () => ({ dispose() {} }),
+  },
   window: {
     withProgress: (_options, task) => task(),
     showInformationMessage: async (text) => (seen.messages.push(text), seen.answers.shift()),
@@ -71,7 +82,7 @@ await esbuild.build({
 const { Updater, isNewer, readRelease } = createRequire(import.meta.url)(outfile);
 
 function setup({ latest = release("v1.10.0"), body = VSIX, id = "local.claude-teamwork", mode = 1, ...rest } = {}) {
-  seen = { enabled: true, answers: [], messages: [], errors: [], installed: [], urls: [], fetched: [], reloads: 0, ...rest };
+  seen = { enabled: true, answers: [], messages: [], errors: [], installed: [], urls: [], fetched: [], states: [], reloads: 0, ...rest };
   const state = new Map();
   globalThis.fetch = async (url) => {
     seen.fetched.push(url);
@@ -89,6 +100,7 @@ function setup({ latest = release("v1.10.0"), body = VSIX, id = "local.claude-te
     },
     isBusy: async () => seen.busy ?? false,
     log: () => {},
+    onState: (state) => seen.states.push(state),
   });
 }
 const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
@@ -156,5 +168,33 @@ for (const options of [{ id: "someone.claude-teamwork" }, { mode: 2 }]) {
   assert.equal(seen.fetched.length, 0);
 }
 console.log("ok - no downgrade, and nothing when turned off, published elsewhere or in development");
+
+updater = setup();
+await updater.reload();
+assert.equal(seen.reloads, 0, "nothing is installed yet");
+await updater.check(false);
+assert.deepEqual(seen.states.map((s) => s.status), ["checking", "installing", "ready"]);
+assert.equal(updater.state.version, "1.10.0");
+seen.offline = true;
+await updater.check(true);
+assert.equal(updater.state.status, "ready", "a failed check does not hide the installed version");
+seen.busy = true;
+await updater.reload();
+assert.equal(seen.reloads, 0, "the panel's button does not interrupt agents");
+seen.busy = false;
+await updater.reload();
+assert.equal(seen.reloads, 1);
+
+updater = setup({ latest: release("v1.9.0") });
+await updater.check(true);
+assert.equal(updater.state.status, "latest");
+await updater.setAutomatic(false);
+assert.equal(seen.states.at(-1).automatic, false);
+seen.refuse = true;
+await updater.setAutomatic(true);
+assert.equal(seen.states.at(-1).automatic, false, "a setting that was not saved is not shown as saved");
+assert.equal(seen.errors.length, 1);
+assert.equal(setup({ id: "someone.claude-teamwork" }).state.selfUpdating, false);
+console.log("ok - the panel shows the state, reloads and turns automatic updates off");
 // The busy case left a 15 s wait
 process.exit(0);

@@ -30,21 +30,23 @@
 
 .cc-home-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 7px;
 }
 
 .cc-home-actions > button {
-  flex: 1 1 0;
+  flex: 1 1 auto;
+  white-space: nowrap;
   justify-content: center;
 }
 
-.cc-home-new-team {
+.cc-home-secondary {
   background: var(--cc-bg-elevated);
   border: 1px solid var(--cc-border-primary);
   color: var(--cc-text-primary);
 }
 
-.cc-home-new-team:hover:not(:disabled) {
+.cc-home-secondary:hover:not(:disabled) {
   background: var(--cc-bg-tertiary);
   border-color: var(--cc-accent);
 }

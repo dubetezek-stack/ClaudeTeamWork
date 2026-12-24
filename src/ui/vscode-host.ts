@@ -1,4 +1,4 @@
-import type { FromHost, FromWebview, OpenTarget, SignInProvider } from "../shared/webview-protocol";
+import type { FromHost, FromWebview, OpenTarget, SignInProvider, UpdateState } from "../shared/webview-protocol";
 
 interface VsCodeApi {
   postMessage(message: FromWebview): void;
@@ -16,6 +16,7 @@ export class VsCodeHost {
   public onSignInFinished?: (provider: SignInProvider) => void;
 
   public onRemoteControlFinished?: (sessionId: string) => void;
+  public onUpdateState?: (state: UpdateState) => void;
 
   private nextId = 1;
   private pending = new Map<
@@ -30,6 +31,7 @@ export class VsCodeHost {
       if (message?.type === "changed") return this.onChanged?.();
       if (message?.type === "signInFinished") return this.onSignInFinished?.(message.provider);
       if (message?.type === "remoteControlFinished") return this.onRemoteControlFinished?.(message.sessionId);
+      if (message?.type === "updateState") return this.onUpdateState?.(message.state);
       const call = this.pending.get(message?.id);
       if (!call) return;
       this.pending.delete(message.id);
@@ -67,6 +69,15 @@ export class VsCodeHost {
   /** Opens a terminal where this chat can also be followed from a phone. */
   public remoteControl(sessionId: string): void {
     this.api.postMessage({ type: "remoteControl", sessionId });
+  }
+
+  /** The answer arrives in `onUpdateState`. */
+  public updates(action: "get" | "check" | "reload"): void {
+    this.api.postMessage({ type: "updates", action });
+  }
+
+  public setAutomaticUpdates(enabled: boolean): void {
+    this.api.postMessage({ type: "setAutomaticUpdates", enabled });
   }
 
   /** Tells the extension that `onOpen` can be called. */

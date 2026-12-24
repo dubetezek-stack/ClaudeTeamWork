@@ -12,6 +12,7 @@ import { ContextView, createContextIcon } from "./context-view";
 import { HistoryPanel, type NativeHistoryEntry } from "./history-panel";
 import type { OpenTarget, SignInProvider } from "../shared/webview-protocol";
 import { HomeView } from "./home-view";
+import { UpdatesCard } from "./updates-card";
 import {
   buildFallbackDiffFromInput,
   createFileLinkButton,
@@ -382,6 +383,7 @@ class ClaudeTeamworkUI {
 
   // Settings View refs
   private settingsScrollEl!: HTMLElement;
+  private readonly updatesCard = new UpdatesCard();
 
   // Modal & Toasts refs
   private modalBackdropEl!: HTMLElement;
@@ -449,6 +451,8 @@ class ClaudeTeamworkUI {
         host.onOpen = (target) => this.openTarget(target);
         host.onSignInFinished = (provider) => void this.checkSignIn(provider);
         host.onRemoteControlFinished = (sessionId) => this.reloadAfterRemoteControl(sessionId);
+        host.onUpdateState = (state) => this.updatesCard.show(state);
+        host.updates("get");
         host.onChanged = () => {
           void this.refreshState();
           if (this.activeTab === "home") void this.loadHomeHistory();
@@ -637,6 +641,7 @@ class ClaudeTeamworkUI {
       onOpenTeam: (id) => this.openTarget({ kind: "team", id }),
       onNewChat: () => this.openTarget({ kind: "new-chat" }),
       onNewTeam: () => this.openTarget({ kind: "new-team" }),
+      onSettings: bridge.vscode ? () => this.openTarget({ kind: "settings" }) : undefined,
     });
     return this.homeView.element;
   }
@@ -677,6 +682,9 @@ class ClaudeTeamworkUI {
         return;
       case "new-team":
         this.openTeamGoal("");
+        return;
+      case "settings":
+        this.switchTab("settings");
         return;
     }
   }
@@ -733,9 +741,12 @@ class ClaudeTeamworkUI {
     this.tabButtons.set("code", codeTabBtn);
     this.tabButtons.set("teamwork", teamTabBtn);
     this.tabButtons.set("settings", settingsTabBtn);
-    // In the editor, the side bar takes the place of Home
-    if (!bridge.vscode) modeTabs.append(homeTabBtn);
-    modeTabs.append(codeTabBtn, teamTabBtn, settingsTabBtn);
+    modeTabs.append(codeTabBtn, teamTabBtn);
+    // In the editor, the side bar takes the place of Home and has the Settings button
+    if (!bridge.vscode) {
+      modeTabs.prepend(homeTabBtn);
+      modeTabs.append(settingsTabBtn);
+    }
 
     this.cliPillBtn = el("button", "cc-cli-pill") as HTMLButtonElement;
     this.cliPillBtn.type = "button";
@@ -3922,7 +3933,7 @@ class ClaudeTeamworkUI {
       authorHead.appendChild(version);
     }
     authorCard.append(authorHead, el("p", "", "Created by Eduardo Betezek Monteiro"));
-    wrap.appendChild(authorCard);
+    wrap.append(authorCard, this.updatesCard.element);
 
     // 1. Gemini / Claude Separation Reminder Card
     const geminiCard = el("div", "cc-card cc-gemini-callout");

@@ -3,10 +3,10 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import * as vscode from "vscode";
+import { RELEASES_PAGE, type UpdateState } from "../shared/webview-protocol";
 
 const REPO = "dubetezek-stack/ClaudeTeamWork";
 const LATEST_URL = `https://api.github.com/repos/${REPO}/releases/latest`;
-const RELEASES_PAGE = `https://github.com/${REPO}/releases`;
 /** Under another publisher (Open VSX) the editor updates it, and this VSIX would be a second copy. */
 const OWN_ID = "local.claude-teamwork";
 
@@ -29,6 +29,8 @@ export interface UpdaterOptions {
   /** Whether a reload now would interrupt agents of this window. */
   isBusy: () => Promise<boolean>;
   log: (line: string) => void;
+  /** Called on every change, for the panel's Settings. */
+  onState: (state: UpdateState) => void;
 }
 
 function parseVersion(text: string): number[] | null {
@@ -101,6 +103,8 @@ export class Updater implements vscode.Disposable {
   private installed: string | undefined;
   private offering = false;
   private disposed = false;
+  private progress: Pick<UpdateState, "status" | "version" | "error"> = { status: "idle" };
+  private settingListener: vscode.Disposable | undefined;
 
   constructor(private readonly options: UpdaterOptions) {
     this.version = String(options.context.extension.packageJSON.version);
@@ -108,6 +112,9 @@ export class Updater implements vscode.Disposable {
 
   public start(): void {
     const { context } = this.options;
+    this.settingListener = vscode.workspace.onDidChangeConfiguration((event) => {
+      if (event.affectsConfiguration("claudeTeamwork.checkForUpdates")) this.options.onState(this.state);
+    });
     if (context.extension.id !== OWN_ID || context.extensionMode !== vscode.ExtensionMode.Production) return;
     void this.check(false);
     this.timer = setInterval(() => void this.check(false), RECHECK_MS);
@@ -116,6 +123,51 @@ export class Updater implements vscode.Disposable {
   public dispose(): void {
     this.disposed = true;
     clearInterval(this.timer);
+    this.settingListener?.dispose();
+  }
+
+  public get state(): UpdateState {
+    const { context } = this.options;
+    const { status } = this.progress;
+    // A later check, even a failed one, does not undo what is already installed
+    const ready = this.installed && status !== "checking" && status !== "installing";
+    return {
+      ...(ready ? { status: "ready", version: this.installed } : this.progress),
+      automatic: this.automatic,
+      selfUpdating: context.extension.id === OWN_ID,
+      lastCheck: context.globalState.get<number>(LAST_CHECK_KEY),
+    };
+  }
+
+  private get automatic(): boolean {
+    return vscode.workspace.getConfiguration("claudeTeamwork").get("checkForUpdates", true);
+  }
+
+  public async setAutomatic(enabled: boolean): Promise<void> {
+    try {
+      await vscode.workspace
+        .getConfiguration("claudeTeamwork")
+        .update("checkForUpdates", enabled, vscode.ConfigurationTarget.Global);
+    } catch (err) {
+      void vscode.window.showErrorMessage(`Could not save the update setting: ${errorText(err)}`);
+    }
+    // Also after a failure, so the panel shows the real value again
+    this.options.onState(this.state);
+  }
+
+  /** The panel's own reload button. */
+  public async reload(): Promise<void> {
+    if (!this.installed) return;
+    if (await this.options.isBusy()) {
+      void vscode.window.showInformationMessage("Agents are still working. Reload the window when they finish.");
+      return;
+    }
+    await vscode.commands.executeCommand("workbench.action.reloadWindow");
+  }
+
+  private report(progress: typeof this.progress): void {
+    this.progress = progress;
+    this.options.onState(this.state);
   }
 
   /** `manual` is the user's command: it always asks GitHub and always answers. */
@@ -128,7 +180,8 @@ export class Updater implements vscode.Disposable {
     try {
       const release = await this.findUpdate(manual);
       if (!release || this.disposed) return;
-      if (this.installed !== release.version && !(await this.update(release, manual))) return;
+      if (this.installed === release.version) this.report({ status: "ready" });
+      else if (!(await this.update(release, manual))) return;
       void this.offerReload(release);
     } finally {
       this.working = false;
@@ -143,15 +196,16 @@ export class Updater implements vscode.Disposable {
     }
     const state = context.globalState;
     if (!manual) {
-      const enabled = vscode.workspace.getConfiguration("claudeTeamwork").get("checkForUpdates", true);
       const elapsed = Date.now() - state.get(LAST_CHECK_KEY, 0);
       // A negative time means that the clock was changed
-      if (!enabled || (elapsed >= 0 && elapsed < MIN_INTERVAL_MS)) return null;
+      if (!this.automatic || (elapsed >= 0 && elapsed < MIN_INTERVAL_MS)) return null;
     }
+    this.report({ status: "checking" });
     try {
       await state.update(LAST_CHECK_KEY, Date.now());
       const release = readRelease(await (await request(LATEST_URL, 15_000)).json());
       if (isNewer(release.version, this.version)) return release;
+      this.report({ status: "latest" });
       if (manual) {
         void vscode.window.showInformationMessage(`Claude Teamwork ${this.version} is the latest version.`);
       }
@@ -159,6 +213,7 @@ export class Updater implements vscode.Disposable {
       // Offline, for example. The next start tries again.
       await state.update(LAST_CHECK_KEY, undefined);
       log(`Update check failed: ${errorText(err)}`);
+      this.report({ status: "failed", error: errorText(err) });
       if (manual) void vscode.window.showErrorMessage(`Could not check for updates: ${errorText(err)}`);
     }
     return null;
@@ -167,6 +222,7 @@ export class Updater implements vscode.Disposable {
   /** Returns whether it was installed. An automatic update that fails only writes to the log. */
   private async update(release: Release, manual: boolean): Promise<boolean> {
     const { context, log } = this.options;
+    this.report({ status: "installing", version: release.version });
     try {
       await vscode.window.withProgress(
         {
@@ -176,11 +232,13 @@ export class Updater implements vscode.Disposable {
         () => this.install(release)
       );
       this.installed = release.version;
+      this.report({ status: "ready" });
       log(`Installed version ${release.version}. It is used after a reload.`);
       return true;
     } catch (err) {
       await context.globalState.update(LAST_CHECK_KEY, undefined);
       log(`Update failed: ${errorText(err)}`);
+      this.report({ status: "failed", error: errorText(err) });
       if (manual) void this.showFailure(release, err);
       return false;
     }
