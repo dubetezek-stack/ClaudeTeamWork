@@ -76,7 +76,7 @@ export function formatResetIn(iso: string | undefined): string {
   return `${rest}m`;
 }
 
-/** The plan as Claude calls it, for example "Pro"; empty when it is not known. */
+/** The plan as Claude calls it, for example "Max 5x"; empty when it is not known. */
 export function planName(plan: string | undefined): string {
   return plan ? plan.charAt(0).toUpperCase() + plan.slice(1) : "";
 }

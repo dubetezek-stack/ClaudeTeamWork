@@ -78,7 +78,7 @@ export class QuotaView {
     this.claudeEl = make("div", "cc-quota-rows");
     this.claudeEl.setAttribute("aria-live", "polite");
     const claude = make("section", "cc-quota-section");
-    this.planBtn = make("button", "cc-link-btn cc-quota-plan") as HTMLButtonElement;
+    this.planBtn = make("button", "cc-quota-plan") as HTMLButtonElement;
     this.planBtn.type = "button";
     this.planBtn.title = "Upgrade, downgrade or cancel your plan on claude.ai";
     this.planBtn.addEventListener("click", () =>
@@ -144,7 +144,8 @@ export class QuotaView {
     const problem = this.options.claudeProblem();
     this.planBtn.hidden = problem !== null;
     const plan = planName(this.options.getPlanLimits()?.plan);
-    this.planBtn.textContent = `${plan ? `${plan} · ` : ""}Manage ↗`;
+    this.planBtn.textContent = plan || "Manage";
+    this.planBtn.setAttribute("aria-label", plan ? `${plan}: manage your plan` : "Manage your plan");
     if (problem) {
       // Kept while nothing changes, so a focused button is not replaced
       if (this.claudeEl.dataset.problem === problem) return;

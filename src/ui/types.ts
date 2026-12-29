@@ -37,7 +37,7 @@ export interface PlanWindow {
 export interface PlanLimits {
   fiveHour?: PlanWindow;
   sevenDay?: PlanWindow;
-  /** Subscription as the CLI names it, for example "pro" or "max". */
+  /** Subscription, for example "pro" or "max 5x". */
   plan?: string;
   /** When Claude last reported them. */
   updatedAt?: string;

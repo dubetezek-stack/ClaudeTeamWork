@@ -3139,7 +3139,23 @@ html[data-view="list"] .cc-card .cc-input-sm {
 
 .cc-quota-plan {
   flex-shrink: 0;
-  margin-right: -4px;
+  padding: 3px 11px;
+  border: none;
+  border-radius: 999px;
+  background: var(--cc-accent);
+  color: #ffffff;
+  font-size: 13px;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.cc-quota-plan:hover {
+  background: var(--cc-accent-hover);
+}
+
+.cc-quota-plan:focus-visible {
+  outline: 2px solid var(--cc-accent);
+  outline-offset: 2px;
 }
 
 .cc-quota-plan[hidden] {

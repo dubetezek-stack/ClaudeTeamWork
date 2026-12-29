@@ -47,6 +47,7 @@ setInterval(() => {}, 1000); // stays open until it is killed
 );
 process.env.CLAUDE_TEAMWORK_MOCK_BIN = mockCli;
 delete process.env.ANTHROPIC_API_KEY;
+process.env.CLAUDE_CONFIG_DIR = tmp; // never the real profile
 
 const { readPlanUsage, initPlanLimits, UsageMeter, planManageUrl, planName } = (await import(pathToFileURL(outfile).href)).default;
 initPlanLimits(tmp);
@@ -107,8 +108,23 @@ const tests = {
     assertSaved(await readPlanUsage());
   },
 
+  async "after an upgrade the plan of the profile wins over the one of the sign-in"() {
+    const profile = path.join(tmp, ".claude.json");
+    const planFor = async (oauthAccount) => {
+      fs.writeFileSync(profile, JSON.stringify({ oauthAccount }));
+      return (await readPlanUsage({ refresh: true })).planLimits.plan;
+    };
+    const max = { organizationType: "claude_max" };
+    assert.equal(await planFor({ ...max, organizationRateLimitTier: "default_claude_max_5x" }), "max 5x");
+    assert.equal(await planFor({ ...max, organizationRateLimitTier: "default_claude_max_20x" }), "max 20x");
+    assert.equal(await planFor(max), "max");
+    assert.equal(await planFor({ organizationType: "claude_team" }), "team");
+    assert.equal(await planFor(undefined), "pro");
+    fs.rmSync(profile);
+  },
+
   async "the plan has a name and a page to change it"() {
-    assert.equal(planName("max"), "Max");
+    assert.equal(planName("max 5x"), "Max 5x");
     assert.equal(planName(undefined), "");
     assert.equal(planManageUrl("pro"), "https://claude.ai/settings/billing");
     assert.equal(planManageUrl(undefined), "https://claude.ai/settings/billing");

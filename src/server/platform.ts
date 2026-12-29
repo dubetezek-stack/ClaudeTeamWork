@@ -691,7 +691,7 @@ export function runClaudeQuickCommand(
   });
 }
 
-function readJsonFileSafe(filePath: string): Record<string, unknown> | null {
+export function readJsonFileSafe(filePath: string): Record<string, unknown> | null {
   try {
     if (!isFile(filePath)) return null;
     const stat = fs.statSync(filePath);

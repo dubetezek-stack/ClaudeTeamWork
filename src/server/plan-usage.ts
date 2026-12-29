@@ -1,7 +1,13 @@
 /** Asks the CLI for the Claude plan limits with control requests only: no message, so no tokens. */
 import type { ChildProcess } from "node:child_process";
 import os from "node:os";
-import { killProcessTree, locateClaudeBinary, spawnClaudeProcess } from "./platform";
+import path from "node:path";
+import {
+  killProcessTree,
+  locateClaudeBinary,
+  readJsonFileSafe,
+  spawnClaudeProcess,
+} from "./platform";
 import type { PlanLimits } from "./types";
 import { latestPlanLimits, savePlanUsage } from "./usage";
 
@@ -60,6 +66,22 @@ function readAnswer(line: string): ControlResponse | null {
   }
 }
 
+/**
+ * The plan in the account profile that Claude Code keeps, for example "pro" or "max 5x".
+ * The plan in the usage answer comes from the sign-in, so it stays old after an upgrade.
+ */
+function readProfilePlan(): string | undefined {
+  const dir = process.env.CLAUDE_CONFIG_DIR?.trim() || os.homedir();
+  const account = readJsonFileSafe(path.join(dir, ".claude.json"))?.oauthAccount as
+    | { organizationType?: unknown; organizationRateLimitTier?: unknown }
+    | null
+    | undefined;
+  const plan = /^claude_([a-z]+)$/.exec(String(account?.organizationType))?.[1];
+  if (plan !== "max") return plan;
+  const size = /_max_(\d+x)$/.exec(String(account?.organizationRateLimitTier))?.[1];
+  return size ? `max ${size}` : plan;
+}
+
 /** Saves the limits of an answer. Returns what went wrong, if anything. */
 function saveAnswer(answer: ControlResponse, hasKey: boolean): string | undefined {
   if (answer.subtype !== "success") return TOO_OLD;
@@ -69,7 +91,7 @@ function saveAnswer(answer: ControlResponse, hasKey: boolean): string | undefine
       : "No plan limits for this account. Sign in with a Claude plan to see them.";
   }
   const { rate_limits, subscription_type } = answer.response ?? {};
-  return savePlanUsage(rate_limits, subscription_type) ? undefined : NO_ANSWER;
+  return savePlanUsage(rate_limits, readProfilePlan() ?? subscription_type) ? undefined : NO_ANSWER;
 }
 
 function askCli(apiKey: string | undefined, timeoutMs: number): Promise<string | undefined> {
