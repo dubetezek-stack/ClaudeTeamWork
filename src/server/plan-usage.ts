@@ -42,7 +42,11 @@ const NO_ANSWER = "The Claude Code CLI did not report the plan usage. It may nee
 interface ControlResponse {
   subtype?: string;
   request_id?: string;
-  response?: { rate_limits_available?: boolean; rate_limits?: unknown } | null;
+  response?: {
+    subscription_type?: unknown;
+    rate_limits_available?: boolean;
+    rate_limits?: unknown;
+  } | null;
 }
 
 /** The answer to the usage request, or null for any other line. */
@@ -64,7 +68,8 @@ function saveAnswer(answer: ControlResponse, hasKey: boolean): string | undefine
       ? "An API key has no plan limits. They only exist for a Claude plan."
       : "No plan limits for this account. Sign in with a Claude plan to see them.";
   }
-  return savePlanUsage(answer.response?.rate_limits) ? undefined : NO_ANSWER;
+  const { rate_limits, subscription_type } = answer.response ?? {};
+  return savePlanUsage(rate_limits, subscription_type) ? undefined : NO_ANSWER;
 }
 
 function askCli(apiKey: string | undefined, timeoutMs: number): Promise<string | undefined> {

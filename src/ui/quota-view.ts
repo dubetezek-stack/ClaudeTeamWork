@@ -1,6 +1,14 @@
 /* The Usage panel of the model menu: what is left of the Claude plan and of the Gemini quota. */
 import type { GeminiStatus, PlanLimits, PlanWindow } from "./types";
-import { LOW_PERCENT, formatResetIn, formatWhen, hasReset, percentLeft } from "./usage-view";
+import {
+  LOW_PERCENT,
+  formatResetIn,
+  formatWhen,
+  hasReset,
+  percentLeft,
+  planManageUrl,
+  planName,
+} from "./usage-view";
 
 /** How long the mouse rests on the button before the panel opens. */
 const HOVER_OPEN_MS = 120;
@@ -16,6 +24,8 @@ export interface QuotaViewOptions {
   loadGemini: (refresh: boolean) => Promise<GeminiStatus>;
   /** Reads the plan limits into the state, without sending a message. Rejects when it cannot. */
   loadPlan: (refresh: boolean) => Promise<void>;
+  /** Opens a page in the browser. */
+  openUrl: (url: string) => void;
   /** Why the limits cannot be asked for; null when Claude is ready or not checked yet. */
   claudeProblem: () => "missing" | "signed-out" | null;
   /** Like createGeminiButton, for Claude. */
@@ -30,6 +40,8 @@ export class QuotaView {
   /** The caller puts it next to the menu, which clips what is inside it. */
   public readonly element: HTMLElement;
   private readonly claudeEl: HTMLElement;
+  /** Names the plan and opens the page where it is changed. */
+  private readonly planBtn: HTMLButtonElement;
   private readonly geminiEl: HTMLElement;
   private readonly refreshBtn: HTMLButtonElement;
   /** Only the latest request is shown. */
@@ -66,7 +78,15 @@ export class QuotaView {
     this.claudeEl = make("div", "cc-quota-rows");
     this.claudeEl.setAttribute("aria-live", "polite");
     const claude = make("section", "cc-quota-section");
-    claude.append(make("h3", "cc-quota-title", "Claude plan"), this.claudeEl);
+    this.planBtn = make("button", "cc-link-btn cc-quota-plan") as HTMLButtonElement;
+    this.planBtn.type = "button";
+    this.planBtn.title = "Upgrade, downgrade or cancel your plan on claude.ai";
+    this.planBtn.addEventListener("click", () =>
+      options.openUrl(planManageUrl(options.getPlanLimits()?.plan))
+    );
+    const claudeHead = make("div", "cc-quota-line");
+    claudeHead.append(make("h3", "cc-quota-title", "Claude plan"), this.planBtn);
+    claude.append(claudeHead, this.claudeEl);
 
     this.geminiEl = make("div", "cc-quota-rows");
     this.geminiEl.setAttribute("aria-live", "polite");
@@ -122,6 +142,9 @@ export class QuotaView {
   renderPlan(): void {
     if (!this.isOpen) return;
     const problem = this.options.claudeProblem();
+    this.planBtn.hidden = problem !== null;
+    const plan = planName(this.options.getPlanLimits()?.plan);
+    this.planBtn.textContent = `${plan ? `${plan} · ` : ""}Manage ↗`;
     if (problem) {
       // Kept while nothing changes, so a focused button is not replaced
       if (this.claudeEl.dataset.problem === problem) return;

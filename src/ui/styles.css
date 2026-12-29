@@ -3137,8 +3137,18 @@ html[data-view="list"] .cc-card .cc-input-sm {
   color: var(--cc-text-secondary);
 }
 
+.cc-quota-plan {
+  flex-shrink: 0;
+  margin-right: -4px;
+}
+
+.cc-quota-plan[hidden] {
+  display: none;
+}
+
 .cc-quota-title {
   margin: 0;
+  color: var(--cc-text-primary);
   font-size: 12.5px;
   font-weight: 650;
 }

@@ -51,6 +51,10 @@ function readSavedWindow(raw: unknown): PlanWindow | undefined {
   return { usedPercent, resetsAt: typeof resetsAt === "string" ? resetsAt : undefined };
 }
 
+function readPlanName(raw: unknown): string | undefined {
+  return typeof raw === "string" && raw.trim() ? raw.trim() : undefined;
+}
+
 /** Loads the limits of the last session and keeps them up to date in `dir`. */
 export function initPlanLimits(dir: string): void {
   planLimitsFile = path.join(dir, "plan-limits.json");
@@ -60,17 +64,23 @@ export function initPlanLimits(dir: string): void {
     const sevenDay = readSavedWindow(saved.sevenDay);
     if (!fiveHour && !sevenDay) return;
     const updatedAt = typeof saved.updatedAt === "string" ? saved.updatedAt : undefined;
-    planLimits = { fiveHour, sevenDay, updatedAt };
+    const plan = readPlanName(saved.plan);
+    planLimits = { fiveHour, sevenDay, ...(plan && { plan }), updatedAt };
   } catch {
     // nothing saved yet, or not readable
   }
 }
 
-function updatePlanLimits(fiveHour?: PlanWindow, sevenDay?: PlanWindow): void {
+function updatePlanLimits(
+  fiveHour?: PlanWindow,
+  sevenDay?: PlanWindow,
+  plan: string | undefined = planLimits?.plan
+): void {
   if (!fiveHour && !sevenDay) return;
   planLimits = {
     fiveHour: fiveHour ?? planLimits?.fiveHour,
     sevenDay: sevenDay ?? planLimits?.sevenDay,
+    ...(plan && { plan }),
     updatedAt: new Date().toISOString(),
   };
   if (!planLimitsFile) return;
@@ -96,8 +106,8 @@ function readWindow(raw: unknown): PlanWindow | undefined {
   };
 }
 
-/** Saves the `rate_limits` of a `get_usage` answer, in 0-100. False when it has no limits. */
-export function savePlanUsage(raw: unknown): boolean {
+/** Saves the `rate_limits` of a `get_usage` answer, in 0-100, and the plan. False when it has no limits. */
+export function savePlanUsage(raw: unknown, plan?: unknown): boolean {
   const read = (value: unknown): PlanWindow | undefined => {
     const { utilization, resets_at } = asObject(value);
     if (typeof utilization !== "number" || !Number.isFinite(utilization)) return undefined;
@@ -110,7 +120,7 @@ export function savePlanUsage(raw: unknown): boolean {
   const { five_hour, seven_day } = asObject(raw);
   const fiveHour = read(five_hour);
   const sevenDay = read(seven_day);
-  updatePlanLimits(fiveHour, sevenDay);
+  updatePlanLimits(fiveHour, sevenDay, readPlanName(plan));
   return Boolean(fiveHour || sevenDay);
 }
 

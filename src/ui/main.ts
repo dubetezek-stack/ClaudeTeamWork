@@ -969,6 +969,7 @@ class ClaudeTeamworkUI {
       loadGemini: (refresh) => this.loadGemini(refresh),
       createGeminiButton: bridge.vscode ? () => this.createSignInButton("gemini") : undefined,
       loadPlan: (refresh) => this.loadPlanUsage(refresh),
+      openUrl: (url) => void bridge.openExternalUrl(url),
       claudeProblem: () => {
         const { installed, authenticated } = this.state.cli;
         if (!this.stateLoaded || (installed && authenticated)) return null;

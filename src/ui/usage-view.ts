@@ -76,6 +76,17 @@ export function formatResetIn(iso: string | undefined): string {
   return `${rest}m`;
 }
 
+/** The plan as Claude calls it, for example "Pro"; empty when it is not known. */
+export function planName(plan: string | undefined): string {
+  return plan ? plan.charAt(0).toUpperCase() + plan.slice(1) : "";
+}
+
+/** Where the plan is changed. The one of an organization is changed by its owner, on another page. */
+export function planManageUrl(plan: string | undefined): string {
+  const organization = plan === "team" || plan === "enterprise";
+  return `https://claude.ai/${organization ? "admin-settings" : "settings"}/billing`;
+}
+
 /** What is left in the windows of the Claude plan that have not reset. */
 export function describePlan(limits?: PlanLimits): { tooltip: string; low: boolean } {
   const windows: Array<[string, PlanWindow | undefined]> = [

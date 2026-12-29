@@ -12,7 +12,7 @@ const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "claude-teamwork-plan-usage-")
 const outfile = path.join(tmp, "plan-usage.cjs");
 await esbuild.build({
   stdin: {
-    contents: 'export * from "./plan-usage"; export { initPlanLimits } from "./usage";',
+    contents: 'export * from "./plan-usage"; export { initPlanLimits, UsageMeter } from "./usage"; export { planManageUrl, planName } from "../ui/usage-view";',
     resolveDir: path.join(root, "src", "server"),
     loader: "ts",
   },
@@ -38,7 +38,7 @@ const window = (utilization, resets_at) => ({ utilization, resets_at });
 if (mode === "exit") process.exit(1);
 // Usage of another request, which must be ignored
 reply("other", { subtype: "success", response: { rate_limits_available: true, rate_limits: { five_hour: window(99, null) } } });
-if (mode === "ok") reply(id, { subtype: "success", response: { rate_limits_available: true, rate_limits: {
+if (mode === "ok") reply(id, { subtype: "success", response: { subscription_type: "pro", rate_limits_available: true, rate_limits: {
   five_hour: window(1, "2030-01-01T19:00:00+00:00"), seven_day: window(47.6, "2030-01-03T00:00:00+00:00") } } });
 if (mode === "unsupported") reply(id, { subtype: "error", error: "Unsupported control request subtype: get_usage" });
 if (mode === "no-plan") reply(id, { subtype: "success", response: { rate_limits_available: false, rate_limits: null } });
@@ -48,7 +48,7 @@ setInterval(() => {}, 1000); // stays open until it is killed
 process.env.CLAUDE_TEAMWORK_MOCK_BIN = mockCli;
 delete process.env.ANTHROPIC_API_KEY;
 
-const { readPlanUsage, initPlanLimits } = (await import(pathToFileURL(outfile).href)).default;
+const { readPlanUsage, initPlanLimits, UsageMeter, planManageUrl, planName } = (await import(pathToFileURL(outfile).href)).default;
 initPlanLimits(tmp);
 
 const play = (mode) => fs.writeFileSync(scenario, mode);
@@ -66,6 +66,7 @@ const isAlive = (pid) => {
 const LIMITS = {
   fiveHour: { usedPercent: 1, resetsAt: "2030-01-01T19:00:00.000Z" },
   sevenDay: { usedPercent: 48, resetsAt: "2030-01-03T00:00:00.000Z" },
+  plan: "pro",
 };
 const assertSaved = ({ planLimits }) => {
   const { updatedAt, ...windows } = planLimits;
@@ -93,6 +94,25 @@ const tests = {
     assert.equal(calls().length, before + 1);
     const saved = JSON.parse(fs.readFileSync(path.join(tmp, "plan-limits.json"), "utf8"));
     assertSaved({ planLimits: saved });
+  },
+
+  async "the plan survives a restart and the limits that come with a message"() {
+    initPlanLimits(tmp);
+    assertSaved(await readPlanUsage());
+    const five_hour = { utilization: 0.01, resetsAt: Date.parse(LIMITS.fiveHour.resetsAt) / 1000 };
+    new UsageMeter(false).observe({
+      type: "rate_limit_event",
+      rate_limit_info: { unifiedWindows: { five_hour } },
+    });
+    assertSaved(await readPlanUsage());
+  },
+
+  async "the plan has a name and a page to change it"() {
+    assert.equal(planName("max"), "Max");
+    assert.equal(planName(undefined), "");
+    assert.equal(planManageUrl("pro"), "https://claude.ai/settings/billing");
+    assert.equal(planManageUrl(undefined), "https://claude.ai/settings/billing");
+    assert.equal(planManageUrl("team"), "https://claude.ai/admin-settings/billing");
   },
 
   async "a recent result is reused, unless refresh is asked"() {
